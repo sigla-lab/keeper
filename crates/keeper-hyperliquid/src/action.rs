@@ -76,6 +76,9 @@ pub enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<u64>,
     },
+    /// Does nothing but use up its nonce. Whatever else was signed with that nonce
+    /// and has not arrived yet is refused from then on.
+    Noop,
 }
 
 /// `f: false` and `a: false` are rejected, so false is written by leaving the

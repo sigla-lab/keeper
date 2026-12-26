@@ -100,6 +100,7 @@ const cases = {
   twap_cancel: ["twapCancel", { a: 4, t: 17_147 }],
   schedule_cancel: ["scheduleCancel", { time: EXPIRES }],
   schedule_cancel_clear: ["scheduleCancel", {}],
+  noop: ["noop", { nonce: NONCE }],
   approve_agent_named: [
     "approveAgent",
     { agentAddress: AGENT, agentName: "keeper valid_until 1707776000000" },

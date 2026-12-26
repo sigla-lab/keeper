@@ -27,7 +27,7 @@ use crate::engine::Refusal;
 use crate::envelope::Envelope;
 use crate::host::{Failure, HostError, Strategy};
 use crate::ledger::Ledger;
-use crate::manifest::{Declared, InvalidParams};
+use crate::manifest::{Declared, InvalidParams, Manifest};
 use crate::package::Hash;
 use crate::store::{Outcome, Record, Status, Store, StoreError};
 
@@ -62,6 +62,8 @@ pub enum Error {
     Unexpected(String),
     /// What was asked for is not allowed, or not now. Nothing changed.
     NotAllowed(Refusal),
+    /// A number that nobody can calculate with. Nothing changed.
+    ImplausibleNumber(String),
     /// The time does not fit into the log.
     TimeOutOfRange(Timestamp),
     /// Replaying the log led somewhere else. This is a bug, or the log was
@@ -87,6 +89,12 @@ impl fmt::Display for Error {
             ),
             Self::Unexpected(reason) => write!(f, "unexpected event: {reason}"),
             Self::NotAllowed(refusal) => refusal.fmt(f),
+            Self::ImplausibleNumber(what) => {
+                write!(
+                    f,
+                    "Hyperliquid reported a number that cannot be right: {what}"
+                )
+            }
             Self::TimeOutOfRange(time) => write!(f, "{time} is not a time"),
             Self::Diverged { seq: Some(seq) } => {
                 write!(f, "the replay differs from the log at event {seq}")
@@ -259,6 +267,24 @@ impl Deployment {
     #[must_use]
     pub const fn status(&self) -> Status {
         self.status
+    }
+
+    #[must_use]
+    pub fn manifest(&self) -> &Manifest {
+        &self.strategy.manifest
+    }
+
+    /// The markets, channels and intents of the manifest with these parameters.
+    #[must_use]
+    pub const fn declared(&self) -> &Declared {
+        &self.declared
+    }
+
+    /// The time of the latest event. No later event is ever given an earlier time,
+    /// whatever the clock says.
+    #[must_use]
+    pub const fn last_time(&self) -> Timestamp {
+        self.last.1
     }
 
     /// The text the strategy gets.

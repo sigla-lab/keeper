@@ -54,6 +54,8 @@ pub(crate) struct WriteRecord {
     pub write: Option<Write>,
     pub state: WriteState,
     pub submitted_at: Option<Timestamp>,
+    /// Set together with `submitted_at`, and used by no other write.
+    pub nonce: Option<u64>,
     /// Set if it is settled and was not accepted.
     pub rejection: Option<Rejection>,
 }
@@ -71,13 +73,14 @@ pub(crate) struct Progress {
     pub sync: bool,
 }
 
-const COLUMNS: &str = "cloid, key, write, state, submitted_at, rejection";
+const COLUMNS: &str = "cloid, key, write, state, submitted_at, nonce, rejection";
 
 type Columns = (
     String,
     Option<String>,
     Option<String>,
     String,
+    Option<i64>,
     Option<i64>,
     Option<String>,
 );
@@ -90,11 +93,12 @@ fn columns(row: &Row) -> rusqlite::Result<Columns> {
         row.get(3)?,
         row.get(4)?,
         row.get(5)?,
+        row.get(6)?,
     ))
 }
 
 fn write_record(
-    (cloid, key, write, state, submitted_at, rejection): Columns,
+    (cloid, key, write, state, submitted_at, nonce, rejection): Columns,
 ) -> Result<WriteRecord> {
     Ok(WriteRecord {
         cloid: cloid.parse().map_err(|error| corrupt(&error))?,
@@ -107,6 +111,7 @@ fn write_record(
             .find(|known| known.as_str() == state)
             .ok_or_else(|| corrupt(&format_args!("{state:?} is no state of a write")))?,
         submitted_at: submitted_at.map(from_sql).transpose()?,
+        nonce: nonce.map(from_sql).transpose()?,
         rejection: rejection.map(|json| from_json(&json)).transpose()?,
     })
 }
@@ -205,7 +210,7 @@ impl Store {
                 transaction
                     .prepare_cached(
                         "UPDATE writes
-                         SET state = ?2, submitted_at = ?3, rejection = ?4, write = ?5
+                         SET state = ?2, submitted_at = ?3, rejection = ?4, write = ?5, nonce = ?6
                          WHERE cloid = ?1",
                     )?
                     .execute(params![
@@ -214,6 +219,7 @@ impl Store {
                         write.submitted_at.map(to_sql).transpose()?,
                         write.rejection.as_ref().map(to_json).transpose()?,
                         write.write.as_ref().map(to_json).transpose()?,
+                        write.nonce.map(to_sql).transpose()?,
                     ])?;
             }
             if let Some(key) = &step.reported {
@@ -252,7 +258,7 @@ impl Store {
             .prepare_cached(&format!(
                 "SELECT {COLUMNS}, deployment FROM writes WHERE cloid = ?1"
             ))?
-            .query_row([cloid.to_string()], |row| Ok((row.get(6)?, columns(row)?)))
+            .query_row([cloid.to_string()], |row| Ok((row.get(7)?, columns(row)?)))
             .optional()?
             .map(|(id, row)| Ok((id, write_record(row)?)))
             .transpose()
@@ -265,12 +271,21 @@ impl Store {
             .prepare_cached(&format!(
                 "SELECT {COLUMNS}, deployment FROM writes WHERE state <> 'settled' ORDER BY number"
             ))?
-            .query_map([], |row| Ok((row.get(6)?, columns(row)?)))?
+            .query_map([], |row| Ok((row.get(7)?, columns(row)?)))?
             .map(|row| {
                 let (id, row) = row?;
                 Ok((id, write_record(row)?))
             })
             .collect()
+    }
+
+    /// The highest nonce any write was sent with.
+    pub(crate) fn last_nonce(&self) -> Result<Option<u64>> {
+        self.connection
+            .prepare_cached("SELECT max(nonce) FROM writes")?
+            .query_row([], |row| row.get::<_, Option<i64>>(0))?
+            .map(from_sql)
+            .transpose()
     }
 
     /// Settled writes whose outcome is not in the event log yet, as far as the

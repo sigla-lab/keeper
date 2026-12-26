@@ -17,10 +17,17 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+keeper-agent-key = { path = "../keeper-agent-key" }
 keeper-engine = { path = "../keeper-engine" }
 keeper-events = { path = "../keeper-events" }
+keeper-hyperliquid = { path = "../keeper-hyperliquid" }
+keeper-hyperliquid-client = { path = "../keeper-hyperliquid-client" }
+keeper-live = { path = "../keeper-live" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 keeper-strategy-build = { path = "../keeper-strategy-build" }

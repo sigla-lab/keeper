@@ -184,6 +184,11 @@ pub struct Strategy {
 }
 
 impl Strategy {
+    #[must_use]
+    pub const fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
     /// Runs `init` alone, to find out whether the strategy accepts the
     /// parameters.
     pub(crate) fn check(&self, params: &str) -> Result<Result<(), Failure>, HostError> {

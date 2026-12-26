@@ -37,6 +37,7 @@ use keeper_events::{
 use keeper_hyperliquid::Cloid;
 use serde::{Deserialize, Serialize};
 
+use crate::bounds;
 use crate::cloid::Tag;
 use crate::deployment::{Deployment, Error, Step};
 use crate::envelope::Envelope;
@@ -48,6 +49,15 @@ use crate::store::{Outcome, Progress, Status, Store, WriteRecord, WriteState};
 /// How often a strategy may answer the refusal of an intent with another intent
 /// before the engine takes it for an endless loop.
 const MAX_ROUNDS: u32 = 16;
+
+/// How far the log of a deployment may be ahead of the clock before nothing is
+/// opened any more.
+///
+/// The time in a log never goes backwards. If the clock of the machine was ahead
+/// and has been set right, the log stays at the wrong time until the clock gets
+/// there. Until then the strategy takes every price for an old one and no timer
+/// goes off.
+pub const MAX_CLOCK_LEAD_MS: u64 = 5_000;
 
 /// Why the engine does not do what it was asked to. The names are those of
 /// `CommandRejectionReason` in `protocol/proto/sigla/keeper/command/v1`.
@@ -116,6 +126,10 @@ pub struct Request {
     pub write: Write,
     /// When it was handed out to be sent.
     pub submitted_at: Timestamp,
+    /// To be signed along with it. No other request has it, and it is close to
+    /// `submitted_at`. Hyperliquid carries out at most one action per nonce, which
+    /// is also how to find out for sure that a request will not arrive any more.
+    pub nonce: u64,
 }
 
 /// How a write ended, as far as Hyperliquid or a look at it can tell.
@@ -159,6 +173,7 @@ pub struct Engine {
     accounts: BTreeMap<String, Account>,
     /// Requests that were handed out and not answered yet.
     in_flight: BTreeSet<Cloid>,
+    is_clock_trusted: bool,
 }
 
 impl Engine {
@@ -170,7 +185,21 @@ impl Engine {
             store,
             accounts: BTreeMap::new(),
             in_flight: BTreeSet::new(),
+            is_clock_trusted: true,
         })
+    }
+
+    /// Says whether the time the engine is told can be relied on. Until it can,
+    /// writes that open something are refused right before they would be sent.
+    /// Everything else goes on.
+    pub const fn trust_clock(&mut self, is_trusted: bool) {
+        self.is_clock_trusted = is_trusted;
+    }
+
+    /// Notes that everything Hyperliquid reported about the account up to `time`
+    /// was told. After a restart, [`Store::heard_until`] says where to go on.
+    pub fn set_heard_until(&mut self, now: Timestamp, time: Timestamp) -> Result<(), Error> {
+        Ok(self.store.set_heard_until(now, time)?)
     }
 
     /// Deployments that were started and are not loaded yet.
@@ -231,6 +260,7 @@ impl Engine {
         if self.is_kill_switch_engaged() {
             return Err(Refusal::KillSwitchEngaged.into());
         }
+        bounds::check_positions(&positions).map_err(Error::ImplausibleNumber)?;
         envelope.check(&strategy, params)?;
         for other in self.store.ledgers()? {
             if other == id {
@@ -286,12 +316,28 @@ impl Engine {
     ///
     /// Everything that comes from Hyperliquid may be told again, and has to be
     /// after an error: it may not have got into the log.
+    ///
+    /// Numbers too large to calculate with never get into the log. In a price,
+    /// they are an error, and telling it again is no use. In a report about the
+    /// deployment's own orders or money, they pause it.
     pub fn handle(
         &mut self,
         id: &str,
         now: Timestamp,
         payload: EventPayload,
     ) -> Result<Vec<Step>, Error> {
+        if let Err(what) = bounds::check(&payload) {
+            let error = Error::ImplausibleNumber(what);
+            return match payload {
+                // It concerns the position or the money, and is not in the ledger.
+                EventPayload::Fill(_) | EventPayload::OrderUpdate(_) | EventPayload::Funding(_) => {
+                    let reason = PauseReason::PositionMismatch;
+                    let _ = self.pause(id, now, reason, &error.to_string())?;
+                    self.work(id, now, |_, _| Ok(()))
+                }
+                _ => Err(error),
+            };
+        }
         match &payload {
             EventPayload::Start(_)
             | EventPayload::Stop(_)
@@ -344,6 +390,7 @@ impl Engine {
         price: Decimal,
         time: Timestamp,
     ) -> Result<(), Error> {
+        bounds::check_number("price", price).map_err(Error::ImplausibleNumber)?;
         let ids: Vec<_> = self
             .accounts
             .iter()
@@ -396,6 +443,21 @@ impl Engine {
     /// By the time this returns, it is on disk that the write is being sent. Send
     /// it once, whatever happens, and call [`Engine::answered`].
     pub fn next_request(&mut self, now: Timestamp) -> Result<Option<Request>, Error> {
+        self.next_of(now, |_| true)
+    }
+
+    /// Like [`Engine::next_request`], but only for writes that reduce risk. For as
+    /// long as something is missing that the others need. They wait.
+    pub fn next_safe_request(&mut self, now: Timestamp) -> Result<Option<Request>, Error> {
+        self.next_of(now, Write::reduces_risk)
+    }
+
+    fn next_of(
+        &mut self,
+        now: Timestamp,
+        is_wanted: impl Fn(&Write) -> bool,
+    ) -> Result<Option<Request>, Error> {
+        let is_clock_trusted = self.is_clock_trusted;
         'again: loop {
             let mut pending: Vec<_> = self
                 .store
@@ -405,6 +467,7 @@ impl Engine {
                     record.state == WriteState::Pending && self.accounts.contains_key(id)
                 })
                 .filter_map(|(id, record)| Some((id, record.write.clone()?, record)))
+                .filter(|(_, write, _)| is_wanted(write))
                 .collect();
             pending.sort_by_key(|(_, write, _)| !write.reduces_risk());
 
@@ -414,8 +477,17 @@ impl Engine {
                 let account = self.account(&id)?;
                 let mut ledger = account.ledger.clone();
                 ledger.update_write(&mut write);
+                let is_time_right =
+                    is_clock_trusted && account.deployment.last_time() <= now + MAX_CLOCK_LEAD_MS;
                 match gate::recheck(&account.envelope, kill_switch, &ledger, &write) {
                     None => {}
+                    Some(Ok(())) if !is_time_right && !write.reduces_risk() => {
+                        let message = "the clock of this machine is or was wrong";
+                        let rejection = gate::refuse(code::CLOCK_NOT_TRUSTED, message);
+                        self.settle(&id, now, record, Some(rejection))?;
+                        self.absorb(&id, now)?;
+                        continue 'again;
+                    }
                     Some(Err(rejection)) => {
                         self.settle(&id, now, record, Some(rejection))?;
                         self.absorb(&id, now)?;
@@ -424,12 +496,17 @@ impl Engine {
                     Some(Ok(())) => {
                         record.state = WriteState::Submitted;
                         record.submitted_at = Some(now);
+                        // Never one that was used, even if the clock went back.
+                        let last = self.store.last_nonce()?;
+                        let nonce = last.map_or(now, |last| now.max(last + 1));
+                        record.nonce = Some(nonce);
                         record.write = Some(write.clone());
                         ledger.mark_sent(&write);
                         let request = Request {
                             id: record.cloid,
                             write,
                             submitted_at: now,
+                            nonce,
                         };
                         let step = Progress {
                             moved: Some(record),
@@ -465,6 +542,7 @@ impl Engine {
                     id: record.cloid,
                     write: record.write?,
                     submitted_at: record.submitted_at?,
+                    nonce: record.nonce?,
                 })
             })
             .collect())
@@ -529,6 +607,11 @@ impl Engine {
         }))
     }
 
+    /// The deployment a request belongs to.
+    pub fn deployment_of(&self, request: Cloid) -> Result<Option<String>, Error> {
+        Ok(self.store.write(request)?.map(|(id, _)| id))
+    }
+
     // ---- Stopping and going on ----
 
     /// Pauses a deployment: nothing opens a position any more, and the opening
@@ -585,6 +668,7 @@ impl Engine {
         positions: Vec<Position>,
         accept_changed_positions: bool,
     ) -> Result<Vec<Step>, Error> {
+        bounds::check_positions(&positions).map_err(Error::ImplausibleNumber)?;
         self.refresh(id)?;
         // Whatever is left from before the resumption belongs to the pause.
         self.absorb(id, now)?;
@@ -676,6 +760,11 @@ impl Engine {
     #[must_use]
     pub fn is_kill_switch_engaged(&self) -> bool {
         self.kill_switch.is_some_and(|state| state.engaged)
+    }
+
+    /// The ids of all deployments that are loaded.
+    pub fn deployments(&self) -> impl Iterator<Item = &str> {
+        self.accounts.keys().map(String::as_str)
     }
 
     /// Only for deployments that are loaded, like the next three.
@@ -887,6 +976,7 @@ impl Engine {
                             write,
                             state,
                             submitted_at: None,
+                            nonce: None,
                             rejection,
                         });
                     }
@@ -926,6 +1016,7 @@ impl Engine {
                     write: Some(write),
                     state: WriteState::Pending,
                     submitted_at: None,
+                    nonce: None,
                     rejection: None,
                 }
             })

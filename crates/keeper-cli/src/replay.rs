@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,10 +8,12 @@ use keeper_engine::replay::{Input, Replay};
 use keeper_engine::simulation::{Fees, SimulatedVenue, Simulation};
 use keeper_engine::{
     Deployment, Engine, Envelope, Failure, Hash, Ledger, Limits, Outcome, Package, Step, Store,
-    Strategy, StrategyHost, StrategyVersion,
+    Strategy, StrategyHost,
 };
-use keeper_events::{Decimal, EventPayload, Intent, StartCause, Timestamp};
-use serde::{Deserialize, Serialize};
+use keeper_events::{EventPayload, Intent, StartCause, Timestamp};
+use serde::Serialize;
+
+use crate::envelope::{named, read, read_envelope};
 
 /// The id of the only deployment.
 const ID: &str = "replay";
@@ -42,19 +44,6 @@ pub struct Arguments {
     /// `max_drawdown_percent`.
     #[arg(long)]
     envelope: Option<PathBuf>,
-}
-
-/// The part of an envelope that does not follow from the strategy and its
-/// parameters.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EnvelopeFile {
-    #[serde(with = "keeper_events::decimal")]
-    allocated_usdc: Decimal,
-    max_leverage: u32,
-    max_open_orders: u32,
-    #[serde(with = "keeper_events::decimal")]
-    max_drawdown_percent: Decimal,
 }
 
 #[derive(Serialize)]
@@ -166,8 +155,6 @@ impl Runner for Simulated {
 }
 
 pub fn run(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
-    let named = |path: &PathBuf, error: &dyn Error| format!("{}: {error}", path.display());
-    let read = |path: &PathBuf| fs::read_to_string(path).map_err(|error| named(path, &error));
     let package = Package::read(&arguments.package)?;
     let params = package
         .manifest
@@ -184,25 +171,12 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                 clock: Replay::default(),
             })
         }
-        Some(path) => {
-            let limits: EnvelopeFile =
-                serde_json::from_str(&read(path)?).map_err(|error| named(path, &error))?;
-            let markets = package.manifest.declared(&params)?.markets;
-            Box::new(Simulated {
-                envelope: Envelope {
-                    strategy: StrategyVersion::of(&strategy),
-                    markets: markets.into_iter().map(|entry| entry.market).collect(),
-                    allocated_usdc: limits.allocated_usdc,
-                    max_leverage: limits.max_leverage,
-                    max_open_orders: limits.max_open_orders,
-                    max_drawdown_percent: limits.max_drawdown_percent,
-                    params_hash: Hash::of(params.as_bytes()),
-                },
-                strategy,
-                params,
-                simulation: None,
-            })
-        }
+        Some(path) => Box::new(Simulated {
+            envelope: read_envelope(path, &strategy, &params)?,
+            strategy,
+            params,
+            simulation: None,
+        }),
     };
     let simulated = arguments.envelope.is_some();
 

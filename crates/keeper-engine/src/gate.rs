@@ -47,6 +47,9 @@ pub mod code {
     pub const ORDER_NOT_OPEN: &str = "order-not-open";
     /// The order has no trigger price to be changed.
     pub const NOT_A_TRIGGER_ORDER: &str = "not-a-trigger-order";
+    /// The clock of the machine is wrong, or was: see
+    /// [`Engine::trust_clock`](crate::Engine::trust_clock).
+    pub const CLOCK_NOT_TRUSTED: &str = "clock-not-trusted";
     /// The request got lost on its way and will not be carried out any more.
     pub const NEVER_ARRIVED: &str = "never-arrived";
 }

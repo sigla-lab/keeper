@@ -33,8 +33,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::host::Failure;
 use crate::package::Hash;
 
+mod settings;
 mod writes;
 
+pub use settings::Installation;
 pub(crate) use writes::{Progress, WriteRecord, WriteState};
 
 /// How much of the log a power cut may cost, in milliseconds of event time.
@@ -43,9 +45,9 @@ pub(crate) use writes::{Progress, WriteRecord, WriteState};
 /// SIG-351. To be reviewed when that run is finished.
 pub const MAX_UNSYNCED_MS: u64 = 60_000;
 
-/// Kept in `PRAGMA user_version`. No program that wrote version 1 was ever
-/// released, so there is no way from there to here.
-const SCHEMA_VERSION: i64 = 2;
+/// Kept in `PRAGMA user_version`. No program that wrote an earlier version was
+/// ever released, so there is no way from there to here.
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -110,6 +112,8 @@ CREATE TABLE writes (
   write        TEXT,
   state        TEXT NOT NULL,
   submitted_at INTEGER,
+  -- What Hyperliquid tells requests apart by. Set together with submitted_at.
+  nonce        INTEGER UNIQUE,
   -- Set if it is settled and was not accepted.
   rejection    TEXT,
   -- Whether the strategy was told how it ended.
@@ -118,6 +122,12 @@ CREATE TABLE writes (
 ) STRICT;
 CREATE INDEX open_writes ON writes (number) WHERE state <> 'settled';
 CREATE INDEX unreported_writes ON writes (deployment, number) WHERE reported = 0;
+
+-- Single values, as JSON. For their names see `store/settings.rs`.
+CREATE TABLE settings (
+  name  TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
 
 -- One row, or none if it was never engaged.
 CREATE TABLE kill_switch (

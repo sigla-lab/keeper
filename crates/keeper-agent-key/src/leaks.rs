@@ -1,5 +1,4 @@
-//! Looks for a key in what a program has written. For tests only: the crate's
-//! own and `examples/signed_check.rs`, which includes this file.
+//! Looks for a key in what a program has written.
 
 /// The first form of `key` that occurs in `data`.
 pub fn find(data: &[u8], key: &[u8; 32]) -> Option<&'static str> {

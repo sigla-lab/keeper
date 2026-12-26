@@ -1,7 +1,8 @@
 use crate::{
     client::{Client, Inner, ReadError},
     event::{
-        Event, Fill, History, Message, Subscription, TwapFill, UserFills, UserTwapFills, WireCandle,
+        Event, Fill, History, Message, Subscription, TwapFill, UserFills, UserTwapFills,
+        WireCandle, WirePrice,
     },
     merge::{Candles, Fills, Orders},
     transport::{Lost, Socket},
@@ -36,6 +37,8 @@ pub struct FeedConfig {
     /// arrive in the order of their time, and drop what is there already.
     pub since: Timestamp,
     pub candles: Vec<CandleConfig>,
+    /// Markets to deliver the mark price of.
+    pub prices: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +74,7 @@ impl Client {
             twap_fills: Fills::new(config.since),
             orders: Orders::new(config.since),
             candles: config.candles.into_iter().map(Track::new).collect(),
+            prices: config.prices,
             markets_checked: false,
         };
         Feed {
@@ -102,6 +106,7 @@ struct Worker {
     twap_fills: Fills,
     orders: Orders,
     candles: Vec<Track>,
+    prices: Vec<String>,
     markets_checked: bool,
 }
 
@@ -185,15 +190,23 @@ impl Worker {
     /// Leaves out the markets that do not exist. Seen on testnet: subscribing to
     /// one gets no answer. The server drops the whole connection, every time.
     async fn check_markets(&mut self) -> Result<(), Lost> {
-        if self.markets_checked || self.candles.is_empty() {
+        if self.markets_checked || (self.candles.is_empty() && self.prices.is_empty()) {
             return Ok(());
         }
         let markets = self.client.markets().await;
         let markets = markets.map_err(|error| Lost(format!("cannot read the markets: {error}")))?;
+        let exists = |name: &str| markets.iter().any(|market| market.name == name);
         for index in 0..self.candles.len() {
-            if !markets.contains(&self.candles[index].market) {
+            if !exists(&self.candles[index].market) {
                 self.refuse(index, "no such market".into());
             }
+        }
+        let (prices, unknown): (Vec<_>, _) =
+            self.prices.drain(..).partition(|market| exists(market));
+        self.prices = prices;
+        for market in unknown {
+            let message = "no such market".into();
+            self.emit(Event::PricesRefused { market, message });
         }
         self.markets_checked = true;
         Ok(())
@@ -238,6 +251,14 @@ impl Worker {
             };
             if let Ack::Refused(message) = subscribe(socket, &candles, held).await? {
                 self.refuse(index, message);
+            }
+        }
+        for market in self.prices.clone() {
+            let coin = market.clone();
+            let prices = Subscription::ActiveAssetCtx { coin };
+            if let Ack::Refused(message) = subscribe(socket, &prices, held).await? {
+                self.prices.retain(|other| *other != market);
+                self.emit(Event::PricesRefused { market, message });
             }
         }
         Ok(())
@@ -359,6 +380,12 @@ impl Worker {
                 for candle in track.candles.add(candle) {
                     self.emit(Event::CandleClosed(candle));
                 }
+            }
+            Message::ActiveAssetCtx(WirePrice { coin, ctx }) => {
+                self.emit(Event::MarkPrice {
+                    market: coin,
+                    price: ctx.mark_px,
+                });
             }
             Message::Error(message) | Message::Unreadable(message) => {
                 self.emit(Event::Unreadable { message });

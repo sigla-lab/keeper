@@ -1,0 +1,31 @@
+//! The engine and the real Hyperliquid, put together.
+//!
+//! [`keeper_engine::Engine`] decides and remembers, and opens no connection.
+//! [`keeper_hyperliquid_client::Client`] connects, and decides nothing. A [`Live`]
+//! drives the two:
+//!
+//! - what Hyperliquid reports goes to the engine as events;
+//! - every request of the engine is signed and sent once;
+//! - a request whose outcome is not known is [looked up](outcome) until it is, and
+//!   never sent again;
+//! - before anything goes out after a start of the program, and every few minutes
+//!   from then on, positions and orders are [compared](reconcile) with the ledger.
+//!   Hyperliquid is right, and a deployment that differs is paused.
+#![forbid(unsafe_code)]
+
+mod action;
+pub mod builder;
+mod clock;
+mod exchange;
+mod live;
+mod outcome;
+mod reconcile;
+mod start;
+#[cfg(test)]
+mod tests;
+
+pub use action::OPENING_LIFETIME_MS;
+pub use clock::MAX_SKEW_MS;
+pub use exchange::{Events, Exchange, Hyperliquid};
+pub use live::{Live, LiveError, Report};
+pub use start::{NewDeployment, NotReady};

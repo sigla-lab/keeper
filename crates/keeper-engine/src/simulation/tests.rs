@@ -1295,3 +1295,130 @@ fn unexpected_input_is_refused() {
         Err(SimulationError::Unexpected)
     ));
 }
+
+// ---- What the outside gets wrong ----
+
+/// With a buy order that stays on the book.
+fn with_a_resting_order() -> Stage {
+    let script = format!("{HOLD}\ncandle-2 place resting buy 0.001 80000 gtc");
+    let mut stage = Stage::new(&script);
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["resting"]);
+    stage
+}
+
+#[test]
+fn nothing_is_opened_while_the_clock_is_wrong() {
+    let mut simulation = start_dca(Store::in_memory().unwrap(), dca_envelope());
+    simulation.engine.trust_clock(false);
+    run(&mut simulation, "dca", &rising()[..2]);
+    assert_eq!(simulation.venue.sent(), []);
+    let codes: BTreeSet<_> = rejections(&simulation, "dca")
+        .into_iter()
+        .map(|(_, code)| code)
+        .collect();
+    assert_eq!(codes, [crate::gate::code::CLOCK_NOT_TRUSTED.into()].into());
+
+    simulation.engine.trust_clock(true);
+    run(&mut simulation, "dca", &rising()[2..]);
+    assert_eq!(orders(&simulation).len(), 4);
+    assert_consistent(&simulation, "dca");
+}
+
+#[test]
+fn what_reduces_risk_goes_out_with_any_clock() {
+    let mut stage = with_a_resting_order();
+    stage.engine().trust_clock(false);
+    stage.pause();
+    stage.simulation.exchange().unwrap();
+    assert!(stage.book().is_empty());
+}
+
+/// The clock ran a day ahead, something was logged, and then it was set right.
+#[test]
+fn a_log_from_the_future_opens_nothing_until_the_clock_gets_there() {
+    let mut simulation = start_dca(Store::in_memory().unwrap(), dca_envelope());
+    let later = START + 24 * 60 * MINUTE;
+    let from_the_future = EventPayload::CandleClosed(candle(24 * 60, "90000", "90000", "90000"));
+    simulation
+        .engine
+        .handle("dca", later, from_the_future)
+        .unwrap();
+    assert_eq!(simulation.engine.next_request(START + 1).unwrap(), None);
+    let [(key, code)] = &rejections(&simulation, "dca")[..] else {
+        panic!("only the leverage was asked for");
+    };
+    assert_eq!((&key[..], &code[..]), ("leverage-1", "clock-not-trusted"));
+}
+
+#[test]
+fn no_nonce_is_used_twice_even_if_the_clock_goes_back() {
+    let mut stage = with_a_resting_order();
+    stage.pause();
+    let long_ago = START - 60 * MINUTE;
+    let last = stage.engine_ref().store().last_nonce().unwrap().unwrap();
+    assert!(last >= START);
+    let request = stage.engine().next_request(long_ago).unwrap().unwrap();
+    assert_eq!(request.nonce, last + 1);
+    let answer = Answer::Unknown;
+    let unanswered = stage.engine().answered(long_ago, request.id, answer);
+    unanswered.unwrap();
+    // It is still known when the request has to be looked up.
+    assert_eq!(stage.engine_ref().unresolved().unwrap(), [request]);
+}
+
+/// Before, the first of these panicked, and again after every restart.
+#[test]
+fn numbers_too_large_to_calculate_with_do_not_get_into_the_ledger() {
+    let mut stage = Stage::new(HOLD);
+    stage.flat("90000");
+    let now = stage.now();
+    let largest = Decimal::MAX;
+    let engine = stage.engine();
+    assert!(matches!(
+        engine.mark_price(now, "BTC", largest, now),
+        Err(Error::ImplausibleNumber(_))
+    ));
+    let mut bad = candle(1, "1", "1", "1");
+    bad.close = largest;
+    assert!(matches!(
+        engine.handle("test", now, EventPayload::CandleClosed(bad)),
+        Err(Error::ImplausibleNumber(_))
+    ));
+    assert_eq!(stage.pause_reasons(), []);
+
+    let events = stage.engine_ref().store().log("test", 0).unwrap();
+    let key = events.iter().find_map(|entry| match &entry.event.payload {
+        EventPayload::IntentResult(result) => Some(result.key.clone()),
+        _ => None,
+    });
+    let fill = EventPayload::Fill(keeper_events::Fill {
+        order: key.unwrap(),
+        market: "BTC".into(),
+        side: keeper_events::Side::Buy,
+        price: largest,
+        size: number("2"),
+        fee: Decimal::ZERO,
+        fee_token: "USDC".into(),
+        closed_pnl: Decimal::ZERO,
+        liquidity: keeper_events::Liquidity::Taker,
+        trade_id: 1,
+        time: now,
+    });
+    stage.engine().handle("test", now, fill).unwrap();
+    assert_eq!(stage.pause_reasons(), [PauseReason::PositionMismatch]);
+
+    let stage = stage.restart();
+    assert_eq!(stage.pause_reasons(), [PauseReason::PositionMismatch]);
+    let huge = vec![Position {
+        market: "BTC".into(),
+        size: largest,
+        entry_price: largest,
+    }];
+    let mut engine = stage.simulation.engine;
+    assert!(matches!(
+        engine.resume("test", now, markets(), huge, true),
+        Err(Error::ImplausibleNumber(_))
+    ));
+}

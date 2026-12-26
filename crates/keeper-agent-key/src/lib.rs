@@ -16,7 +16,6 @@
 #![forbid(unsafe_code)]
 
 mod error;
-#[cfg(test)]
 mod leaks;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -72,6 +71,17 @@ impl AgentKeyStore {
         Ok(AgentSigner { signer, network })
     }
 
+    /// Prepares to look for a stored key in what the program has written. The key
+    /// itself stays in here.
+    pub fn search(&self, address: Address) -> Result<KeySearch, KeyError> {
+        let stored = self.items.read(address)?;
+        check(&stored, address)?;
+        let key = stored[..].try_into().map_err(|_| KeyError::NotAKey)?;
+        Ok(KeySearch {
+            key: Zeroizing::new(key),
+        })
+    }
+
     /// Deletes every key in the store, recorded or not, and checks that none is
     /// left. It succeeds if there was none. An [`AgentSigner`] that is already
     /// open keeps working until it is dropped.
@@ -81,6 +91,20 @@ impl AgentKeyStore {
 
     fn read(&self, address: Address) -> Result<Signer, KeyError> {
         check(&self.items.read(address)?, address)
+    }
+}
+
+/// Tells whether some bytes have the agent key in them.
+pub struct KeySearch {
+    key: KeyBytes,
+}
+
+impl KeySearch {
+    /// The form in which the key is in `data`, such as `lowercase hex`. `None` if it
+    /// is not in there in any of the usual forms.
+    #[must_use]
+    pub fn find(&self, data: &[u8]) -> Option<&'static str> {
+        leaks::find(data, &self.key)
     }
 }
 

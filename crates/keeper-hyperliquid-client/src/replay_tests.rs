@@ -43,6 +43,7 @@ fn follow(client: &Client, candles: Vec<CandleConfig>) -> Feed {
         user: USER,
         since: recording().start,
         candles,
+        prices: vec![],
     })
 }
 
@@ -587,7 +588,7 @@ async fn finds_out_what_became_of_an_order() {
     let order = client.order_status(USER, OidOrCloid::Cloid(wanted)).await;
     let order = order.unwrap().unwrap();
     assert_eq!(
-        (order.status, order.cloid),
+        (order.update.status, order.update.cloid),
         (Some(OrderStatus::Filled), cloid(4))
     );
     let request = stand_in.requests.lock().unwrap()[0].clone();

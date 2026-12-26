@@ -11,12 +11,21 @@ target_dir=${CARGO_TARGET_DIR:-$ROOT/target}
 case "$target_dir" in /*) ;; *) target_dir=$ROOT/$target_dir ;; esac
 export CARGO_TARGET_DIR=$target_dir
 
+# The standard library comes with neutral paths, but where its source is
+# installed (rust-src) the compiler puts the path of that back in. Map it to
+# what a toolchain without the source embeds.
+rustc=${RUSTC:-rustc}
+sysroot=$("$rustc" --print sysroot)
+rust_commit=$("$rustc" -vV | sed -n 's/^commit-hash: //p')
+[ -n "$rust_commit" ] || die "rustc does not say which commit it is"
+
 # Absolute paths end up in panic messages and debug info. The last matching
 # prefix wins, so the target directory comes after the root that contains it.
 flags=(
   "--remap-path-prefix=$ROOT=/src"
   "--remap-path-prefix=$target_dir=/target"
   "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  "--remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$rust_commit"
 )
 # Apple's linker hashes debug entries that hold absolute paths into LC_UUID
 # before rustc strips them. -S drops those entries at link time.

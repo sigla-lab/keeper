@@ -80,11 +80,21 @@ agent_key_signatures() {
   scripts/check-agent-key
 }
 
+# Also prints the hashes, which depend on the system it runs on.
+strategy_packages() {
+  local manifest
+  for manifest in strategies/*/manifest.json; do
+    cargo run --quiet --locked --package keeper-strategy-build -- \
+      "$(basename "$(dirname "$manifest")")" || return 1
+  done
+}
+
 run "cargo fmt" cargo fmt --all --check
 run "lint inheritance" lints_inherited
 run "cargo clippy" cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 run "cargo test" cargo test --workspace --all-features --locked
 run "agent key: code signatures" agent_key_signatures
+run "strategy packages" strategy_packages
 run "cargo deny" cargo-deny --workspace --locked check
 run "protocol: no floats" protocol_has_no_floats
 run "protocol: wit" wasm-tools component wit protocol/wit --wasm --output /dev/null

@@ -12,6 +12,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+rust_decimal = { version = "1.43.0", default-features = false, features = ["serde-with-str", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "realloc", "std"] }
 
 # Compiled to WebAssembly and loaded by tests/component.rs.
@@ -19,11 +22,14 @@ wit-bindgen = { version = "0.64.1", default-features = false, features = ["macro
 name = "empty"
 crate-type = ["cdylib"]
 
-# Building the example for the sandbox must not drag the test host along.
+# Compiled to WebAssembly and loaded by the tests of keeper-engine.
+[[example]]
+name = "faulty"
+crate-type = ["cdylib"]
+
+# Building the examples for the sandbox must not drag the test host along.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 jsonschema = { version = "0.67.0", default-features = false }
-rust_decimal = { version = "1.42", default-features = false, features = ["std"] }
-serde_json = "1"
+keeper-strategy-build = { path = "../keeper-strategy-build" }
 wasmtime = { version = "52.0.1", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
-wit-component = "0.264.0"
 wit-parser = "0.264.0"

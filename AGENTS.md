@@ -25,6 +25,7 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-engine` | Deterministic core, strategy host, risk gate, ledger, reconciliation |
 | `crates/keeper-cli` | The `keeperd` binary: daemon and command line in one |
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
+| `crates/keeper-agent-key` | Creates, stores and uses the agent key. The only crate that touches key storage |
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
 | `strategies/*` | Built-in strategies, one crate each |
@@ -149,3 +150,10 @@ identifier `pro.sigla.keeperd`. Set `KEEPER_SIGN_IDENTITY` to a Developer ID
 Application identity in a keychain, or to `-` for an ad-hoc signature. A program
 signed ad hoc cannot read its own keychain items after a rebuild, so work on key
 storage needs the real identity.
+
+`scripts/check-agent-key` checks what the keychain does with those signatures: a
+rebuilt program still opens its key, a program with another identifier does not.
+CI has no Developer ID and skips it. When `KEEPER_SIGN_IDENTITY` names one,
+`scripts/check` runs it too. Do that before merging a change to
+`crates/keeper-agent-key` or `scripts/sign-macos`, and put the output on the
+ticket. It creates items of its own in the login keychain and deletes them.

@@ -1,0 +1,25 @@
+[package]
+name = "keeper-agent-key"
+description = "Creates, stores and uses the Hyperliquid agent key"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+getrandom = "0.4.4"
+keeper-hyperliquid = { path = "../keeper-hyperliquid" }
+zeroize = "1.9.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Pinned: its maintainer is looking for a successor, so read what changed before
+# moving to another version.
+security-framework = { version = "=3.7.0", default-features = false }
+
+[dev-dependencies]
+hex = "0.4.3"
+
+[lints]
+workspace = true

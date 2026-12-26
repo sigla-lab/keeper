@@ -12,8 +12,8 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    Durability, Envelope, Hash, Limits, Package, PauseReason, Refusal, Status, Store, Strategy,
-    StrategyHost, StrategyVersion, Tag, Write,
+    Durability, Envelope, Hash, Limits, OpenWrites, Package, PauseReason, Refusal, Status, Store,
+    Strategy, StrategyHost, StrategyVersion, Tag, Write,
 };
 
 const DCA_MANIFEST: &str = include_str!("../../../../strategies/dca/manifest.json");
@@ -1056,9 +1056,15 @@ fn an_order_that_must_not_exist_pauses_the_deployment() {
     stage.engine().handle("test", now, payload).unwrap();
     let request = stage.engine().next_request(now).unwrap().unwrap();
     let engine = stage.engine();
+    let open = |in_flight, unresolved| OpenWrites {
+        in_flight,
+        unresolved,
+    };
+    assert_eq!(engine.open_writes("test").unwrap(), open(1, 0));
     engine.answered(now, request.id, Answer::Unknown).unwrap();
     engine.answered(now, request.id, Answer::Unknown).unwrap();
     assert_eq!(engine.unresolved().unwrap(), std::slice::from_ref(&request));
+    assert_eq!(engine.open_writes("test").unwrap(), open(0, 1));
     engine
         .answered(now, request.id, Answer::NeverArrived)
         .unwrap();

@@ -98,8 +98,22 @@ keys in them are public.
   bytes that an encoder would not produce again: an implementation that parses
   first and re-serializes gives the wrong answer.
 - `keys`: the keys behind the signatures.
+- `status-subscription.json` also has `subscriptions`, described below.
 - `pairing.json` also has `derived`: every value defined in
   [`pairing.md`](pairing.md), from one invite and one set of claims.
+
+Each entry of `subscriptions` is one run of the exchange in [`status.md`](status.md).
+All names refer to `messages`.
+
+| Member | Meaning |
+|---|---|
+| `history` | Keeper's status at the sequences 1, 2, 3 and so on. Missing where a correct Keeper would not send these updates |
+| `kept_deltas` | How many of the latest deltas Keeper still has |
+| `request` | What the device sends. It also has the device's cursor |
+| `updates` | Everything Keeper sends then |
+| `before` | The status the device has, `null` if none |
+| `after` | The status it ends up with. `taken_at_ms` is the time of the last update that had one |
+| `result` | `live`, or `subscribe-again` if the last update does not fit and the device has to start over without a cursor |
 
 Bytes are lowercase hexadecimal, except inside `json`, where ProtoJSON uses
 base64. New vectors are added to these files or to a new file next to them. A

@@ -1,5 +1,4 @@
 use crate::{KeyBytes, KeyError};
-use keeper_hyperliquid::Address;
 
 /// There is no storage here, so there is no value of this type. Keys are never
 /// written anywhere unprotected instead.
@@ -11,11 +10,11 @@ impl Items {
         Err(KeyError::Unsupported)
     }
 
-    pub fn add(&self, _address: Address, _key: &KeyBytes) -> Result<(), KeyError> {
+    pub fn add(&self, _account: &str, _key: &KeyBytes) -> Result<(), KeyError> {
         match *self {}
     }
 
-    pub fn read(&self, _address: Address) -> Result<Vec<u8>, KeyError> {
+    pub fn read(&self, _account: &str) -> Result<Vec<u8>, KeyError> {
         match *self {}
     }
 

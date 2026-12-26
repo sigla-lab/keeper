@@ -3,7 +3,8 @@
 How a device learns what Keeper is doing, and keeps up after a lost connection. The
 messages are in
 [`proto/sigla/keeper/status/v1/status.proto`](proto/sigla/keeper/status/v1/status.proto),
-examples in [`vectors/status.json`](vectors/status.json).
+examples in [`vectors/status.json`](vectors/status.json), and whole exchanges in
+[`vectors/status-subscription.json`](vectors/status-subscription.json).
 
 ## Subscribing
 
@@ -16,6 +17,9 @@ Only pinned devices may subscribe. The device opens a stream with the metadata
 2. Otherwise it sends one snapshot.
 3. Then it sends `live`, once.
 4. From then on it sends each change as a delta.
+
+If a device reads so slowly that Keeper no longer has the next delta, Keeper goes back to
+step 2: the device gets another snapshot and another `live`.
 
 A cursor that Keeper cannot make sense of, such as one from the future, is no error. It
 gets a snapshot.

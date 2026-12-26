@@ -28,7 +28,8 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
 | `crates/keeper-hyperliquid-client` | The connection to Hyperliquid: limits, priorities, subscriptions and recovery. Holds no key |
 | `crates/keeper-live` | Drives the engine against the real Hyperliquid: sending, looking up, reconciling, checks before a start, the builder fee |
-| `crates/keeper-agent-key` | Creates, stores and uses the agent key. The only crate that touches key storage |
+| `crates/keeper-channel` | How devices reach Keeper: the relay, the encrypted channel, the status they follow, and the local socket. Places no orders |
+| `crates/keeper-agent-key` | Creates, stores and uses the agent key and the identity key. The only crate that touches key storage |
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
 | `crates/keeper-strategy-build` | Turns a strategy crate into a package: component, manifest and their hashes |
@@ -83,14 +84,17 @@ target/debug/examples/testnet_account "$key_file" approve "$agent" "$builder"
 target/debug/keeperd start --data "$data" target/strategies/packages/dca \
   --params params.json --envelope envelope.json
 target/debug/keeperd run --data "$data"                       # goes on after a stop
+target/debug/keeperd status --data "$data"                    # asks the one that runs
 target/debug/keeperd check-key-leaks --data "$data" keeperd.log
 ```
 
-- `init` puts the agent key into the login keychain. With an ad-hoc signature, only
-  the very same binary can read it again, so keep a copy of the one you began with.
-- Give the money back and delete both keys afterwards. The keychain item is a
-  generic password of the service `pro.sigla.keeperd`; its account is the address
-  of the agent.
+- `init` puts the agent key and the identity key into the login keychain. With an
+  ad-hoc signature, only the very same binary can read them again, so keep a copy of
+  the one you began with.
+- `run` and `start` also connect to the testnet relay, under the identity key.
+- Give the money back and delete all keys afterwards. The keychain items are generic
+  passwords of the service `pro.sigla.keeperd`. The account of one is the address of
+  the agent, that of the other `identity` and the public key that `init` prints.
 
 ## No floats
 

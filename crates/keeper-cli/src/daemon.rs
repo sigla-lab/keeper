@@ -1,8 +1,9 @@
 //! The commands that trade, and what belongs to them.
 //!
 //! Everything is in one directory: `keeper.db` with the event log and the ledger,
-//! the packages of the strategies that were started, and a lock, so that no two
-//! programs trade from the same ledger. The agent key is not in there.
+//! the packages of the strategies that were started, a lock, so that no two
+//! programs trade from the same ledger, and the socket that the other commands use
+//! while one runs. The keys are not in there.
 //!
 //! Until a phone is paired, the command line is trusted to start a deployment.
 
@@ -15,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keeper_agent_key::AgentKeyStore;
+use keeper_channel::{Service, StatusFeed, local::Socket, of_engine};
 use keeper_engine::{
     Engine, Hash, Installation, Limits, Package, Store, Strategy, StrategyHost, clock,
 };
 use keeper_hyperliquid::{Address, Network};
 use keeper_hyperliquid_client::{Client, Config};
-use keeper_live::{Hyperliquid, Live, NewDeployment, builder};
+use keeper_live::{Hyperliquid, Live, NewDeployment, Observer, builder};
 
 use crate::envelope::{named, read, read_envelope};
 use crate::time;
@@ -30,11 +32,13 @@ const NETWORK: Network = Network::Testnet;
 /// The name the account approves the agent under. Approving another agent with the
 /// same name replaces the first, so an account has one Keeper at a time.
 const AGENT_NAME: &str = "sigla-keeperd";
+/// Where phones find this Keeper. It is not trusted with anything.
+const RELAY: &str = "https://relay.testnet.sigla.pro";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 #[derive(clap::Args)]
-struct Data {
+pub struct Data {
     /// Directory that everything is kept in. `init` makes it.
     #[arg(long = "data", value_name = "DIRECTORY")]
     path: PathBuf,
@@ -49,6 +53,10 @@ impl Data {
         file.try_lock()
             .map_err(|_| format!("another keeperd is using {}", self.path.display()))?;
         Ok(file)
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.path.join("keeper.sock")
     }
 
     fn store(&self) -> Result<Store> {
@@ -110,7 +118,7 @@ fn installation(store: &Store) -> Result<Installation> {
     Ok(installation)
 }
 
-/// Creates the agent key and records which account it trades for.
+/// Creates the keys of this Keeper and records which account it trades for.
 ///
 /// Prints what the account has to approve before Keeper can trade. That takes the
 /// key of the account, which Keeper never sees. Testnet only for now.
@@ -137,14 +145,18 @@ impl Init {
             let account = existing.account;
             return Err(format!("{} trades for {account} already", path.display()).into());
         }
-        let agent = AgentKeyStore::new()?.create()?;
+        let keys = AgentKeyStore::new()?;
+        let agent = keys.create()?;
+        let identity = keys.create_identity()?.public_key();
         store.set_installation(&Installation {
             network: NETWORK,
             account: self.account,
             agent,
+            identity,
         })?;
+        println!("identity {identity}");
         println!("agent {agent}");
-        println!("The account has to approve it, under the name {AGENT_NAME}.");
+        println!("The account has to approve the agent, under the name {AGENT_NAME}.");
         if let Some(builder) = builder::address(NETWORK) {
             println!("Keeper's fee goes to {builder}, if the account approves that as well.");
         }
@@ -152,7 +164,8 @@ impl Init {
     }
 }
 
-/// Goes on with the deployments that were started, until it is stopped.
+/// Goes on with the deployments that were started, and lets paired phones connect,
+/// until it is stopped.
 #[derive(clap::Args)]
 pub struct Run {
     #[command(flatten)]
@@ -216,10 +229,14 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
         network,
         account,
         agent,
+        identity,
     } = installation(&store)?;
     // Before anything else, and without a second try: a key that is missing or has
     // been replaced is for the user to deal with.
-    let signer = AgentKeyStore::new()?.open(agent, network)?;
+    let keys = AgentKeyStore::new()?;
+    let signer = keys.open(agent, network)?;
+    let identity = keys.open_identity(identity)?;
+    let (devices, link_generation) = (store.devices()?, store.link_generation()?);
 
     let host = StrategyHost::new(Limits::LIVE)?;
     let mut engine = Engine::open(store)?;
@@ -232,22 +249,31 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
     let new = start
         .map(|start| start.deployment(&host, data))
         .transpose()?;
-    if new.is_none() && engine.deployments().next().is_none() {
-        return Err("nothing was started yet; see `keeperd start --help`".into());
-    }
 
+    let feed = StatusFeed::new(of_engine(&engine, clock::now())?);
+    let service = Service::new(
+        RELAY,
+        identity,
+        devices,
+        link_generation,
+        feed.clone(),
+        Box::new(say),
+    )?;
     let client = Client::new(&Config::new(network))?;
     let exchange = Hyperliquid::new(client, account, signer);
-    // Nobody may be reading any more. That is no reason to stop.
-    let report = Box::new(|line: &str| {
-        let _ = writeln!(io::stdout(), "{} {line}", time::text(clock::now()));
-    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let result: Result<Infallible> = runtime.block_on(async {
-        let mut live = Live::new(engine, exchange, report).await?;
+        // Neither waits for Hyperliquid, and trading does not wait for them.
+        let socket = data.socket();
+        let listening = Socket::bind(&socket).map_err(|error| named(&socket, &error))?;
+        tokio::spawn(listening.serve(feed.clone()));
+        tokio::spawn(service.run());
+
+        let mut live = Live::new(engine, exchange, Box::new(say)).await?;
+        live.observe(publisher(feed));
         if let Some(new) = new {
             live.start(new).await?;
         }
@@ -256,11 +282,34 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
     result.map(|never| match never {})
 }
 
-/// Checks that no file has the agent key in it.
+fn say(line: &str) {
+    // Nobody may be reading any more. That is no reason to stop.
+    let _ = writeln!(io::stdout(), "{} {line}", time::text(clock::now()));
+}
+
+/// Tells everyone who follows the status what has become of the engine.
+fn publisher(feed: StatusFeed) -> Observer {
+    let mut trouble = String::new();
+    Box::new(move |engine| match of_engine(engine, clock::now()) {
+        Ok(status) => {
+            trouble.clear();
+            feed.publish(status);
+        }
+        Err(error) => {
+            let error = format!("cannot tell the status: {error}");
+            if trouble != error {
+                say(&error);
+                trouble = error;
+            }
+        }
+    })
+}
+
+/// Checks that no file has one of Keeper's keys in it.
 ///
-/// Looks for the key as it is and in the usual ways of writing it down, and never
-/// prints it. Directories are searched with everything in them. Fails if the key is
-/// found, or if there was nothing to look at.
+/// Looks for the agent key and the identity key as they are and in the usual ways of
+/// writing them down, and never prints them. Directories are searched with
+/// everything in them. Fails if a key is found, or if there was nothing to look at.
 #[derive(clap::Args)]
 pub struct CheckKeyLeaks {
     #[command(flatten)]
@@ -274,12 +323,21 @@ impl CheckKeyLeaks {
         // Kept open: closing it would clear the write-ahead log away before it is
         // searched.
         let store = self.data.store()?;
-        let agent = installation(&store)?.agent;
-        let search = AgentKeyStore::new()?.search(agent)?;
+        let Installation {
+            agent, identity, ..
+        } = installation(&store)?;
+        let keys = AgentKeyStore::new()?;
+        let searches = [
+            ("agent", keys.search(agent)?),
+            ("identity", keys.search_identity(identity)?),
+        ];
         let (mut files, mut bytes, mut mentions) = (0, 0, 0);
         let mut pending = self.paths.clone();
         pending.push(self.data.path.clone());
         while let Some(path) = pending.pop() {
+            if path == self.data.socket() {
+                continue;
+            }
             if path.is_dir() {
                 for entry in fs::read_dir(&path).map_err(|error| named(&path, &error))? {
                     pending.push(entry?.path());
@@ -287,10 +345,11 @@ impl CheckKeyLeaks {
                 continue;
             }
             let content = fs::read(&path).map_err(|error| named(&path, &error))?;
-            if let Some(form) = search.find(&content) {
-                return Err(
-                    format!("{} has the agent key in it, as {form}", path.display()).into(),
-                );
+            for (name, search) in &searches {
+                if let Some(form) = search.find(&content) {
+                    let path = path.display();
+                    return Err(format!("{path} has the {name} key in it, as {form}").into());
+                }
             }
             // The address is in the database, so this shows that the search looked
             // at the real thing.
@@ -304,9 +363,7 @@ impl CheckKeyLeaks {
                 "none of the files even mentions the agent; are they the right ones?".into(),
             );
         }
-        println!(
-            "no agent key in {files} files, {bytes} bytes; {mentions} of them mention its address"
-        );
+        println!("no key in {files} files, {bytes} bytes; {mentions} of them mention the agent");
         Ok(())
     }
 }

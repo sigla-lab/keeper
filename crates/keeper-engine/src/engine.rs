@@ -132,6 +132,15 @@ pub struct Request {
     pub nonce: u64,
 }
 
+/// How many writes of a deployment were sent and have no outcome yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenWrites {
+    /// The answer may still come.
+    pub in_flight: u32,
+    /// The answer was lost, so they are being looked up.
+    pub unresolved: u32,
+}
+
 /// How a write ended, as far as Hyperliquid or a look at it can tell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -546,6 +555,22 @@ impl Engine {
                 })
             })
             .collect())
+    }
+
+    /// How many writes of a deployment wait for their outcome.
+    pub fn open_writes(&self, id: &str) -> Result<OpenWrites, Error> {
+        let mut open = OpenWrites::default();
+        for (owner, record) in self.store.open_writes()? {
+            if owner != id || record.state == WriteState::Pending {
+                continue;
+            }
+            if self.in_flight.contains(&record.cloid) {
+                open.in_flight += 1;
+            } else {
+                open.unresolved += 1;
+            }
+        }
+        Ok(open)
     }
 
     /// Tells how a request ended. An answer that comes after the outcome is known

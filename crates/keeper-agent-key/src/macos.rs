@@ -1,5 +1,4 @@
 use crate::{KeyBytes, KeyError};
-use keeper_hyperliquid::Address;
 use security_framework::{
     base::Error,
     item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult},
@@ -11,7 +10,7 @@ use zeroize::Zeroizing;
 const ITEM_NOT_FOUND: i32 = -25300;
 
 /// The generic passwords of one service in one keychain. The account name of an
-/// item is the address of its key.
+/// item says which key it is.
 pub(crate) struct Items {
     keychain: SecKeychain,
     service: String,
@@ -46,19 +45,16 @@ impl Items {
 
     /// Fails if there is an item already. Updating it would keep its access
     /// list, and with it the access of whichever program had created it.
-    pub fn add(&self, address: Address, key: &KeyBytes) -> Result<(), KeyError> {
+    pub fn add(&self, account: &str, key: &KeyBytes) -> Result<(), KeyError> {
         self.keychain
-            .add_generic_password(&self.service, &address.to_string(), &key[..])
+            .add_generic_password(&self.service, account, &key[..])
             .map_err(failed("storing"))
     }
 
-    pub fn read(&self, address: Address) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-        match self
-            .keychain
-            .find_generic_password(&self.service, &address.to_string())
-        {
+    pub fn read(&self, account: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        match self.keychain.find_generic_password(&self.service, account) {
             Ok((data, _item)) => Ok(Zeroizing::new(data.to_vec())),
-            Err(error) if error.code() == ITEM_NOT_FOUND => Err(KeyError::NotFound(address)),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Err(KeyError::NotFound(account.into())),
             Err(error) => Err(failed("reading")(error)),
         }
     }
@@ -109,8 +105,8 @@ fn failed(doing: &'static str) -> impl Fn(Error) -> KeyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AgentKeyStore, generate, leaks};
-    use keeper_hyperliquid::Network;
+    use crate::{AgentKeyStore, IdentityKey, generate, identity, leaks};
+    use keeper_hyperliquid::{Address, Network};
     use security_framework::os::macos::keychain::CreateOptions;
     use std::{
         path::PathBuf,
@@ -178,8 +174,14 @@ mod tests {
     fn refuses_a_missing_key_and_creates_none() {
         let test = TestStore::new();
         let (_, address) = generate().unwrap();
-        assert_eq!(test.open_error(address), KeyError::NotFound(address));
-        assert_eq!(test.open_error(address), KeyError::NotFound(address));
+        assert_eq!(
+            test.open_error(address),
+            KeyError::NotFound(address.to_string())
+        );
+        assert_eq!(
+            test.open_error(address),
+            KeyError::NotFound(address.to_string())
+        );
     }
 
     #[test]
@@ -201,12 +203,51 @@ mod tests {
         let test = TestStore::new();
         let address = test.store.create().unwrap();
         let (other, _) = generate().unwrap();
-        let error = test.store.items.add(address, &other).unwrap_err();
+        let error = test
+            .store
+            .items
+            .add(&address.to_string(), &other)
+            .unwrap_err();
         assert!(
             matches!(error, KeyError::Keychain { code: -25299, .. }),
             "{error}"
         );
         assert!(test.store.open(address, Network::Testnet).is_ok());
+    }
+
+    #[test]
+    fn opens_an_identity_only_if_it_is_the_recorded_one() {
+        let test = TestStore::new();
+        let identity = test.store.create_identity().unwrap();
+        let expected = identity.public_key();
+        let opened = test.store.open_identity(expected).unwrap();
+        assert_eq!(opened.public_key(), expected);
+
+        let missing = IdentityKey::ephemeral().unwrap().public_key();
+        assert!(matches!(
+            test.store.open_identity(missing).unwrap_err(),
+            KeyError::NotFound(_)
+        ));
+
+        let (other, _) = generate().unwrap();
+        let account = identity::account(expected);
+        let (_, mut item) = test
+            .store
+            .items
+            .keychain
+            .find_generic_password(&test.store.items.service, &account)
+            .unwrap();
+        item.set_password(&other[..]).unwrap();
+        assert!(matches!(
+            test.store.open_identity(expected).unwrap_err(),
+            KeyError::WrongIdentity { .. }
+        ));
+
+        test.store.destroy_all().unwrap();
+        assert!(matches!(
+            test.store.open_identity(expected).unwrap_err(),
+            KeyError::NotFound(_)
+        ));
     }
 
     #[test]
@@ -216,7 +257,10 @@ mod tests {
         let addresses = [test.store.create().unwrap(), test.store.create().unwrap()];
         test.store.destroy_all().unwrap();
         for address in addresses {
-            assert_eq!(test.open_error(address), KeyError::NotFound(address));
+            assert_eq!(
+                test.open_error(address),
+                KeyError::NotFound(address.to_string())
+            );
         }
     }
 
@@ -224,13 +268,13 @@ mod tests {
     fn what_comes_out_of_the_keychain_does_not_hold_the_key() {
         let test = TestStore::new();
         let address = test.store.create().unwrap();
-        let stored = test.store.items.read(address).unwrap();
+        let stored = test.store.items.read(&address.to_string()).unwrap();
         let key = stored.as_slice().try_into().unwrap();
         let agent = test.store.open(address, Network::Testnet).unwrap();
         let duplicate = test
             .store
             .items
-            .add(address, &KeyBytes::new(key))
+            .add(&address.to_string(), &KeyBytes::new(key))
             .unwrap_err();
         let out = format!("{:?} {agent:?} {duplicate} {duplicate:?}", test.store);
         assert_eq!(leaks::find(out.as_bytes(), &key), None);

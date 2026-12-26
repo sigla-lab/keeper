@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Checks what macOS does with the agent key depending on who signed the program
+# that asks for it. Needs a Developer ID, so CI cannot run it: set the variables
+# that scripts/sign-macos reads and run it by hand, or let scripts/check do so.
+#
+# It uses items of its own in the login keychain and deletes them at the end.
+# No step can bring up a dialog: the program turns them off.
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+
+[ "$(uname -s)" = Darwin ] || die "the keychain only exists on macOS"
+[ "${KEEPER_SIGN_IDENTITY:?set it to a Developer ID Application identity}" != - ] ||
+  die "an ad-hoc signature does not survive a rebuild; that is what this checks"
+use_pinned_toolchain
+
+service=pro.sigla.keeperd.test-$$-$(date +%s)
+work=$(mktemp -d)
+mkdir "$work/bin" "$work/output"
+
+item_exists() { # reads no secret, so it needs no permission
+  security find-generic-password -s "$service" >/dev/null 2>&1
+}
+
+cleanup() {
+  while item_exists; do
+    security delete-generic-password -s "$service" >/dev/null 2>&1 || break
+  done
+  if item_exists; then
+    echo "warning: a test item is left in the login keychain: $service" >&2
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+build() { # <name>
+  KEEPER_CHECK_BUILD=$1 cargo build --quiet --locked --package keeper-agent-key --example signed_check
+  cp "${CARGO_TARGET_DIR:-target}/debug/examples/signed_check" "$work/bin/$1"
+}
+
+codesign_as() { # <identity> <identifier> <binary>
+  local args=(--force --sign "$1" --identifier "$2" --options runtime --timestamp=none)
+  [ "$1" != - ] && [ -n "${KEEPER_SIGN_KEYCHAIN:-}" ] && args+=(--keychain "$KEEPER_SIGN_KEYCHAIN")
+  codesign "${args[@]}" "$3" 2>/dev/null
+}
+
+code_hash() { codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
+
+# Everything the program writes is kept in output/ and searched for the key.
+step=0
+program() { # <binary> <arguments...>
+  local binary=$1
+  shift
+  step=$((step + 1))
+  "$work/bin/$binary" "$service" "$@" \
+    >"$work/output/$step.out" 2>"$work/output/$step.err"
+}
+output() { cat "$work/output/$step.out"; }
+errors() { sed -n 's/^refused: //p' "$work/output/$step.err"; }
+
+must_refuse() { # <text in the error> <binary> <arguments...>
+  local expected=$1
+  shift
+  if program "$@"; then die "$1 was not refused"; fi
+  [ -z "$(output)" ] || die "$1 was refused but still wrote output"
+  errors | grep -F -- "$expected" >/dev/null || die "$1 failed for another reason: $(errors)"
+  echo "    $(errors)"
+}
+
+build first
+build second
+cp "$work/bin/second" "$work/bin/other-identifier"
+cp "$work/bin/second" "$work/bin/ad-hoc"
+scripts/sign-macos "$work/bin/first" >/dev/null 2>&1 || die "scripts/sign-macos failed"
+scripts/sign-macos "$work/bin/second" >/dev/null 2>&1 || die "scripts/sign-macos failed"
+codesign_as "$KEEPER_SIGN_IDENTITY" pro.sigla.keeperd-other "$work/bin/other-identifier"
+codesign_as - pro.sigla.keeperd "$work/bin/ad-hoc"
+[ "$(code_hash "$work/bin/first")" != "$(code_hash "$work/bin/second")" ] ||
+  die "the two builds are the same program"
+
+echo "  a key is created and opened"
+program first create || die "$(errors)"
+agent=$(output)
+program first start "$agent" || die "$(errors)"
+
+echo "  a rebuilt and signed program still opens it"
+program second start "$agent" || die "$(errors)"
+output | grep -F "$agent" >/dev/null || die "opened another key"
+
+echo "  a program with another identifier and the same Developer ID cannot"
+must_refuse "(-25293)" other-identifier start "$agent"
+
+echo "  a program with the same identifier and an ad-hoc signature cannot"
+must_refuse "(-25293)" ad-hoc start "$agent"
+
+echo "  a replaced key is refused"
+program first create || die "$(errors)"
+replaced=$(output)
+program first replace "$replaced" || die "$(errors)"
+must_refuse "not to the recorded agent $replaced" second start "$replaced"
+
+echo "  nothing written so far holds the key"
+program second scan "$agent" "$work/output" || die "$(errors)"
+echo "    $(output)"
+
+echo "  after destroying, no item is left"
+item_exists || die "the items were gone before they were destroyed"
+program second destroy || die "$(errors)"
+if item_exists; then die "an item is still there"; fi
+must_refuse "there is no stored key" second start "$agent"

@@ -70,10 +70,21 @@ protobuf() {
   fi
 }
 
+# What the keychain does with real code signatures. CI has no Developer ID, so
+# there it is always skipped; run it locally after touching the agent key.
+agent_key_signatures() {
+  if [ "$(uname -s)" != Darwin ] || [ "${KEEPER_SIGN_IDENTITY:--}" = - ]; then
+    echo "skipped: needs macOS and KEEPER_SIGN_IDENTITY set to a Developer ID"
+    return
+  fi
+  scripts/check-agent-key
+}
+
 run "cargo fmt" cargo fmt --all --check
 run "lint inheritance" lints_inherited
 run "cargo clippy" cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 run "cargo test" cargo test --workspace --all-features --locked
+run "agent key: code signatures" agent_key_signatures
 run "cargo deny" cargo-deny --workspace --locked check
 run "protocol: no floats" protocol_has_no_floats
 run "protocol: wit" wasm-tools component wit protocol/wit --wasm --output /dev/null

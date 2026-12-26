@@ -51,6 +51,19 @@ impl Intent {
         }
     }
 
+    /// The key of a write. The other kinds have none, and get no
+    /// [`IntentResult`](crate::IntentResult).
+    #[must_use]
+    pub const fn key(&self) -> Option<&IntentKey> {
+        match self {
+            Self::PlaceOrder(order) => Some(&order.key),
+            Self::ModifyOrder(change) => Some(&change.key),
+            Self::CancelOrder(cancel) => Some(&cancel.key),
+            Self::SetLeverage(leverage) => Some(&leverage.key),
+            Self::SetTimer(_) | Self::CancelTimer(_) | Self::Log(_) | Self::Notify(_) => None,
+        }
+    }
+
     /// Whether carrying it out can be noticed outside this program. Such an
     /// intent must be on disk first.
     #[must_use]

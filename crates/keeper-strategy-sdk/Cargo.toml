@@ -27,6 +27,10 @@ crate-type = ["cdylib"]
 name = "faulty"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "puppet"
+crate-type = ["cdylib"]
+
 # Building the examples for the sandbox must not drag the test host along.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 jsonschema = { version = "0.67.0", default-features = false }

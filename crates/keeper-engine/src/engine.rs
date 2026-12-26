@@ -1,0 +1,1094 @@
+//! Carries out what strategies want: through the gate, into the ledger, out to
+//! Hyperliquid, and the outcome back to the strategy.
+//!
+//! The [`Engine`] opens no connection. Whoever drives it does this, over and
+//! over:
+//!
+//! 1. Tell it what happened: [`Engine::handle`], and [`Engine::poll`] when
+//!    [`Engine::next_timer`] is due.
+//! 2. Take [`Engine::next_request`] until there is none, send each of them **once**
+//!    and tell how it ended: [`Engine::answered`].
+//! 3. Look up every write in [`Engine::unresolved`] by its id and tell what became
+//!    of it, again with [`Engine::answered`].
+//!
+//! # Nothing is sent twice, and nothing gets lost
+//!
+//! | The program ends | Then the ledger says | After the restart |
+//! |---|---|---|
+//! | before the intent is in the event log | nothing | the event is evaluated again |
+//! | before the ledger has read the intent | nothing, and its cursor is behind | it reads on from the cursor |
+//! | before the request is handed out | `pending` | it is sent for the first time |
+//! | while it is being sent | `submitted` | it is looked up and never sent again |
+//! | before the strategy hears of the outcome | `settled` | the strategy is told |
+//!
+//! `submitted` is on disk before the request is handed out. So "was it sent?" has
+//! a wrong answer in one direction only: a request may be looked up that never
+//! went out. It is then settled as rejected, and the strategy knows that it did
+//! not happen.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use keeper_events::{
+    Decimal, EventPayload, IntentKey, IntentOutcome, IntentResult, MarketInfo, OrderStatus,
+    OrderUpdate, Position, RejectedBy, Rejection, Start, StartCause, StopCause, Timestamp,
+};
+use keeper_hyperliquid::Cloid;
+use serde::{Deserialize, Serialize};
+
+use crate::cloid::Tag;
+use crate::deployment::{Deployment, Error, Step};
+use crate::envelope::Envelope;
+use crate::gate::{self, Standing, code};
+use crate::host::Strategy;
+use crate::ledger::{Ledger, PauseReason, StopId, Write};
+use crate::store::{Outcome, Progress, Status, Store, WriteRecord, WriteState};
+
+/// How often a strategy may answer the refusal of an intent with another intent
+/// before the engine takes it for an endless loop.
+const MAX_ROUNDS: u32 = 16;
+
+/// Why the engine does not do what it was asked to. The names are those of
+/// `CommandRejectionReason` in `protocol/proto/sigla/keeper/command/v1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    KillSwitchEngaged,
+    DeploymentExists,
+    UnknownDeployment,
+    /// A value in the envelope is not allowed.
+    InvalidEnvelope,
+    /// The envelope is for another version of the strategy.
+    StrategyMismatch,
+    /// The envelope is for other parameters or other markets.
+    ParamsMismatch,
+    /// Another deployment has one of the markets.
+    MarketInUse,
+    /// There is nothing to resume or to release.
+    WrongState,
+    DrawdownLimit,
+    /// The positions are not those of the ledger.
+    PositionMismatch,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::KillSwitchEngaged => "the kill switch is engaged",
+            Self::DeploymentExists => "the deployment exists already",
+            Self::UnknownDeployment => "there is no such deployment",
+            Self::InvalidEnvelope => "the envelope has a value that is not allowed",
+            Self::StrategyMismatch => "the envelope is for another version of the strategy",
+            Self::ParamsMismatch => "the envelope is for other parameters",
+            Self::MarketInUse => "another deployment has one of the markets",
+            Self::WrongState => "there is nothing to resume or release",
+            Self::DrawdownLimit => "the deployment reached its drawdown limit",
+            Self::PositionMismatch => "the positions are not those of the ledger",
+        })
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// `KillSwitchStatus` of `protocol/proto/sigla/keeper/status/v1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillSwitch {
+    pub engaged: bool,
+    /// Names the latest engagement, also after its release.
+    pub engagement: StopId,
+    pub changed_at: Timestamp,
+}
+
+/// Whether something that is in force will still be after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Durability {
+    Stored,
+    /// The store does not work.
+    InMemoryOnly,
+}
+
+/// A write to send to Hyperliquid, or to look up there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Names the write. For [`Write::Place`], this is the client order id.
+    pub id: Cloid,
+    pub write: Write,
+    /// When it was handed out to be sent.
+    pub submitted_at: Timestamp,
+}
+
+/// How a write ended, as far as Hyperliquid or a look at it can tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Accepted,
+    /// Hyperliquid refused it.
+    Rejected {
+        /// Stable and machine-readable.
+        code: String,
+        /// For people.
+        message: String,
+    },
+    /// It was not carried out and never will be. For a write that may still be on
+    /// its way, this is `Unknown`.
+    NeverArrived,
+    /// Nobody knows yet. The write stays in [`Engine::unresolved`].
+    Unknown,
+}
+
+/// One deployment with everything it needs to trade.
+struct Account {
+    deployment: Deployment,
+    envelope: Envelope,
+    tag: Tag,
+    ledger: Ledger,
+    /// Steps that were not returned yet.
+    done: Vec<Step>,
+    /// There was an error, so the store may have more than `ledger`.
+    stale: bool,
+}
+
+/// All deployments, the kill switch and the ledger. There must be only one per
+/// store.
+///
+/// After an error, call [`Engine::poll`] until it succeeds. It goes on from what is
+/// in the store. What was being told has to be told again, see [`Engine::handle`].
+pub struct Engine {
+    store: Store,
+    kill_switch: Option<KillSwitch>,
+    accounts: BTreeMap<String, Account>,
+    /// Requests that were handed out and not answered yet.
+    in_flight: BTreeSet<Cloid>,
+}
+
+impl Engine {
+    /// Continues where the store ends. Deployments have to be
+    /// [loaded](Self::load) one by one, because each needs its strategy.
+    pub fn open(store: Store) -> Result<Self, Error> {
+        Ok(Self {
+            kill_switch: store.kill_switch()?,
+            store,
+            accounts: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
+        })
+    }
+
+    /// Deployments that were started and are not loaded yet.
+    pub fn not_loaded(&self) -> Result<Vec<(String, Envelope)>, Error> {
+        let mut found = Vec::new();
+        for id in self.store.ledgers()? {
+            if !self.accounts.contains_key(&id)
+                && let Some((_, envelope, _)) = self.store.ledger(&id)?
+            {
+                found.push((id, envelope));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Continues a deployment after a restart. Call [`Engine::poll`] afterwards.
+    pub fn load(&mut self, id: &str, strategy: Arc<Strategy>) -> Result<(), Error> {
+        if self.accounts.contains_key(id) {
+            // What is in memory may be ahead of the store.
+            return Err(Refusal::DeploymentExists.into());
+        }
+        let (tag, envelope, ledger) = self.store.ledger(id)?.ok_or(Refusal::UnknownDeployment)?;
+        let deployment = Deployment::open(&self.store, id, strategy.clone())?;
+        envelope.check(&strategy, deployment.params())?;
+        self.accounts.insert(
+            id.to_owned(),
+            Account {
+                deployment,
+                envelope,
+                tag,
+                ledger,
+                done: Vec::new(),
+                stale: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Starts a new deployment inside an envelope.
+    ///
+    /// `params` has to be complete. `markets` and `positions` are what Hyperliquid
+    /// reports now; that nothing else is going on in these markets is for the
+    /// caller to check.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "all of it makes up the deployment"
+    )]
+    pub fn start(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        strategy: Arc<Strategy>,
+        envelope: Envelope,
+        params: &str,
+        markets: Vec<MarketInfo>,
+        positions: Vec<Position>,
+    ) -> Result<Vec<Step>, Error> {
+        if self.is_kill_switch_engaged() {
+            return Err(Refusal::KillSwitchEngaged.into());
+        }
+        envelope.check(&strategy, params)?;
+        for other in self.store.ledgers()? {
+            if other == id {
+                return Err(Refusal::DeploymentExists.into());
+            }
+            let taken = self.store.ledger(&other)?;
+            if taken.is_some_and(|(_, taken, _)| {
+                taken
+                    .markets
+                    .iter()
+                    .any(|market| envelope.markets.contains(market))
+            }) && self.status(&other)? != Some(Status::Ended)
+            {
+                return Err(Refusal::MarketInUse.into());
+            }
+        }
+
+        let ledger = Ledger::new(envelope.allocated_usdc);
+        let start = Start {
+            cause: StartCause::Deployed,
+            markets,
+            positions,
+        };
+        let (deployment, tag) = Deployment::start(
+            &mut self.store,
+            id,
+            strategy,
+            params,
+            now,
+            start,
+            (&envelope, &ledger),
+        )?;
+        self.accounts.insert(
+            id.to_owned(),
+            Account {
+                deployment,
+                envelope,
+                tag,
+                ledger,
+                done: Vec::new(),
+                stale: false,
+            },
+        );
+        self.work(id, now, |store, deployment| {
+            deployment.poll(store, now).map(drop)
+        })
+    }
+
+    // ---- What happens ----
+
+    /// Tells a deployment what happened: market data, funding, and what became of
+    /// its orders. Starts, stops, timers and answers have their own functions.
+    ///
+    /// Everything that comes from Hyperliquid may be told again, and has to be
+    /// after an error: it may not have got into the log.
+    pub fn handle(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        payload: EventPayload,
+    ) -> Result<Vec<Step>, Error> {
+        match &payload {
+            EventPayload::Start(_)
+            | EventPayload::Stop(_)
+            | EventPayload::IntentResult(_)
+            | EventPayload::TimerFired(_)
+            | EventPayload::TimerMissed(_) => {
+                return Err(Error::Unexpected(
+                    "the engine makes these events itself".into(),
+                ));
+            }
+            EventPayload::OrderUpdate(update) => {
+                if !self.settle_by_evidence(id, now, &update.order, update.time, Some(update))? {
+                    return self.work(id, now, |_, _| Ok(()));
+                }
+            }
+            EventPayload::Fill(fill) => {
+                if !self.settle_by_evidence(id, now, &fill.order, fill.time, None)? {
+                    return self.work(id, now, |_, _| Ok(()));
+                }
+            }
+            EventPayload::CandleClosed(candle) => {
+                // While it runs, the log has the price.
+                if self.account(id)?.deployment.status() == Status::Paused {
+                    let time = candle.close_time;
+                    self.follow_price(id, now, &candle.market, candle.close, time)?;
+                }
+            }
+            EventPayload::Quote(quote) => {
+                if self.account(id)?.deployment.status() == Status::Paused {
+                    self.follow_price(id, now, &quote.market, quote.mark_price, now)?;
+                }
+            }
+            EventPayload::Funding(_) => {}
+        }
+        self.work(id, now, |store, deployment| {
+            deployment.handle(store, now, payload).map(drop)
+        })
+    }
+
+    /// Tells the price of a market at `time`, for the drawdown limit. Strategies do
+    /// not hear of it.
+    ///
+    /// The engine also takes prices from the market data of the strategies. That is
+    /// not enough: a strategy may ask for none, or for one candle a day. So call
+    /// this for every market of [`Ledger::markets`], often.
+    pub fn mark_price(
+        &mut self,
+        now: Timestamp,
+        market: &str,
+        price: Decimal,
+        time: Timestamp,
+    ) -> Result<(), Error> {
+        let ids: Vec<_> = self
+            .accounts
+            .iter()
+            .filter(|(_, account)| account.ledger.markets.contains_key(market))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.follow_price(&id, now, market, price, time)?;
+            self.absorb(&id, now)?;
+        }
+        Ok(())
+    }
+
+    /// Deals with everything that is due at `now`, in every deployment. Call it
+    /// every few seconds even if no timer is due: some things are tried again
+    /// after a while.
+    ///
+    /// An error in one deployment does not keep the others from their turn. The
+    /// first one is returned, and all steps come with the next call that succeeds.
+    pub fn poll(&mut self, now: Timestamp) -> Result<Vec<(String, Vec<Step>)>, Error> {
+        let ids: Vec<_> = self.accounts.keys().cloned().collect();
+        let mut result = Ok(());
+        for id in ids {
+            result = result.and(self.run_deployment(&id, now, |store, deployment| {
+                deployment.poll(store, now).map(drop)
+            }));
+        }
+        result?;
+        Ok(self
+            .accounts
+            .iter_mut()
+            .filter(|(_, account)| !account.done.is_empty())
+            .map(|(id, account)| (id.clone(), std::mem::take(&mut account.done)))
+            .collect())
+    }
+
+    /// When [`Engine::poll`] has something to do next.
+    #[must_use]
+    pub fn next_timer(&self) -> Option<Timestamp> {
+        self.accounts
+            .values()
+            .filter_map(|account| account.deployment.next_timer())
+            .min()
+    }
+
+    // ---- What goes out ----
+
+    /// The next write to send. Those that reduce risk come first.
+    ///
+    /// By the time this returns, it is on disk that the write is being sent. Send
+    /// it once, whatever happens, and call [`Engine::answered`].
+    pub fn next_request(&mut self, now: Timestamp) -> Result<Option<Request>, Error> {
+        'again: loop {
+            let mut pending: Vec<_> = self
+                .store
+                .open_writes()?
+                .into_iter()
+                .filter(|(id, record)| {
+                    record.state == WriteState::Pending && self.accounts.contains_key(id)
+                })
+                .filter_map(|(id, record)| Some((id, record.write.clone()?, record)))
+                .collect();
+            pending.sort_by_key(|(_, write, _)| !write.reduces_risk());
+
+            for (id, mut write, mut record) in pending {
+                self.refresh(&id)?;
+                let kill_switch = self.is_kill_switch_engaged();
+                let account = self.account(&id)?;
+                let mut ledger = account.ledger.clone();
+                ledger.update_write(&mut write);
+                match gate::recheck(&account.envelope, kill_switch, &ledger, &write) {
+                    None => {}
+                    Some(Err(rejection)) => {
+                        self.settle(&id, now, record, Some(rejection))?;
+                        self.absorb(&id, now)?;
+                        continue 'again;
+                    }
+                    Some(Ok(())) => {
+                        record.state = WriteState::Submitted;
+                        record.submitted_at = Some(now);
+                        record.write = Some(write.clone());
+                        ledger.mark_sent(&write);
+                        let request = Request {
+                            id: record.cloid,
+                            write,
+                            submitted_at: now,
+                        };
+                        let step = Progress {
+                            moved: Some(record),
+                            sync: true,
+                            ..Progress::default()
+                        };
+                        self.advance(&id, now, ledger, &step)?;
+                        self.in_flight.insert(request.id);
+                        return Ok(Some(request));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    /// Writes that were sent, or may have been, and whose outcome is not known.
+    /// Look each of them up by its id; never send it again.
+    ///
+    /// After a restart these are all that were not answered before.
+    pub fn unresolved(&self) -> Result<Vec<Request>, Error> {
+        Ok(self
+            .store
+            .open_writes()?
+            .into_iter()
+            .filter(|(id, record)| {
+                record.state != WriteState::Pending
+                    && !self.in_flight.contains(&record.cloid)
+                    && self.accounts.contains_key(id)
+            })
+            .filter_map(|(_, record)| {
+                Some(Request {
+                    id: record.cloid,
+                    write: record.write?,
+                    submitted_at: record.submitted_at?,
+                })
+            })
+            .collect())
+    }
+
+    /// Tells how a request ended. An answer that comes after the outcome is known
+    /// changes nothing.
+    pub fn answered(
+        &mut self,
+        now: Timestamp,
+        request: Cloid,
+        answer: Answer,
+    ) -> Result<Vec<Step>, Error> {
+        // First of all: if storing fails, it has to be looked up.
+        self.in_flight.remove(&request);
+        let (id, mut record) = self
+            .store
+            .write(request)?
+            .ok_or_else(|| Error::Unexpected(format!("{request} is no write of this ledger")))?;
+        if record.state == WriteState::Settled {
+            return Ok(Vec::new());
+        }
+        if record.state == WriteState::Pending {
+            return Err(Error::Unexpected(format!("{request} was never sent")));
+        }
+        let rejection = match answer {
+            Answer::Accepted => None,
+            Answer::Rejected { code, message } => Some(Rejection {
+                by: RejectedBy::Venue,
+                code,
+                message,
+            }),
+            Answer::NeverArrived => Some(gate::refuse(
+                code::NEVER_ARRIVED,
+                "the request did not reach Hyperliquid",
+            )),
+            Answer::Unknown => {
+                if record.state != WriteState::Unresolved {
+                    record.state = WriteState::Unresolved;
+                    self.refresh(&id)?;
+                    let ledger = self.account(&id)?.ledger.clone();
+                    let step = Progress {
+                        moved: Some(record),
+                        ..Progress::default()
+                    };
+                    self.advance(&id, now, ledger, &step)?;
+                }
+                return Ok(Vec::new());
+            }
+        };
+        self.refresh(&id)?;
+        self.settle(&id, now, record, rejection)?;
+        self.work(&id, now, |_, _| Ok(()))
+    }
+
+    /// The deployment and the key an order belongs to. `None` if Keeper did not
+    /// place it. Whether the first bytes look like Keeper's does not matter.
+    pub fn owner(&self, order: Cloid) -> Result<Option<(String, IntentKey)>, Error> {
+        Ok(self.store.write(order)?.and_then(|(id, record)| {
+            // A write that was refused has no order, but the same key.
+            matches!(record.write, Some(Write::Place(_))).then_some((id, record.key?))
+        }))
+    }
+
+    // ---- Stopping and going on ----
+
+    /// Pauses a deployment: nothing opens a position any more, and the opening
+    /// orders at Hyperliquid are cancelled by the next requests. Pausing a paused
+    /// deployment counts as another pause.
+    ///
+    /// It is in force when this returns, even if it could not be stored.
+    pub fn pause(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        reason: PauseReason,
+        message: &str,
+    ) -> Result<Durability, Error> {
+        // After an error, the deployment does not know for sure.
+        let end = self.store.last(id).ok().flatten();
+        let account = self
+            .accounts
+            .get_mut(id)
+            .ok_or(Refusal::UnknownDeployment)?;
+        if account.deployment.status() == Status::Ended {
+            return Err(Refusal::WrongState.into());
+        }
+        let after = end.map_or_else(|| account.deployment.end_of_log(), |(seq, _)| seq);
+        account
+            .ledger
+            .add_pause(after, now, reason, message.to_owned());
+
+        let stored = self.refresh(id).and_then(|()| {
+            let ledger = self.account(id)?.ledger.clone();
+            let step = Progress {
+                sync: true,
+                ..Progress::default()
+            };
+            self.advance(id, now, ledger, &step)
+        });
+        if stored.is_ok() {
+            // Tells the strategy and cancels the orders. If that fails, the next
+            // poll does it, and reports the error if there still is one.
+            drop(self.absorb(id, now));
+        }
+        Ok(durability(&stored))
+    }
+
+    /// Lets a paused deployment go on.
+    ///
+    /// `positions` are what Hyperliquid reports now. If they are not those of the
+    /// ledger, `accept_changed_positions` says that the user knows.
+    pub fn resume(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        markets: Vec<MarketInfo>,
+        positions: Vec<Position>,
+        accept_changed_positions: bool,
+    ) -> Result<Vec<Step>, Error> {
+        self.refresh(id)?;
+        // Whatever is left from before the resumption belongs to the pause.
+        self.absorb(id, now)?;
+        let kill_switch = self.is_kill_switch_engaged();
+        let account = self.account(id)?;
+        Standing::of(&account.ledger, kill_switch).may_resume()?;
+        let mismatch = account.ledger.pause().is_some_and(|pause| {
+            pause
+                .causes
+                .iter()
+                .any(|cause| cause.reason == PauseReason::PositionMismatch)
+        }) || account.ledger.markets().iter().any(|(name, market)| {
+            let reported: Decimal = positions
+                .iter()
+                .filter(|position| position.market == *name)
+                .map(|position| position.size)
+                .sum();
+            market.holding.size != reported
+        });
+        if mismatch && !accept_changed_positions {
+            return Err(Refusal::PositionMismatch.into());
+        }
+
+        let lost_timers = account.ledger.lost_timers.clone();
+        let start = EventPayload::Start(Start {
+            cause: StartCause::Resumed,
+            markets,
+            positions,
+        });
+        self.work(id, now, |store, deployment| {
+            for timer in &lost_timers {
+                deployment.restore_timer(store, timer)?;
+            }
+            deployment.handle(store, now, start).map(drop)
+        })
+    }
+
+    /// From now on only writes that reduce risk go out. Engaging it again counts
+    /// as another engagement.
+    ///
+    /// It is in force when this returns, even if it could not be stored.
+    pub fn engage_kill_switch(&mut self, now: Timestamp) -> Durability {
+        let state = KillSwitch {
+            engaged: true,
+            engagement: StopId::random(),
+            changed_at: now,
+        };
+        self.kill_switch = Some(state);
+        let mut result = durability(&self.store.set_kill_switch(&state));
+        if let Some(reason) = Standing::PAUSED_BY_KILL_SWITCH {
+            let ids: Vec<_> = self.accounts.keys().cloned().collect();
+            for id in ids {
+                if !matches!(
+                    self.pause(&id, now, reason, "the kill switch was engaged"),
+                    Ok(Durability::Stored)
+                ) {
+                    result = Durability::InMemoryOnly;
+                }
+            }
+        }
+        result
+    }
+
+    /// Takes the kill switch back. Deployments that are not paused may open
+    /// positions again.
+    pub fn release_kill_switch(&mut self, now: Timestamp) -> Result<(), Error> {
+        let state = self
+            .kill_switch
+            .filter(|state| state.engaged)
+            .ok_or(Refusal::WrongState)?;
+        let state = KillSwitch {
+            engaged: false,
+            changed_at: now,
+            ..state
+        };
+        self.store.set_kill_switch(&state)?;
+        self.kill_switch = Some(state);
+        Ok(())
+    }
+
+    // ---- Looking at it ----
+
+    /// `None` if the kill switch was never engaged.
+    #[must_use]
+    pub const fn kill_switch(&self) -> Option<KillSwitch> {
+        self.kill_switch
+    }
+
+    #[must_use]
+    pub fn is_kill_switch_engaged(&self) -> bool {
+        self.kill_switch.is_some_and(|state| state.engaged)
+    }
+
+    /// Only for deployments that are loaded, like the next three.
+    #[must_use]
+    pub fn ledger(&self, id: &str) -> Option<&Ledger> {
+        Some(&self.accounts.get(id)?.ledger)
+    }
+
+    #[must_use]
+    pub fn envelope(&self, id: &str) -> Option<&Envelope> {
+        Some(&self.accounts.get(id)?.envelope)
+    }
+
+    /// The part that all client order ids of the deployment begin with.
+    #[must_use]
+    pub fn tag(&self, id: &str) -> Option<Tag> {
+        Some(self.accounts.get(id)?.tag)
+    }
+
+    #[must_use]
+    pub fn deployment(&self, id: &str) -> Option<&Deployment> {
+        Some(&self.accounts.get(id)?.deployment)
+    }
+
+    #[must_use]
+    pub const fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Tests only.
+    #[cfg(test)]
+    pub(crate) const fn store_for_tests(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_store(self) -> Store {
+        self.store
+    }
+
+    // ---- Inside ----
+
+    fn status(&self, id: &str) -> Result<Option<Status>, Error> {
+        Ok(self.store.record(id)?.map(|record| record.status))
+    }
+
+    fn account(&mut self, id: &str) -> Result<&mut Account, Error> {
+        Ok(self
+            .accounts
+            .get_mut(id)
+            .ok_or(Refusal::UnknownDeployment)?)
+    }
+
+    /// Reads the ledger again after an error.
+    fn refresh(&mut self, id: &str) -> Result<(), Error> {
+        let account = self
+            .accounts
+            .get_mut(id)
+            .ok_or(Refusal::UnknownDeployment)?;
+        if account.stale {
+            let (_, _, mut stored) = self.store.ledger(id)?.ok_or(Refusal::UnknownDeployment)?;
+            stored.keep_pause_of(&account.ledger);
+            account.ledger = stored;
+            account.stale = false;
+        }
+        Ok(())
+    }
+
+    /// Stores a new version of a ledger and only then uses it.
+    fn advance(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        ledger: Ledger,
+        step: &Progress,
+    ) -> Result<(), Error> {
+        let account = self
+            .accounts
+            .get_mut(id)
+            .ok_or(Refusal::UnknownDeployment)?;
+        account.stale = true;
+        self.store.advance(id, now, &ledger, step)?;
+        account.ledger = ledger;
+        account.stale = false;
+        Ok(())
+    }
+
+    /// Lets the deployment do something, and then does everything that follows
+    /// from it. Returns every step that was not returned yet.
+    fn work(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        feed: impl FnOnce(&mut Store, &mut Deployment) -> Result<(), Error>,
+    ) -> Result<Vec<Step>, Error> {
+        self.run_deployment(id, now, feed)?;
+        Ok(std::mem::take(&mut self.account(id)?.done))
+    }
+
+    fn run_deployment(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        feed: impl FnOnce(&mut Store, &mut Deployment) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.refresh(id)?;
+        let account = self
+            .accounts
+            .get_mut(id)
+            .ok_or(Refusal::UnknownDeployment)?;
+        // What came of it is in the log, and is read from there. That way nothing
+        // is different after a crash.
+        feed(&mut self.store, &mut account.deployment)?;
+        self.absorb(id, now)
+    }
+
+    /// Reads the event log to its end, judges the intents in it, and tells the
+    /// strategy about every write that is settled, until nothing new comes up.
+    fn absorb(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
+        let mut rounds = 0;
+        loop {
+            self.read_log(id, now)?;
+            let account = self
+                .accounts
+                .get_mut(id)
+                .ok_or(Refusal::UnknownDeployment)?;
+            if account.ledger.pause.is_some() && account.deployment.status() == Status::Running {
+                let stop = EventPayload::Stop(StopCause::Paused);
+                account.deployment.handle(&mut self.store, now, stop)?;
+                continue;
+            }
+            self.withdraw_orders(id, now)?;
+
+            let settled = self.store.unreported(id)?;
+            if settled.is_empty() {
+                return Ok(());
+            }
+            if rounds == MAX_ROUNDS {
+                // The rest waits for the next event, so that the other
+                // deployments get their turn.
+                let message = "the strategy answers every refusal with another attempt";
+                if self.fail(id, now, message)? {
+                    continue;
+                }
+                return Ok(());
+            }
+            rounds += 1;
+            for record in settled {
+                let Some(key) = record.key else { continue };
+                let result = EventPayload::IntentResult(IntentResult {
+                    key,
+                    outcome: record
+                        .rejection
+                        .map_or(IntentOutcome::Accepted, IntentOutcome::Rejected),
+                });
+                let account = self
+                    .accounts
+                    .get_mut(id)
+                    .ok_or(Refusal::UnknownDeployment)?;
+                account.deployment.handle(&mut self.store, now, result)?;
+            }
+        }
+    }
+
+    /// Takes in the event log from the ledger's cursor on.
+    fn read_log(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
+        let kill_switch = self.is_kill_switch_engaged();
+        let cursor = self.account(id)?.ledger.cursor;
+        for entry in self.store.log(id, cursor)? {
+            // Not evaluated yet, because of an error.
+            let Some(outcome) = entry.outcome else { break };
+            let account = self.account(id)?;
+            let (tag, envelope) = (account.tag, account.envelope.clone());
+            let mut ledger = account.ledger.clone();
+            let mut step = Progress::default();
+
+            ledger.apply(&entry.event);
+            pause_at_drawdown_limit(&envelope, &mut ledger, now);
+            match &outcome {
+                Outcome::Failed(failure) => {
+                    if let EventPayload::TimerFired(timer) | EventPayload::TimerMissed(timer) =
+                        &entry.event.payload
+                    {
+                        ledger.lost_timers.push(timer.clone());
+                    }
+                    let message = failure.to_string();
+                    let after = ledger.cursor;
+                    ledger.add_pause(after, now, PauseReason::StrategyFailed, message);
+                }
+                Outcome::Evaluated(intents) => {
+                    for intent in intents {
+                        let Some(key) = intent.key() else { continue };
+                        let used = |record: &WriteRecord| record.key.as_ref() == Some(key);
+                        if step.added.iter().any(used)
+                            || self.store.write_of_key(id, key)?.is_some()
+                        {
+                            continue;
+                        }
+                        let cloid = tag.cloid(id, key.as_str(), 0);
+                        let verdict =
+                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, intent);
+                        let (state, write, rejection) = match verdict {
+                            Ok(write) => (WriteState::Pending, Some(write), None),
+                            Err(rejection) => (WriteState::Settled, None, Some(rejection)),
+                        };
+                        step.added.push(WriteRecord {
+                            cloid,
+                            key: Some(key.clone()),
+                            write,
+                            state,
+                            submitted_at: None,
+                            rejection,
+                        });
+                    }
+                }
+            }
+            if let EventPayload::IntentResult(result) = &entry.event.payload {
+                step.reported = Some(result.key.clone());
+            }
+            self.advance(id, now, ledger, &step)?;
+            self.account(id)?.done.push(Step {
+                event: entry.event,
+                outcome,
+            });
+        }
+        Ok(())
+    }
+
+    /// Cancels what must not be open: strays, and if the rules say so, whatever
+    /// would open a position.
+    fn withdraw_orders(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
+        let kill_switch = self.is_kill_switch_engaged();
+        let account = self.account(id)?;
+        let opening = Standing::of(&account.ledger, kill_switch).withdraws_opening_orders();
+        let tag = account.tag;
+        let mut ledger = account.ledger.clone();
+        let added: Vec<_> = ledger
+            .withdraw_orders(now, opening)
+            .into_iter()
+            .map(|(write, attempt)| {
+                let Write::Cancel { key, .. } = &write else {
+                    unreachable!("orders are withdrawn by cancelling them")
+                };
+                WriteRecord {
+                    // No key of a strategy can have a space in it.
+                    cloid: tag.cloid(id, &format!("withdraw {key} {attempt}"), 0),
+                    key: None,
+                    write: Some(write),
+                    state: WriteState::Pending,
+                    submitted_at: None,
+                    rejection: None,
+                }
+            })
+            .collect();
+        if added.is_empty() {
+            return Ok(());
+        }
+        let step = Progress {
+            added,
+            ..Progress::default()
+        };
+        self.advance(id, now, ledger, &step)
+    }
+
+    /// Pauses a deployment because of its strategy. Tells whether that is new.
+    fn fail(&mut self, id: &str, now: Timestamp, message: &str) -> Result<bool, Error> {
+        let account = self.account(id)?;
+        let mut ledger = account.ledger.clone();
+        let after = account.deployment.end_of_log();
+        let new = ledger.add_pause(after, now, PauseReason::StrategyFailed, message.to_owned());
+        if new {
+            self.advance(id, now, ledger, &Progress::default())?;
+        }
+        Ok(new)
+    }
+
+    /// Writes down how a write ended.
+    fn settle(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        mut record: WriteRecord,
+        rejection: Option<Rejection>,
+    ) -> Result<(), Error> {
+        let mut ledger = self.account(id)?.ledger.clone();
+        if let Some(write) = &record.write {
+            let own = record.key.is_none();
+            ledger.settle_write(record.cloid, write, now, own, rejection.as_ref());
+        }
+        record.state = WriteState::Settled;
+        record.rejection = rejection;
+        let step = Progress {
+            moved: Some(record),
+            ..Progress::default()
+        };
+        self.advance(id, now, ledger, &step)
+    }
+
+    /// Hyperliquid reports something about an order. If its request has no answer
+    /// yet, this is the answer, and the strategy has to hear it first.
+    ///
+    /// `update` is `None` for a fill. Tells whether the strategy may hear of the
+    /// report as well.
+    fn settle_by_evidence(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        key: &IntentKey,
+        time: Timestamp,
+        update: Option<&OrderUpdate>,
+    ) -> Result<bool, Error> {
+        self.refresh(id)?;
+        let record = self
+            .store
+            .write_of_key(id, key)?
+            .filter(|record| matches!(record.write, None | Some(Write::Place(_))))
+            .ok_or_else(|| Error::Unexpected(format!("there is no order {key}")))?;
+        if record.state == WriteState::Settled {
+            if record.rejection.is_some() {
+                self.stray(id, now, &record, time, update)?;
+            }
+            return Ok(record.rejection.is_none());
+        }
+        if let Some(update) = update.filter(|update| update.status == OrderStatus::Rejected) {
+            let detail = &update.detail;
+            let rejection = Rejection {
+                by: RejectedBy::Venue,
+                code: detail.clone(),
+                message: format!("Hyperliquid refused the order: {detail}"),
+            };
+            self.settle(id, now, record, Some(rejection))?;
+            return Ok(false);
+        }
+        self.settle(id, now, record, None)?;
+        self.absorb(id, now)?;
+        Ok(true)
+    }
+
+    /// Hyperliquid reports something about an order that the strategy was told does
+    /// not exist. The strategy cannot be told otherwise, so the deployment is
+    /// paused and the order cancelled.
+    fn stray(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        record: &WriteRecord,
+        time: Timestamp,
+        update: Option<&OrderUpdate>,
+    ) -> Result<(), Error> {
+        let Some(key) = &record.key else {
+            return Ok(());
+        };
+        let mut ledger = self.account(id)?.ledger.clone();
+        // The positions of the latest start have everything that was filled before.
+        let is_recent = time > ledger.started_at;
+        let differs = match update.map(|update| update.status) {
+            // As expected.
+            Some(OrderStatus::Rejected) => return Ok(()),
+            Some(OrderStatus::Canceled) => {
+                ledger.remove_stray(key);
+                false
+            }
+            Some(OrderStatus::Filled) => {
+                ledger.remove_stray(key);
+                is_recent
+            }
+            Some(OrderStatus::Open | OrderStatus::Triggered) => match &record.write {
+                Some(Write::Place(terms)) => ledger.add_stray(record.cloid, terms),
+                _ => true,
+            },
+            None => is_recent,
+        };
+        self.advance(id, now, ledger, &Progress::default())?;
+        if differs {
+            let message = format!("the order {key} exists, although it was given up");
+            // In force even if it is not stored. After a restart, reconciliation
+            // finds the difference again.
+            let _ = self.pause(id, now, PauseReason::PositionMismatch, &message)?;
+        }
+        Ok(())
+    }
+
+    /// Takes in a price that is not in the deployment's log.
+    fn follow_price(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        market: &str,
+        price: Decimal,
+        time: Timestamp,
+    ) -> Result<(), Error> {
+        self.refresh(id)?;
+        let account = self.account(id)?;
+        let mut ledger = account.ledger.clone();
+        ledger.set_price(market, price, time);
+        pause_at_drawdown_limit(&account.envelope, &mut ledger, now);
+        self.advance(id, now, ledger, &Progress::default())
+    }
+}
+
+fn pause_at_drawdown_limit(envelope: &Envelope, ledger: &mut Ledger, now: Timestamp) {
+    if ledger.check_drawdown(envelope.allocated_usdc, envelope.max_drawdown_percent) {
+        let message = format!(
+            "the equity fell by {}% from its highest value",
+            envelope.max_drawdown_percent.normalize()
+        );
+        ledger.add_pause(ledger.cursor, now, PauseReason::DrawdownLimit, message);
+    }
+}
+
+fn durability<E>(result: &Result<(), E>) -> Durability {
+    match result {
+        Ok(()) => Durability::Stored,
+        Err(_) => Durability::InMemoryOnly,
+    }
+}

@@ -23,6 +23,10 @@ fn data(file: &str) -> PathBuf {
 }
 
 fn replay(package: &Path, events: &Path) -> Output {
+    replay_with(package, events, &[])
+}
+
+fn replay_with(package: &Path, events: &Path, more: &[&Path]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_keeperd"))
         .arg("replay")
         .arg(package)
@@ -30,6 +34,7 @@ fn replay(package: &Path, events: &Path) -> Output {
         .arg(data("dca-params.json"))
         .arg("--events")
         .arg(events)
+        .args(more)
         .output()
         .unwrap()
 }
@@ -58,4 +63,44 @@ fn a_mistake_in_the_file_is_reported_with_its_line() {
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("events.jsonl:2: "), "{error}");
+}
+
+/// The same file without what the exchange said back then.
+#[test]
+fn a_simulated_exchange_closes_the_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    package(directory.path());
+    let events: String = std::fs::read_to_string(data("dca.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            !["intent-result", "order-update", "\"fill\""]
+                .iter()
+                .any(|kind| line.contains(kind))
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    let path = directory.path().join("events.jsonl");
+    std::fs::write(&path, events).unwrap();
+    let envelope = data("envelope.json");
+    let output = replay_with(
+        directory.path(),
+        &path,
+        &[Path::new("--envelope"), &envelope],
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.matches(r#""place-order""#).count(), 4, "{output}");
+    assert_eq!(output.matches(r#"{"fill":"#).count(), 4, "{output}");
+    let last = output.lines().last().unwrap();
+    assert!(last.contains(r#""fills":4"#), "{last}");
+
+    // With the answers in the file as well, there would be two of each.
+    let output = replay_with(
+        directory.path(),
+        &data("dca.jsonl"),
+        &[Path::new("--envelope"), &envelope],
+    );
+    assert!(!output.status.success());
 }

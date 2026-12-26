@@ -16,7 +16,8 @@ use tokio::{
 /// arrival within one priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// Cancels, and orders that can only reduce a position.
+    /// Cancels, orders that can only reduce a position, and using up a nonce, which
+    /// is how a lost cancel is found out about.
     ReduceRisk,
     /// Finding out what became of the account's own orders.
     Reconcile,
@@ -30,9 +31,10 @@ impl Priority {
     /// The priority of an action that is about to be sent.
     pub fn of(action: &Action) -> Self {
         let reduces = match action {
-            Action::Cancel { .. } | Action::CancelByCloid { .. } | Action::TwapCancel { .. } => {
-                true
-            }
+            Action::Cancel { .. }
+            | Action::CancelByCloid { .. }
+            | Action::TwapCancel { .. }
+            | Action::Noop => true,
             Action::Order { orders, .. } => orders.iter().all(|order| order.reduce_only),
             Action::Modify { modify, .. } => modify.order.reduce_only,
             Action::BatchModify { modifies, .. } => {

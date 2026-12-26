@@ -26,6 +26,7 @@
 //! `keeper-hyperliquid`, and what strategies see as well from `keeper-events`.
 #![forbid(unsafe_code)]
 
+mod account;
 mod client;
 mod event;
 mod feed;
@@ -39,7 +40,10 @@ mod replay_tests;
 mod stand_in;
 mod transport;
 
-pub use client::{Client, Config, ReadError, SendError, Turn};
+pub use account::{
+    AccountState, FundsMode, Leverage, Market, OpenOrder, OrderState, Position, Role,
+};
+pub use client::{Client, Config, ReadError, SendError, ServerTime, Turn};
 pub use event::{Event, Fill, History, OrderUpdate};
 pub use feed::{CandleConfig, Feed, FeedConfig};
 pub use limiter::Priority;

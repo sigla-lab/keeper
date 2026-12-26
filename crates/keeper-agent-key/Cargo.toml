@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 getrandom = "0.4.4"
+hex = "0.4.3"
 keeper-hyperliquid = { path = "../keeper-hyperliquid" }
 zeroize = "1.9.2"
 
@@ -17,9 +18,6 @@ zeroize = "1.9.2"
 # Pinned: its maintainer is looking for a successor, so read what changed before
 # moving to another version.
 security-framework = { version = "=3.7.0", default-features = false }
-
-[dev-dependencies]
-hex = "0.4.3"
 
 [lints]
 workspace = true

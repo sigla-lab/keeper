@@ -154,9 +154,11 @@ impl StandIn {
                             sleep(MOMENT).await;
                         }
                         let answer = match open {
-                            _ if request["type"] == "meta" => {
-                                Some((200, r#"{"universe":[{"name":"BTC"}]}"#.into()))
-                            }
+                            _ if request["type"] == "meta" => Some((
+                                200,
+                                r#"{"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":40}]}"#
+                                    .into(),
+                            )),
                             Some(connection) => Some(read(&connection, &request)),
                             None => answer(&request),
                         };

@@ -1,0 +1,123 @@
+//! Single values that belong to the whole installation.
+
+use keeper_events::Timestamp;
+use keeper_hyperliquid::{Address, Network};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned, de::Error};
+
+use super::{Result, Store, from_json, to_json};
+
+const INSTALLATION: &str = "installation";
+const HEARD_UNTIL: &str = "heard-until";
+
+/// Whom this Keeper trades for. Everything else in the store belongs to that
+/// account, so this is written once and never changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Installation {
+    #[serde(serialize_with = "network_name", deserialize_with = "network")]
+    pub network: Network,
+    /// The account, not its agent.
+    #[serde(deserialize_with = "address")]
+    pub account: Address,
+    /// The address of the agent key. The key itself is never in here.
+    #[serde(deserialize_with = "address")]
+    pub agent: Address,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+fn network_name<S: Serializer>(network: &Network, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(match network {
+        Network::Mainnet => "mainnet",
+        Network::Testnet => "testnet",
+    })
+}
+
+fn network<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "mainnet" => Ok(Network::Mainnet),
+        "testnet" => Ok(Network::Testnet),
+        other => Err(D::Error::custom(format!("there is no network {other:?}"))),
+    }
+}
+
+fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(D::Error::custom)
+}
+
+impl Store {
+    /// `None` until it was set.
+    pub fn installation(&self) -> Result<Option<Installation>> {
+        self.setting(INSTALLATION)
+    }
+
+    /// Returns `false`, and changes nothing, if there is one already.
+    pub fn set_installation(&mut self, installation: &Installation) -> Result<bool> {
+        let json = to_json(installation)?;
+        self.commit(0, true, |transaction| {
+            let added = transaction.execute(
+                "INSERT INTO settings VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                params![INSTALLATION, json],
+            )?;
+            Ok(added == 1)
+        })
+    }
+
+    /// The log has every fill and every order update of the account up to this
+    /// time. `None` if that was never so.
+    pub fn heard_until(&self) -> Result<Option<Timestamp>> {
+        self.setting(HEARD_UNTIL)
+    }
+
+    /// See [`Store::heard_until`]. Losing the latest value does no harm: more is
+    /// read again than needed.
+    pub(crate) fn set_heard_until(&mut self, now: Timestamp, time: Timestamp) -> Result<()> {
+        let json = to_json(&time)?;
+        self.commit(now, false, |transaction| {
+            transaction.execute(
+                "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
+                params![HEARD_UNTIL, json],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        self.connection
+            .prepare_cached("SELECT value FROM settings WHERE name = ?1")?
+            .query_row([name], |row| row.get::<_, String>(0))
+            .optional()?
+            .map(|json| from_json(&json))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use keeper_hyperliquid::HexBytes;
+
+    use super::*;
+
+    #[test]
+    fn an_installation_is_written_once() {
+        let mut store = Store::in_memory().unwrap();
+        assert_eq!(store.installation().unwrap(), None);
+        let first = Installation {
+            network: Network::Testnet,
+            account: HexBytes([1; 20]),
+            agent: HexBytes([2; 20]),
+        };
+        assert!(store.set_installation(&first).unwrap());
+        let other = Installation {
+            agent: HexBytes([3; 20]),
+            ..first
+        };
+        assert!(!store.set_installation(&other).unwrap());
+        assert_eq!(store.installation().unwrap(), Some(first));
+    }
+}

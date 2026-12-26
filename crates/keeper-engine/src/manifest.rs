@@ -241,7 +241,8 @@ pub struct DeclaredMarket {
 }
 
 impl Declared {
-    pub(crate) fn wants_candles(&self, market: &str, interval: CandleInterval) -> bool {
+    #[must_use]
+    pub fn wants_candles(&self, market: &str, interval: CandleInterval) -> bool {
         self.wants(market, |channel| *channel == Channel::Candle { interval })
     }
 

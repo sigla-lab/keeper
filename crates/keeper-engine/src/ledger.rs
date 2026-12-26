@@ -226,6 +226,13 @@ impl MarketState {
             .map_or(leverage, |pending| pending.min(leverage))
     }
 
+    /// The leverage Hyperliquid confirmed since the latest start. `None` while a
+    /// change of it is on its way.
+    #[must_use]
+    pub fn confirmed_leverage(&self) -> Option<u32> {
+        self.leverage.filter(|_| self.pending_leverage.is_none())
+    }
+
     fn unrealized(&self) -> Decimal {
         self.price
             .map_or(Decimal::ZERO, |price| self.holding.unrealized(price))
@@ -286,6 +293,12 @@ pub struct Order {
 }
 
 impl Order {
+    /// Whether Hyperliquid has it for sure. Otherwise it may still be on its way.
+    #[must_use]
+    pub const fn is_placed(&self) -> bool {
+        matches!(self.stage, Stage::Placed | Stage::Triggered)
+    }
+
     pub(crate) const fn is_over(&self) -> bool {
         self.over
     }

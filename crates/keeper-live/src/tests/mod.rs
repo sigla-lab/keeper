@@ -1,0 +1,668 @@
+//! The whole way against a [made-up exchange](venue), on a made-up clock.
+
+mod venue;
+
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use keeper_engine::{
+    Engine, Envelope, Hash, Limits, Package, PauseReason, Store, Strategy, StrategyHost,
+    StrategyVersion,
+};
+use keeper_events::{Decimal, OrderStatus, Timestamp};
+use keeper_hyperliquid::Action;
+use keeper_hyperliquid_client::{FundsMode, Leverage, Role};
+use keeper_strategy_build::{Source, component};
+use serde_json::json;
+use tokio::task::LocalSet;
+use tokio::time::Instant;
+
+use crate::live::{Live, LiveError};
+use crate::start::{NewDeployment, NotReady};
+use venue::{AGENT, Fake, Fault, T0, times_placed};
+
+fn compile(manifest: &str, component: Vec<u8>) -> Arc<Strategy> {
+    let package = Package::new(manifest, component).unwrap();
+    let host = StrategyHost::new(Limits::LIVE).unwrap();
+    Arc::new(host.compile(&package).unwrap())
+}
+
+static DCA: LazyLock<Arc<Strategy>> = LazyLock::new(|| {
+    compile(
+        include_str!("../../../../strategies/dca/manifest.json"),
+        component(Source::Package("keeper-strategy-dca")).unwrap(),
+    )
+});
+
+static PUPPET: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    component(Source::Example {
+        package: "keeper-strategy-sdk",
+        name: "puppet",
+    })
+    .unwrap()
+});
+
+fn deployment(strategy: Arc<Strategy>, params: &str) -> NewDeployment {
+    NewDeployment {
+        id: "test".into(),
+        envelope: Envelope {
+            strategy: StrategyVersion::of(&strategy),
+            markets: vec!["BTC".into()],
+            allocated_usdc: Decimal::from(100),
+            max_leverage: 1,
+            max_open_orders: 5,
+            max_drawdown_percent: Decimal::from(30),
+            params_hash: Hash::of(params.as_bytes()),
+        },
+        strategy,
+        params: params.into(),
+    }
+}
+
+/// Four purchases of 25 USDC, one a minute.
+fn dca() -> NewDeployment {
+    let params = r#"{"market":"BTC","amount_per_purchase":"25","total_amount":"100","interval":60,"max_slippage":"0.5"}"#;
+    deployment(DCA.clone(), params)
+}
+
+/// Follows `examples/puppet.rs` in the strategy SDK.
+fn puppet(script: &str) -> NewDeployment {
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": "puppet",
+        "version": "0.1.0",
+        "publisher": "test",
+        "title": "Puppet",
+        "description": "Follows a script.",
+        "interface": "sigla:strategy@0.1.0",
+        "markets": [{
+            "market": { "param": "market" },
+            "channels": [{ "type": "candle", "interval": "1m" }]
+        }],
+        "intents": ["place-order", "cancel-order", "set-leverage", "set-timer"],
+        "params": [
+            { "name": "market", "type": "market", "title": "Market" },
+            {
+                "name": "script",
+                "type": "choice",
+                "title": "Script",
+                "options": [{ "value": script, "title": "The only one" }]
+            }
+        ],
+        "backtest": { "fidelity": "none" },
+        "builder_fee": { "tier": "standard" }
+    });
+    let params = json!({ "market": "BTC", "script": script }).to_string();
+    deployment(compile(&manifest.to_string(), PUPPET.clone()), &params)
+}
+
+/// A machine with Keeper on it. Its files outlive the program.
+struct Machine {
+    files: tempfile::TempDir,
+    venue: Fake,
+    /// How far the clock of the machine is ahead.
+    skew: Rc<Cell<i64>>,
+    began: Instant,
+    strategy: Arc<Strategy>,
+}
+
+type Program = Live<Fake>;
+
+impl Machine {
+    fn new(strategy: &Arc<Strategy>) -> Self {
+        Self {
+            files: tempfile::tempdir().unwrap(),
+            venue: Fake::new(),
+            skew: Rc::default(),
+            began: Instant::now(),
+            strategy: strategy.clone(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.files.path()
+    }
+
+    /// Starts the program, on whatever is on the disk.
+    async fn boot(&self) -> Program {
+        let store = Store::open(&self.path().join("keeper.db")).unwrap();
+        let mut engine = Engine::open(store).unwrap();
+        for (id, _) in engine.not_loaded().unwrap() {
+            engine.load(&id, self.strategy.clone()).unwrap();
+        }
+        let (began, skew) = (self.began, self.skew.clone());
+        let wall = move || {
+            let passed = u64::try_from(began.elapsed().as_millis()).unwrap();
+            (T0 + passed).saturating_add_signed(skew.get())
+        };
+        let report = Box::new(|line: &str| println!("{line}"));
+        Live::with_clock(engine, self.venue.clone(), report, Rc::new(wall))
+            .await
+            .unwrap()
+    }
+
+    /// Lets time pass, with a candle at the end of each minute.
+    async fn run(&self, program: &mut Program, seconds: u64) {
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let mut minute = self.venue.now() / 60_000;
+        while Instant::now() < end {
+            program.step().await.unwrap();
+            if self.venue.now() / 60_000 > minute {
+                minute += 1;
+                self.venue.close_candle();
+            }
+        }
+    }
+}
+
+/// Time passes only while everybody waits, and then at once.
+fn on_a_made_up_clock(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    LocalSet::new().block_on(&runtime, test);
+}
+
+fn number(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn pause_reasons(program: &Program) -> Vec<PauseReason> {
+    let pause = program.engine().ledger("test").unwrap().pause();
+    pause.map_or_else(Vec::new, |pause| {
+        pause.causes.iter().map(|cause| cause.reason).collect()
+    })
+}
+
+/// The four purchases are there, each of them once, and the ledger knows it.
+fn assert_bought_four_times(machine: &Machine, program: &Program) {
+    let venue = machine.venue.0.borrow();
+    assert_eq!(venue.orders.len(), 4);
+    assert!(times_placed(&venue).values().all(|times| *times == 1));
+    // 25 USDC at the worst price, which is 0.5% above 50000.
+    assert_eq!(venue.position, number("0.00049") * Decimal::from(4));
+    let ledger = program.engine().ledger("test").unwrap();
+    assert_eq!(ledger.markets()["BTC"].holding.size, venue.position);
+    assert_eq!(ledger.fills, 4);
+    assert_eq!(program.engine().unresolved().unwrap(), []);
+    assert_eq!(pause_reasons(program), []);
+}
+
+#[test]
+fn dca_buys_with_an_expiry_and_a_builder_fee() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        program.start(dca()).await.unwrap();
+        machine.run(&mut program, 600).await;
+        assert_bought_four_times(&machine, &program);
+
+        let venue = machine.venue.0.borrow();
+        assert!(venue.leverage.is_isolated);
+        assert_eq!(venue.leverage.value, 1);
+        for order in &venue.orders {
+            assert_eq!(order.builder_fee, Some(50));
+        }
+        for (_, nonce, expires_after) in &venue.sent {
+            assert_eq!(*expires_after, Some(nonce + 30_000));
+        }
+    });
+}
+
+/// The program dies at every moment of the first three minutes, in steps of the
+/// loop: with nothing sent, with an order on its way, with an answer not told yet.
+#[test]
+fn a_kill_at_any_moment_neither_repeats_nor_loses_an_order() {
+    let mut steps = 1;
+    let mut kills = 0;
+    loop {
+        let mut is_over = false;
+        on_a_made_up_clock(async {
+            let machine = Machine::new(&DCA);
+            let mut program = machine.boot().await;
+            program.start(dca()).await.unwrap();
+            machine.venue.close_candle();
+            for _ in 0..steps {
+                program.step().await.unwrap();
+            }
+            is_over = machine.venue.now() > T0 + 70_000;
+            // Whatever it was waiting for is gone with it.
+            drop(program);
+            let sent = machine.venue.0.borrow().sent.len();
+
+            let mut program = machine.boot().await;
+            // Nothing goes out before the comparison.
+            program.step().await.unwrap();
+            assert_eq!(machine.venue.0.borrow().sent.len(), sent);
+            machine.run(&mut program, 700).await;
+            assert_bought_four_times(&machine, &program);
+        });
+        if is_over {
+            break;
+        }
+        kills += 1;
+        steps += 1;
+    }
+    assert!(kills > 60, "{kills}");
+}
+
+#[test]
+fn a_lost_order_is_given_up_after_its_expiry_and_never_sent_again() {
+    for (fault, arrives) in [
+        (Fault::Lost, false),
+        (Fault::AnswerLost, true),
+        (Fault::Late(10), true),
+        // Hyperliquid refuses it, and it cannot be looked up.
+        (Fault::Late(45), false),
+    ] {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            // The first is the leverage.
+            machine
+                .venue
+                .by_hand(|venue| venue.faults = [None, Some(fault)].into());
+            let mut program = machine.boot().await;
+            program.start(dca()).await.unwrap();
+            machine.venue.close_candle();
+            machine.run(&mut program, 20).await;
+            let orders = || {
+                let venue = machine.venue.0.borrow();
+                let is_order =
+                    |(action, ..): &&(Action, _, _)| matches!(action, Action::Order { .. });
+                venue.sent.iter().filter(is_order).count()
+            };
+            assert_eq!(orders(), 1);
+            let unresolved = program.engine().unresolved().unwrap().len();
+            assert_eq!(unresolved, usize::from(!arrives), "{fault:?}");
+
+            machine.run(&mut program, 30).await;
+            assert_eq!(program.engine().unresolved().unwrap(), []);
+            // The money that was not spent is spent by a later purchase.
+            machine.run(&mut program, 600).await;
+            assert_bought_four_times(&machine, &program);
+            assert_eq!(orders(), if arrives { 4 } else { 5 }, "{fault:?}");
+        });
+    }
+}
+
+const RESTING: &str = "start leverage l 1
+l-accepted place low buy 0.001 40000 gtc";
+
+/// A cancellation has no expiry. Its nonce is used up instead.
+#[test]
+fn a_lost_cancellation_is_made_impossible_before_there_is_another() {
+    let new = puppet(RESTING);
+    let strategy = new.strategy.clone();
+    drop(new);
+    for (fault, cancels, noops) in [
+        (Fault::Lost, 2, 1),
+        (Fault::AnswerLost, 1, 0),
+        // Arrives after the `noop`, and is refused.
+        (Fault::Late(20), 2, 1),
+    ] {
+        let strategy = strategy.clone();
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&strategy);
+            let mut program = machine.boot().await;
+            program.start(puppet(RESTING)).await.unwrap();
+            machine.run(&mut program, 10).await;
+            assert_eq!(machine.venue.0.borrow().open().count(), 1);
+
+            // Somebody else's position appears, so the engine withdraws the order.
+            machine.venue.by_hand(|venue| {
+                venue.position = Decimal::ONE;
+                venue.faults = [Some(fault)].into();
+            });
+            machine.run(&mut program, 340).await;
+            assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+            assert_eq!(machine.venue.0.borrow().open().count(), 0);
+            let venue = machine.venue.0.borrow();
+            let count = |is_it: fn(&Action) -> bool| {
+                venue
+                    .sent
+                    .iter()
+                    .filter(|(action, ..)| is_it(action))
+                    .count()
+            };
+            let cancelled = count(|action| matches!(action, Action::CancelByCloid { .. }));
+            assert_eq!(cancelled, cancels, "{fault:?}");
+            let used_up = count(|action| matches!(action, Action::Noop));
+            assert_eq!(used_up, noops, "{fault:?}");
+            // Of two cancellations, only the second was carried out.
+            let carried_out = venue
+                .arrived
+                .iter()
+                .filter(|action| matches!(action, Action::CancelByCloid { .. }));
+            assert_eq!(carried_out.count(), 1, "{fault:?}");
+            for (action, _, expires_after) in &venue.sent {
+                let reduces = matches!(action, Action::CancelByCloid { .. } | Action::Noop);
+                assert_eq!(expires_after.is_none(), reduces);
+            }
+            assert_eq!(program.engine().unresolved().unwrap(), []);
+        });
+    }
+}
+
+/// While the program is not running, the user does something in the market.
+#[test]
+fn what_changed_while_the_program_was_off_pauses_the_deployment() {
+    type Change = (&'static str, fn(&mut venue::Venue));
+    let changes: [Change; 3] = [
+        ("position", |venue| venue.position += Decimal::ONE),
+        ("position", |venue| venue.position = Decimal::ZERO),
+        ("leverage", |venue| {
+            venue.leverage = Leverage {
+                is_isolated: false,
+                value: 1,
+            };
+        }),
+    ];
+    for (what, change) in changes {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            let mut program = machine.boot().await;
+            program.start(dca()).await.unwrap();
+            machine.run(&mut program, 70).await;
+            assert_eq!(machine.venue.0.borrow().orders.len(), 1);
+            drop(program);
+
+            machine.venue.by_hand(change);
+            let sent = machine.venue.0.borrow().sent.len();
+            let mut program = machine.boot().await;
+            machine.run(&mut program, 300).await;
+            assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+            let ledger = program.engine().ledger("test").unwrap();
+            let message = &ledger.pause().unwrap().causes[0].message;
+            assert!(message.contains(what), "{message}");
+            assert_eq!(machine.venue.0.borrow().sent.len(), sent, "nothing is sent");
+        });
+    }
+}
+
+#[test]
+fn somebody_elses_order_in_the_market_pauses_the_deployment() {
+    let new = puppet(RESTING);
+    let strategy = new.strategy.clone();
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&strategy);
+        let mut program = machine.boot().await;
+        program.start(new).await.unwrap();
+        machine.run(&mut program, 400).await;
+        assert_eq!(pause_reasons(&program), [], "its own order is fine");
+        machine.venue.by_hand(|venue| {
+            let own = &venue.orders[0];
+            let mut state = own.state.clone();
+            state.update.cloid = None;
+            state.update.order_id = 7;
+            venue.orders.push(venue::Order {
+                state,
+                side: own.side,
+                builder_fee: None,
+            });
+        });
+        machine.run(&mut program, 400).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+        // Its own is withdrawn, the other one is not Keeper's to touch.
+        let venue = machine.venue.0.borrow();
+        let left: Vec<_> = venue
+            .open()
+            .map(|order| order.state.update.order_id)
+            .collect();
+        assert_eq!(left, [7]);
+    });
+}
+
+#[test]
+fn a_deployment_starts_only_if_everything_is_ready() {
+    type Case = (fn(&mut venue::Venue), fn(&NotReady) -> bool);
+    let cases: [Case; 8] = [
+        (
+            |venue| venue.position = Decimal::ONE,
+            |reason| matches!(reason, NotReady::MarketInUse { by, .. } if by.contains("position")),
+        ),
+        (
+            |venue| {
+                let order = keeper_hyperliquid::Order {
+                    asset: 0,
+                    is_buy: true,
+                    price: "40000".parse().unwrap(),
+                    size: "0.001".parse().unwrap(),
+                    reduce_only: false,
+                    order_type: keeper_hyperliquid::OrderType::Limit {
+                        tif: keeper_hyperliquid::Tif::Gtc,
+                    },
+                    cloid: None,
+                };
+                venue.rest(&order);
+            },
+            |reason| matches!(reason, NotReady::MarketInUse { by, .. } if by.contains("order")),
+        ),
+        (
+            |venue| (venue.perp, venue.spot) = (Decimal::ONE, Decimal::from(500)),
+            |reason| matches!(reason, NotReady::FundsOnSpotSide { .. }),
+        ),
+        (
+            |venue| venue.perp = Decimal::from(99),
+            |reason| matches!(reason, NotReady::NotEnoughFunds { .. }),
+        ),
+        (
+            |venue| venue.mode = FundsMode::Unified,
+            |reason| matches!(reason, NotReady::NotEnoughFunds { .. }),
+        ),
+        (
+            |venue| venue.mode = FundsMode::Other("portfolioMargin".into()),
+            |reason| matches!(reason, NotReady::UnknownFundsMode(_)),
+        ),
+        (
+            |venue| venue.role = Role::Other("missing".into()),
+            |reason| *reason == NotReady::AgentNotApproved(AGENT),
+        ),
+        (
+            // Another account's agent.
+            |venue| venue.role = Role::Agent { user: AGENT },
+            |reason| *reason == NotReady::AgentNotApproved(AGENT),
+        ),
+    ];
+    for (index, (change, expected)) in cases.into_iter().enumerate() {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            machine.venue.by_hand(change);
+            let mut program = machine.boot().await;
+            let result = program.start(dca()).await;
+            let Err(LiveError::NotReady(reason)) = result else {
+                panic!("case {index} started");
+            };
+            assert!(expected(&reason), "case {index}: {reason}");
+            assert_eq!(program.engine().deployments().count(), 0);
+            assert!(machine.venue.0.borrow().sent.is_empty());
+        });
+    }
+}
+
+#[test]
+fn a_wrong_clock_starts_nothing() {
+    for skew in [-3_600_000, -8_000, 8_000, 86_400_000] {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            machine.skew.set(skew);
+            let mut program = machine.boot().await;
+            let result = program.start(dca()).await;
+            assert!(
+                matches!(result, Err(LiveError::NotReady(NotReady::ClockIsWrong(_)))),
+                "{skew}"
+            );
+        });
+    }
+}
+
+/// The clock runs a day ahead for some minutes. The log does not get stuck there.
+#[test]
+fn a_clock_that_jumps_and_is_set_right_does_no_lasting_harm() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        program.start(dca()).await.unwrap();
+        machine.run(&mut program, 70).await;
+        assert_eq!(machine.venue.0.borrow().orders.len(), 1);
+
+        machine.skew.set(86_400_000);
+        machine.run(&mut program, 180).await;
+        assert_eq!(
+            machine.venue.0.borrow().orders.len(),
+            1,
+            "nothing is opened"
+        );
+        let last = |program: &Program| -> Timestamp {
+            program.engine().deployment("test").unwrap().last_time()
+        };
+        assert!(last(&program) <= machine.venue.now());
+
+        machine.skew.set(0);
+        machine.run(&mut program, 600).await;
+        assert_bought_four_times(&machine, &program);
+    });
+}
+
+#[test]
+fn without_an_approval_orders_have_no_builder_fee() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        program.start(dca()).await.unwrap();
+        machine.run(&mut program, 10).await;
+        // Taken back while it runs: one order is refused, the next has no fee.
+        machine.venue.by_hand(|venue| venue.approved_fee = 0);
+        machine.run(&mut program, 600).await;
+        assert_bought_four_times(&machine, &program);
+        let venue = machine.venue.0.borrow();
+        let last = venue.orders.last().unwrap();
+        assert_eq!(last.builder_fee, None);
+        assert_eq!(last.state.update.status, Some(OrderStatus::Filled));
+    });
+}
+
+/// Nothing can be read when the program starts. It waits, and then goes on.
+#[test]
+fn an_unreachable_exchange_is_waited_for() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        program.start(dca()).await.unwrap();
+        machine.run(&mut program, 10).await;
+        machine.venue.by_hand(|venue| venue.is_offline = true);
+        machine.run(&mut program, 100).await;
+        machine.venue.by_hand(|venue| venue.is_offline = false);
+        machine.run(&mut program, 700).await;
+        assert_bought_four_times(&machine, &program);
+    });
+}
+
+/// The machine sleeps for ten minutes. The connection has died meanwhile, but does
+/// not know it, and an order was filled.
+#[test]
+fn after_a_sleep_nothing_is_missed() {
+    let new = puppet(RESTING);
+    let strategy = new.strategy.clone();
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&strategy);
+        let mut program = machine.boot().await;
+        program.start(new).await.unwrap();
+        machine.run(&mut program, 90).await;
+        machine.venue.by_hand(|venue| {
+            venue.cut_silently();
+            venue.fill_first();
+        });
+        // To the program, a sleep looks as if only the wall clock went on.
+        machine.skew.set(600_000);
+        machine.venue.by_hand(|venue| venue.pass(600_000));
+        machine.run(&mut program, 400).await;
+        assert_eq!(pause_reasons(&program), []);
+        let ledger = program.engine().ledger("test").unwrap();
+        assert_eq!(ledger.fills, 1);
+        assert_eq!(ledger.markets()["BTC"].holding.size, number("0.001"));
+    });
+}
+
+/// An order that would open something waits for the fee, a cancellation does not.
+#[test]
+fn what_reduces_risk_does_not_wait_for_the_builder_fee() {
+    let new = puppet(RESTING);
+    let strategy = new.strategy.clone();
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&strategy);
+        let mut program = machine.boot().await;
+        program.start(new).await.unwrap();
+        machine.run(&mut program, 10).await;
+        drop(program);
+        machine.venue.by_hand(|venue| {
+            venue.is_fee_unreadable = true;
+            venue.position = Decimal::ONE;
+        });
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 30).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+        assert_eq!(machine.venue.0.borrow().open().count(), 0);
+    });
+}
+
+/// Without the agent, nobody can find out about a lost cancellation. The position
+/// is compared all the same.
+#[test]
+fn a_request_that_stays_unknown_does_not_stop_the_comparison() {
+    let new = puppet(
+        "start leverage l 1\nl-accepted place low buy 0.001 40000 gtc\ncandle-1 cancel c low",
+    );
+    let strategy = new.strategy.clone();
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&strategy);
+        machine
+            .venue
+            .by_hand(|venue| venue.faults = [None, None, Some(Fault::Lost)].into());
+        let mut program = machine.boot().await;
+        program.start(new).await.unwrap();
+        machine.run(&mut program, 30).await;
+        machine.venue.by_hand(|venue| {
+            venue.is_agent_gone = true;
+            venue.position = Decimal::ONE;
+        });
+        machine.run(&mut program, 400).await;
+        assert_eq!(program.engine().unresolved().unwrap().len(), 1);
+        assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+    });
+}
+
+/// A timer goes off while the program is off, and so does something else: the
+/// position changes. What the timer sets off must not get out before the
+/// comparison.
+#[test]
+fn nothing_is_opened_before_the_first_comparison() {
+    let new = puppet(
+        "start leverage l 1
+start timer t 60000
+l-accepted place low buy 0.001 40000 gtc
+t-fired place more buy 0.001 51000 ioc",
+    );
+    let strategy = new.strategy.clone();
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&strategy);
+        let mut program = machine.boot().await;
+        program.start(new).await.unwrap();
+        machine.run(&mut program, 50).await;
+        drop(program);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+
+        machine.venue.by_hand(|venue| venue.position = Decimal::ONE);
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 60).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+        let deployment = program.engine().deployment("test").unwrap();
+        let state = String::from_utf8(deployment.state().to_vec()).unwrap();
+        assert!(state.contains("more-rejected:paused"), "{state}");
+        assert_eq!(machine.venue.0.borrow().orders.len(), 1);
+    });
+}

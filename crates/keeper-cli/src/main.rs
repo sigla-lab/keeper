@@ -1,6 +1,9 @@
 //! `keeperd`: the long-running daemon and its command line are one binary.
 
+mod daemon;
+mod envelope;
 mod replay;
+mod time;
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -17,11 +20,19 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
+    Init(daemon::Init),
+    Run(daemon::Run),
+    Start(daemon::Start),
+    CheckKeyLeaks(daemon::CheckKeyLeaks),
     Replay(replay::Arguments),
 }
 
 fn main() -> ExitCode {
     let result: Result<(), Box<dyn Error>> = match Arguments::parse().command {
+        Command::Init(arguments) => arguments.run(),
+        Command::Run(arguments) => arguments.run(),
+        Command::Start(arguments) => arguments.run(),
+        Command::CheckKeyLeaks(arguments) => arguments.run(),
         Command::Replay(arguments) => replay::run(&arguments),
     };
     match result {

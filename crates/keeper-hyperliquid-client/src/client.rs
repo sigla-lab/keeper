@@ -1,5 +1,6 @@
 use crate::{
-    event::{Fill, OrderUpdate, TwapFill, WireCandle},
+    account::{AccountState, FundsMode, Leverage, Market, OpenOrder, OrderState, Role, SpotState},
+    event::{Fill, OrderUpdate, TwapFill, WireCandle, decimal},
     limiter::{Limiter, Priority, Reservation},
     transport::{PostError, Transport},
 };
@@ -7,9 +8,10 @@ use keeper_events::{Candle, CandleInterval, Timestamp};
 use keeper_hyperliquid::{
     Action, Address, ExchangeError, Network, OidOrCloid, SignedRequest, Status,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fmt, io, sync::Arc};
-use tokio::sync::Semaphore;
+use std::{fmt, io, sync::Arc, time::Duration};
+use tokio::{sync::Semaphore, time::Instant};
 
 /// Where to connect, and how much of Hyperliquid's limits to use.
 #[derive(Clone, Debug)]
@@ -46,6 +48,16 @@ pub(crate) struct Inner {
     pub transport: Transport,
     pub limiter: Limiter,
     pub websockets: Semaphore,
+}
+
+/// See [`Client::time`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerTime {
+    /// In milliseconds.
+    pub time: Timestamp,
+    /// From when the question was sent until the answer was here. The time spent
+    /// waiting for a turn is not part of it.
+    pub round_trip: Duration,
 }
 
 /// Permission to send one action now. See [`Client::turn`].
@@ -160,20 +172,104 @@ impl Client {
         &self,
         user: Address,
         order: OidOrCloid,
-    ) -> Result<Option<OrderUpdate>, ReadError> {
+    ) -> Result<Option<OrderState>, ReadError> {
         #[derive(Deserialize)]
         #[serde(tag = "status", content = "order", rename_all = "camelCase")]
         enum Answer {
-            Order(OrderUpdate),
+            Order(OrderState),
             UnknownOid,
         }
         let request = InfoRequest::OrderStatus { user, oid: order };
-        Ok(
-            match self.0.info(Priority::Reconcile, 2, &request).await?.0 {
-                Answer::Order(update) => Some(update),
-                Answer::UnknownOid => None,
-            },
-        )
+        Ok(match self.0.ask(LIGHT, &request).await? {
+            Answer::Order(state) => Some(state),
+            Answer::UnknownOid => None,
+        })
+    }
+
+    /// The time at Hyperliquid. It is that of the latest block this server has, so
+    /// it runs a second or two behind.
+    pub async fn time(&self) -> Result<ServerTime, ReadError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            time: Timestamp,
+        }
+        let request = InfoRequest::ExchangeStatus;
+        let (answer, round_trip): (Answer, _) = self.0.timed(LIGHT, &request).await?;
+        Ok(ServerTime {
+            time: answer.time,
+            round_trip,
+        })
+    }
+
+    /// Perpetual positions and what is free on that side of the account.
+    pub async fn account_state(&self, user: Address) -> Result<AccountState, ReadError> {
+        self.0
+            .ask(LIGHT, &InfoRequest::ClearinghouseState { user })
+            .await
+    }
+
+    /// USDC on the spot side that no order holds.
+    pub async fn spot_usdc(&self, user: Address) -> Result<Decimal, ReadError> {
+        let request = InfoRequest::SpotClearinghouseState { user };
+        let state: SpotState = self.0.ask(LIGHT, &request).await?;
+        Ok(state.free_usdc())
+    }
+
+    /// Whether the spot and the perpetual side share their USDC.
+    pub async fn funds_mode(&self, user: Address) -> Result<FundsMode, ReadError> {
+        let mode: String = self
+            .0
+            .ask(HEAVY, &InfoRequest::UserAbstraction { user })
+            .await?;
+        Ok(mode.into())
+    }
+
+    /// All orders that are open, also those that wait for a trigger price.
+    pub async fn open_orders(&self, user: Address) -> Result<Vec<OpenOrder>, ReadError> {
+        self.0
+            .ask(HEAVY, &InfoRequest::FrontendOpenOrders { user })
+            .await
+    }
+
+    /// Leverage and margin mode that the next position in `coin` gets.
+    pub async fn leverage(&self, user: Address, coin: &str) -> Result<Leverage, ReadError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            leverage: Leverage,
+        }
+        let request = InfoRequest::ActiveAssetData { user, coin };
+        let answer: Answer = self.0.ask(HEAVY, &request).await?;
+        Ok(answer.leverage)
+    }
+
+    /// The mark price of a market, as the account `user` would be shown it.
+    pub async fn mark_price(&self, user: Address, coin: &str) -> Result<Decimal, ReadError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            #[serde(deserialize_with = "decimal")]
+            mark_px: Decimal,
+        }
+        let request = InfoRequest::ActiveAssetData { user, coin };
+        let answer: Answer = self.0.ask(HEAVY, &request).await?;
+        Ok(answer.mark_px)
+    }
+
+    /// The highest fee `user` has approved for `builder`, in tenths of a basis
+    /// point. 0 if there is no approval.
+    pub async fn max_builder_fee(&self, user: Address, builder: Address) -> Result<u32, ReadError> {
+        let request = InfoRequest::MaxBuilderFee { user, builder };
+        self.0.ask(HEAVY, &request).await
+    }
+
+    /// What Hyperliquid takes an address for.
+    pub async fn role(&self, user: Address) -> Result<Role, ReadError> {
+        self.0.ask(60, &InfoRequest::UserRole { user }).await
+    }
+
+    /// All perpetuals, delisted ones as well.
+    pub async fn markets(&self) -> Result<Vec<Market>, ReadError> {
+        self.0.markets().await
     }
 }
 
@@ -235,6 +331,30 @@ enum InfoRequest<'a> {
         user: Address,
     },
     Meta,
+    ExchangeStatus,
+    ClearinghouseState {
+        user: Address,
+    },
+    SpotClearinghouseState {
+        user: Address,
+    },
+    UserAbstraction {
+        user: Address,
+    },
+    FrontendOpenOrders {
+        user: Address,
+    },
+    ActiveAssetData {
+        user: Address,
+        coin: &'a str,
+    },
+    MaxBuilderFee {
+        user: Address,
+        builder: Address,
+    },
+    UserRole {
+        user: Address,
+    },
     CandleSnapshot {
         req: CandleRange<'a>,
     },
@@ -247,6 +367,10 @@ struct CandleRange<'a> {
     interval: CandleInterval,
     start_time: Timestamp,
 }
+
+/// The weights of questions; see [`action_weight`] for where they are from.
+const LIGHT: u32 = 2;
+const HEAVY: u32 = 20;
 
 /// The most that one answer to a question about fills or orders holds.
 pub(crate) const PAGE: usize = 2000;
@@ -282,23 +406,16 @@ impl Inner {
         Ok(fills.into_iter().map(|fill| fill.0).collect())
     }
 
-    /// The names of all perpetuals.
-    pub async fn markets(&self) -> Result<Vec<String>, ReadError> {
+    pub async fn markets(&self) -> Result<Vec<Market>, ReadError> {
         #[derive(Deserialize)]
         struct Meta {
             universe: Vec<Market>,
         }
-        #[derive(Deserialize)]
-        struct Market {
-            name: String,
+        let mut meta: Meta = self.ask(HEAVY, &InfoRequest::Meta).await?;
+        for (index, market) in (0..).zip(&mut meta.universe) {
+            market.asset = index;
         }
-        let answer = self.info(Priority::Reconcile, 20, &InfoRequest::Meta).await;
-        let meta: Meta = answer?.0;
-        Ok(meta
-            .universe
-            .into_iter()
-            .map(|market| market.name)
-            .collect())
+        Ok(meta.universe)
     }
 
     /// The latest status changes, oldest first. An order has one entry per change.
@@ -344,20 +461,52 @@ impl Inner {
         Ok(list)
     }
 
-    /// Waits and asks again, a few times, if Hyperliquid answers that this address
-    /// sends too much.
+    /// A question about the account whose weight does not depend on the answer.
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        weight: u32,
+        request: &InfoRequest<'_>,
+    ) -> Result<T, ReadError> {
+        Ok(self.info(Priority::Reconcile, weight, request).await?.0)
+    }
+
+    async fn timed<T: DeserializeOwned>(
+        &self,
+        weight: u32,
+        request: &InfoRequest<'_>,
+    ) -> Result<(T, Duration), ReadError> {
+        let (answer, _, round_trip) = self
+            .info_timed(Priority::Reconcile, weight, request)
+            .await?;
+        Ok((answer, round_trip))
+    }
+
     async fn info<T: DeserializeOwned>(
         &self,
         priority: Priority,
         weight: u32,
         request: &InfoRequest<'_>,
     ) -> Result<(T, Reservation<'_>), ReadError> {
+        let (answer, reservation, _) = self.info_timed(priority, weight, request).await?;
+        Ok((answer, reservation))
+    }
+
+    /// Waits and asks again, a few times, if Hyperliquid answers that this address
+    /// sends too much.
+    async fn info_timed<T: DeserializeOwned>(
+        &self,
+        priority: Priority,
+        weight: u32,
+        request: &InfoRequest<'_>,
+    ) -> Result<(T, Reservation<'_>, Duration), ReadError> {
         let request = serde_json::to_string(request).expect("requests hold only encodable types");
         let mut attempts = 0;
         loop {
             attempts += 1;
             let reservation = self.limiter.acquire(priority, weight).await;
+            let asked = Instant::now();
             let answer = self.transport.post("/info", request.clone()).await;
+            let round_trip = asked.elapsed();
             let (status, body) = answer.map_err(|error| match error {
                 PostError::NotSent(reason) | PostError::NoAnswer(reason) => {
                     ReadError::Connection(reason)
@@ -375,7 +524,7 @@ impl Inner {
                 _ => return Err(ReadError::Http { status, body }),
             }
             return match serde_json::from_str(&body) {
-                Ok(answer) => Ok((answer, reservation)),
+                Ok(answer) => Ok((answer, reservation, round_trip)),
                 Err(error) => Err(ReadError::Unreadable {
                     reason: error.to_string(),
                     body,

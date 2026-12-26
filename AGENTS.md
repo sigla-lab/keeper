@@ -27,6 +27,7 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-cli` | The `keeperd` binary: daemon and command line in one |
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
 | `crates/keeper-hyperliquid-client` | The connection to Hyperliquid: limits, priorities, subscriptions and recovery. Holds no key |
+| `crates/keeper-live` | Drives the engine against the real Hyperliquid: sending, looking up, reconciling, checks before a start, the builder fee |
 | `crates/keeper-agent-key` | Creates, stores and uses the agent key. The only crate that touches key storage |
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
@@ -65,6 +66,31 @@ With `--envelope crates/keeper-engine/tests/data/envelope.json`, the intents go
 through the risk gate and the ledger to a simulated exchange, which fills them from
 the candles and answers. The file must then have no answers, order updates or fills
 of its own.
+
+## Trade on testnet
+
+`keeperd` only knows testnet so far. Use a throwaway account: its key goes into a
+file outside the repository, and `testnet_account` does with it what a user would
+do.
+
+```bash
+cargo build -p keeper-cli && cargo build -p keeper-live --example testnet_account
+target/debug/examples/testnet_account "$key_file" new        # prints the address
+# send it testnet USDC, then:
+target/debug/examples/testnet_account "$key_file" to-perp 90
+target/debug/keeperd init --data "$data" --account "$address"  # prints agent and builder
+target/debug/examples/testnet_account "$key_file" approve "$agent" "$builder"
+target/debug/keeperd start --data "$data" target/strategies/packages/dca \
+  --params params.json --envelope envelope.json
+target/debug/keeperd run --data "$data"                       # goes on after a stop
+target/debug/keeperd check-key-leaks --data "$data" keeperd.log
+```
+
+- `init` puts the agent key into the login keychain. With an ad-hoc signature, only
+  the very same binary can read it again, so keep a copy of the one you began with.
+- Give the money back and delete both keys afterwards. The keychain item is a
+  generic password of the service `pro.sigla.keeperd`; its account is the address
+  of the agent.
 
 ## No floats
 

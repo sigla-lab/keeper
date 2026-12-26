@@ -312,6 +312,7 @@ fn plain_cases() -> Vec<(&'static str, Action)> {
             "schedule_cancel_clear",
             Action::ScheduleCancel { time: None },
         ),
+        ("noop", Action::Noop),
     ]
 }
 
@@ -471,12 +472,12 @@ fn check(file: &str) -> usize {
 
 #[test]
 fn matches_nktkas_sdk() {
-    assert_eq!(check(include_str!("../vectors/nktkas.json")), 86);
+    assert_eq!(check(include_str!("../vectors/nktkas.json")), 88);
 }
 
 #[test]
 fn matches_official_python_sdk() {
-    assert_eq!(check(include_str!("../vectors/python.json")), 86);
+    assert_eq!(check(include_str!("../vectors/python.json")), 88);
 }
 
 /// Constants from `tests/signing_test.py` of the official Python SDK. The

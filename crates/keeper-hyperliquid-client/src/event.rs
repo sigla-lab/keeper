@@ -29,6 +29,13 @@ pub enum Event {
     /// Hyperliquid does not announce the end of a candle. It shows only when a
     /// trade opens a later one, which takes a while in a quiet market.
     CandleClosed(Candle),
+    /// The mark price of one of [`FeedConfig::prices`](crate::FeedConfig::prices)
+    /// changed. It comes without a time, and nothing is made up for after a lost
+    /// connection.
+    MarkPrice {
+        market: String,
+        price: Decimal,
+    },
     /// So many candles were missed that Hyperliquid no longer had all of them. It
     /// keeps the latest 5000. The next one delivered comes after a gap.
     CandlesLost {
@@ -47,6 +54,12 @@ pub enum Event {
     CandlesRefused {
         market: String,
         interval: CandleInterval,
+        message: String,
+    },
+    /// There will be no mark prices of this market. The rest of the feed goes on
+    /// without them.
+    PricesRefused {
+        market: String,
         message: String,
     },
     /// Hyperliquid sent something this version cannot read. It may have been a
@@ -117,6 +130,7 @@ pub(crate) enum Message {
     UserTwapSliceFills(UserTwapFills),
     OrderUpdates(Vec<OrderUpdate>),
     Candle(WireCandle),
+    ActiveAssetCtx(WirePrice),
     /// Anything else, with the reason.
     #[serde(skip)]
     Unreadable(String),
@@ -131,6 +145,20 @@ pub(crate) struct UserFills {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UserTwapFills {
     pub twap_slice_fills: Vec<TwapFill>,
+}
+
+/// One message of the channel with the prices of a market.
+#[derive(Debug, Deserialize)]
+pub(crate) struct WirePrice {
+    pub coin: String,
+    pub ctx: Prices,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Prices {
+    #[serde(deserialize_with = "decimal")]
+    pub mark_px: Decimal,
 }
 
 /// A [`Candle`] in Hyperliquid's form.
@@ -285,7 +313,7 @@ fn candle<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Candle, D::Error
     })
 }
 
-fn side<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Side, D::Error> {
+pub(crate) fn side<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Side, D::Error> {
     #[derive(Deserialize)]
     enum Raw {
         /// Bid.
@@ -300,12 +328,12 @@ fn side<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Side, D::Error> {
 }
 
 /// Never rounds: what does not fit is an error.
-fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+pub(crate) fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     let text = String::deserialize(deserializer)?;
     Decimal::from_str_exact(&text).map_err(D::Error::custom)
 }
 
-fn cloid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Cloid>, D::Error> {
+pub(crate) fn cloid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Cloid>, D::Error> {
     Option::<String>::deserialize(deserializer)?
         .map(|text| text.parse().map_err(D::Error::custom))
         .transpose()
@@ -329,5 +357,8 @@ pub(crate) enum Subscription {
     Candle {
         coin: String,
         interval: CandleInterval,
+    },
+    ActiveAssetCtx {
+        coin: String,
     },
 }

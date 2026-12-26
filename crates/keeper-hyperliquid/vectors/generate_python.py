@@ -130,6 +130,7 @@ for net in ("Mainnet", "Testnet"):
     call("margin_remove", lambda c: c.update_isolated_margin(-1.0, "ETH"))
     call("schedule_cancel", lambda c: c.schedule_cancel(EXPIRES))
     call("schedule_cancel_clear", lambda c: c.schedule_cancel(None))
+    call("noop", lambda c: c.noop(NONCE))
     call("approve_builder_fee", lambda c: c.approve_builder_fee(BUILDER, "0.05%"), l1=False)
     call("usd_send", lambda c: c.usd_transfer("1", AGENT), l1=False)
     call("usd_class_transfer", lambda c: c.usd_class_transfer("1", True), l1=False)

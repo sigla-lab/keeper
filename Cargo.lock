@@ -1310,12 +1310,19 @@ name = "keeper-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "getrandom 0.4.4",
+ "hex",
+ "keeper-agent-key",
  "keeper-engine",
  "keeper-events",
+ "keeper-hyperliquid",
+ "keeper-hyperliquid-client",
+ "keeper-live",
  "keeper-strategy-build",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1377,6 +1384,24 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower-service",
+]
+
+[[package]]
+name = "keeper-live"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "getrandom 0.4.4",
+ "keeper-agent-key",
+ "keeper-engine",
+ "keeper-events",
+ "keeper-hyperliquid",
+ "keeper-hyperliquid-client",
+ "keeper-strategy-build",
+ "rust_decimal",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

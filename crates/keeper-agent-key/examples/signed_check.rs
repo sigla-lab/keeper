@@ -10,10 +10,6 @@
 //! ```
 
 #[cfg(target_os = "macos")]
-#[path = "../src/leaks.rs"]
-mod leaks;
-
-#[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     match macos::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -32,10 +28,9 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use crate::leaks;
     use keeper_agent_key::AgentKeyStore;
     use keeper_hyperliquid::{Action, Address, Cancel, L1Request, Network};
-    use security_framework::os::macos::{keychain::SecKeychain, passwords::find_generic_password};
+    use security_framework::os::macos::passwords::find_generic_password;
     use std::{error::Error, fs, path::Path};
     use zeroize::Zeroizing;
 
@@ -74,19 +69,15 @@ mod macos {
                 let (_, mut item) = find_generic_password(None, service, address)?;
                 item.set_password(&key[..])?;
             }
-            ("scan", [address, dir]) => scan(service, address.parse()?, Path::new(dir))?,
+            ("scan", [address, dir]) => scan(&store, address.parse()?, Path::new(dir))?,
             ("destroy", []) => store.destroy_all()?,
             _ => return Err("unknown command".into()),
         }
         Ok(())
     }
 
-    /// The crate does not give out the key, so this reads the item itself. That
-    /// works because it carries the same signature. The key is never printed.
-    fn scan(service: &str, address: Address, dir: &Path) -> Result<()> {
-        let keychain = SecKeychain::default()?;
-        let (stored, _) = keychain.find_generic_password(service, &address.to_string())?;
-        let key: Zeroizing<[u8; 32]> = Zeroizing::new(stored.as_ref().try_into()?);
+    fn scan(store: &AgentKeyStore, address: Address, dir: &Path) -> Result<()> {
+        let search = store.search(address)?;
         let (mut files, mut bytes) = (0, 0);
         let mut pending = vec![dir.to_owned()];
         while let Some(path) = pending.pop() {
@@ -97,7 +88,7 @@ mod macos {
                 continue;
             }
             let data = fs::read(&path)?;
-            if let Some(form) = leaks::find(&data, &key) {
+            if let Some(form) = search.find(&data) {
                 return Err(format!("{} holds the key as {form}", path.display()).into());
             }
             files += 1;

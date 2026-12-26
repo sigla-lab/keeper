@@ -1,0 +1,180 @@
+{
+  "description": "Statements signed with the identity key. Format: see \"Vectors\" in protocol/README.md.",
+  "keys": {
+    "identity": {
+      "comment": "the Keeper",
+      "algorithm": "ed25519",
+      "private_key": "d218d6577e337c1aa09873bc8296bb34ea36f4718c92c97b1a681b8abb9e14a3",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef"
+    },
+    "other_identity": {
+      "comment": "some other Keeper",
+      "algorithm": "ed25519",
+      "private_key": "e0e268c2538695990225a5e70e755b5c17fad132150f67519d158adb2111138f",
+      "public_key": "720ffc87f01caaf6c2be923b81aed1ab7362b27ababa2c3f8c7ab4ddbb12ca53"
+    },
+    "channel": {
+      "comment": "the Keeper's static channel key",
+      "algorithm": "p256",
+      "private_key": "234fda96c57842bbe923fcfd39951e78ef2db01070e9c0422dd6325e1c6a2246",
+      "public_key": "0412ddac4b4768b31ba5584bb58c7b5cc3a040c8db9d0955af15f893a7e9284d83dc4cc23b6dce69d3bf6348f0b95f4fdc76aadf751ff20bdf8530dca156a2de1d"
+    }
+  },
+  "messages": [
+    {
+      "name": "agent-attestation-testnet",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "json": {
+        "protocolVersion": 1,
+        "agentAddress": "oaGhoaGhoaGhoaGhoaGhoaGhoaE=",
+        "masterAddress": "srKysrKysrKysrKysrKysrKysrI=",
+        "network": "NETWORK_TESTNET",
+        "agentValidUntilMs": "1806019200000",
+        "issuedAtMs": "1798243200000",
+        "expiresAtMs": "1798244100000"
+      },
+      "encoded": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa34"
+    },
+    {
+      "name": "agent-attestation-mainnet",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "json": {
+        "protocolVersion": 1,
+        "agentAddress": "oaGhoaGhoaGhoaGhoaGhoaGhoaE=",
+        "masterAddress": "srKysrKysrKysrKysrKysrKysrI=",
+        "network": "NETWORK_MAINNET",
+        "agentValidUntilMs": "1806019200000",
+        "issuedAtMs": "1798243200000",
+        "expiresAtMs": "1798244100000"
+      },
+      "encoded": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200128808888f9c7343080d896fdaa3438a0cfcdfdaa34"
+    },
+    {
+      "name": "signed-agent-attestation",
+      "type": "sigla.keeper.identity.v1.SignedAgentAttestation",
+      "json": {
+        "attestation": "CAESFKGhoaGhoaGhoaGhoaGhoaGhoaGhGhSysrKysrKysrKysrKysrKysrKysiACKICIiPnHNDCA2Jb9qjQ4oM/N/ao0",
+        "signature": "WRuw40p4NbpmlY4z3uGuzwVscIheEGPOTi7TsAixtr7ReBdT70ZpRefb2Rw8VL/tmAgtQbsFn9xZzQNU0K5BBQ=="
+      },
+      "encoded": "0a4508011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa341240591bb0e34a7835ba66958e33dee1aecf056c70885e1063ce4e2ed3b008b1b6bed1781753ef466945e7dbd91c3c54bfed98082d41bb059fdc59cd0354d0ae4105"
+    },
+    {
+      "name": "channel-key-certificate",
+      "type": "sigla.keeper.identity.v1.ChannelKeyCertificate",
+      "json": {
+        "protocolVersion": 1,
+        "channelPublicKey": "BBLdrEtHaLMbpVhLtYx7XMOgQMjbnQlVrxX4k6fpKE2D3EzCO23OadO/Y0jwuV9P3Haq33Uf8gvfhTDcoVai3h0=",
+        "issuedAtMs": "1798243200000",
+        "expiresAtMs": "1798848000000"
+      },
+      "encoded": "080112410412ddac4b4768b31ba5584bb58c7b5cc3a040c8db9d0955af15f893a7e9284d83dc4cc23b6dce69d3bf6348f0b95f4fdc76aadf751ff20bdf8530dca156a2de1d1880d896fdaa342080e0c89dad34"
+    },
+    {
+      "name": "signed-channel-key-certificate",
+      "type": "sigla.keeper.identity.v1.SignedChannelKeyCertificate",
+      "json": {
+        "certificate": "CAESQQQS3axLR2izG6VYS7WMe1zDoEDI250JVa8V+JOn6ShNg9xMwjttzmnTv2NI8LlfT9x2qt91H/IL34Uw3KFWot4dGIDYlv2qNCCA4MidrTQ=",
+        "signature": "U2rSKlhNhyie543NPA0vbB4BVGW1z2ZwFnaVZwBhInHtoVRuzqRsCCfFJLRcFl9lUSJtxBO24zfmKO3BIqiCDg=="
+      },
+      "encoded": "0a53080112410412ddac4b4768b31ba5584bb58c7b5cc3a040c8db9d0955af15f893a7e9284d83dc4cc23b6dce69d3bf6348f0b95f4fdc76aadf751ff20bdf8530dca156a2de1d1880d896fdaa342080e0c89dad341240536ad22a584d87289ee78dcd3c0d2f6c1e015465b5cf66701676956700612271eda1546ecea46c0827c524b45c165f6551226dc413b6e337e628edc122a8820e"
+    }
+  ],
+  "signatures": [
+    {
+      "name": "attestation",
+      "comment": "An ordinary attestation.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa34",
+      "signature": "591bb0e34a7835ba66958e33dee1aecf056c70885e1063ce4e2ed3b008b1b6bed1781753ef466945e7dbd91c3c54bfed98082d41bb059fdc59cd0354d0ae4105",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "attestation-other-key",
+      "comment": "Signed by a key that was not pinned.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa34",
+      "signature": "dea298045ab3239d315bbf6e1b1fa58e2f5cbeebc17db8baf24b820a0ae58e9e700eeb15822dcf6fe9394b8bc3d03d09c910223ed2e58f63ba60c163e40cf902",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "attestation-payload-changed",
+      "comment": "One bit of the payload differs.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa35",
+      "signature": "591bb0e34a7835ba66958e33dee1aecf056c70885e1063ce4e2ed3b008b1b6bed1781753ef466945e7dbd91c3c54bfed98082d41bb059fdc59cd0354d0ae4105",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "attestation-other-context",
+      "comment": "Signed as a channel key certificate.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa34",
+      "signature": "4f3d5a4b90714ef55fa91116cf294566802407e93b7c1b0f0773ac7746037cbedf16dfaf94495f2ec6268c6ee2ce0c0933c9daba94a158df45a4480691523004",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "attestation-no-context",
+      "comment": "Signed over the bare payload.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa34",
+      "signature": "78a04574e05240f4f4afb9a6bfd71996027a61f7f24a9f602f92bbc3353e3d2380dd8734b06e27f84a0440f25a76fd4b37e588aa723657a4d9ffd41efe2f3c07",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "attestation-reordered-fields",
+      "comment": "The same message with its fields in reverse order. Valid, because the signature covers these bytes.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "38a0cfcdfdaa343080d896fdaa3428808888f9c73420021a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b21214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10801",
+      "signature": "251983e80995901524b0ee7c9b1616f1f8cbf5778ef09a92849a10880d044bc75769d0a650f5828216ac65dc1e623e774fb769f2c4847eb7aabd6954d9ae8100",
+      "valid": true,
+      "reencodes_differently": true
+    },
+    {
+      "name": "attestation-reserialized",
+      "comment": "The previous signature over what an encoder makes of that message. Equal in meaning, but not what was signed.",
+      "type": "sigla.keeper.identity.v1.AgentAttestation",
+      "context": "sigla-keeper/v1/agent-attestation",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa34",
+      "signature": "251983e80995901524b0ee7c9b1616f1f8cbf5778ef09a92849a10880d044bc75769d0a650f5828216ac65dc1e623e774fb769f2c4847eb7aabd6954d9ae8100",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "channel-key",
+      "comment": "An ordinary channel key certificate.",
+      "type": "sigla.keeper.identity.v1.ChannelKeyCertificate",
+      "context": "sigla-keeper/v1/channel-key",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "080112410412ddac4b4768b31ba5584bb58c7b5cc3a040c8db9d0955af15f893a7e9284d83dc4cc23b6dce69d3bf6348f0b95f4fdc76aadf751ff20bdf8530dca156a2de1d1880d896fdaa342080e0c89dad34",
+      "signature": "536ad22a584d87289ee78dcd3c0d2f6c1e015465b5cf66701676956700612271eda1546ecea46c0827c524b45c165f6551226dc413b6e337e628edc122a8820e",
+      "valid": true,
+      "reencodes_differently": false
+    }
+  ]
+}

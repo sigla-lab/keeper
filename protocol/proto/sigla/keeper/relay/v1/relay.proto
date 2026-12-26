@@ -1,0 +1,270 @@
+syntax = "proto3";
+
+// Messages that Keeper and the app exchange with the relay.
+//
+// The relay forwards encrypted frames between the two and is not trusted. What
+// it says here can delay or prevent a connection, never authorize anything: a
+// device is let in by the channel handshake, and that runs inside the frames.
+//
+// Keeper asks for a ticket over HTTPS, then opens one WebSocket with it. An app
+// opens one WebSocket per channel; how the relay authenticates the app's account
+// is not part of this protocol. Every binary WebSocket message is one of the four
+// envelopes KeeperToRelay, RelayToKeeper, ClientToRelay and RelayToClient.
+//
+// A keeper id is the identity public key in lowercase hexadecimal.
+package sigla.keeper.relay.v1;
+
+import "sigla/keeper/identity/v1/identity.proto";
+
+// --- Ticket ---
+
+message TicketClaims {
+  uint32 protocol_version = 1;
+  // Host name of the relay the ticket is for, so that a request captured by one
+  // relay is useless at another.
+  string relay_host = 2;
+  // The relay accepts 60 seconds of difference. Unix time in milliseconds.
+  int64 issued_at_ms = 3;
+  // 16 random bytes. The relay refuses a nonce it has seen.
+  bytes nonce = 4;
+  // The link Keeper stored, or 0 when it has none. With 0 the relay admits it as
+  // unlinked: no client reaches it until it opens pairing.
+  uint64 link_generation = 5;
+}
+
+message SignedTicketClaims {
+  // Serialized TicketClaims.
+  bytes claims = 1;
+  // Ed25519 with the identity key, context `sigla-keeper/v1/relay-ticket`.
+  // 64 bytes.
+  bytes signature = 2;
+}
+
+message IssueTicketRequest {
+  uint32 protocol_version = 1;
+  // 32 bytes. Selects the Keeper; the signature is checked against it.
+  bytes identity_public_key = 2;
+  SignedTicketClaims signed_claims = 3;
+}
+
+message IssueTicketResponse {
+  uint32 protocol_version = 1;
+  oneof result {
+    TicketIssued issued = 2;
+    TicketRefused refused = 3;
+  }
+}
+
+message TicketIssued {
+  // Opaque, valid for one WebSocket connection. Send it in a header, not in the
+  // URL.
+  string ticket = 1;
+  // Unix time in milliseconds.
+  int64 expires_at_ms = 2;
+}
+
+message TicketRefused {
+  TicketRefusalReason reason = 1;
+  // Set for UNSUPPORTED_VERSION: the versions the relay accepts.
+  uint32 min_protocol_version = 2;
+  uint32 max_protocol_version = 3;
+  // Set for CLOCK_SKEW, to help the user find the cause. Keeper must not adjust
+  // its clock to it. Unix time in milliseconds.
+  int64 relay_time_ms = 4;
+}
+
+enum TicketRefusalReason {
+  TICKET_REFUSAL_REASON_UNSPECIFIED = 0;
+  // Keeper is too old or too new. The user has to update; nothing is negotiated.
+  TICKET_REFUSAL_REASON_UNSUPPORTED_VERSION = 1;
+  // Bad signature, wrong host or reused nonce.
+  TICKET_REFUSAL_REASON_INVALID = 2;
+  TICKET_REFUSAL_REASON_CLOCK_SKEW = 3;
+  // The link generation is neither 0 nor the current one: the link was revoked or
+  // replaced.
+  TICKET_REFUSAL_REASON_LINK_REVOKED = 4;
+}
+
+// --- Keeper's WebSocket ---
+
+message KeeperToRelay {
+  uint32 protocol_version = 1;
+  oneof message {
+    KeeperHello hello = 2;
+    KeeperHeartbeat heartbeat = 3;
+    OpenPairing open_pairing = 4;
+    ClosePairing close_pairing = 5;
+    EstablishLink establish_link = 6;
+    RevokeLink revoke_link = 7;
+    KeeperFrame frame = 8;
+    CloseCarrier close_carrier = 9;
+  }
+}
+
+message RelayToKeeper {
+  uint32 protocol_version = 1;
+  oneof message {
+    KeeperWelcome welcome = 2;
+    RelayHeartbeat heartbeat = 3;
+    LinkEstablished link_established = 4;
+    LinkRevoked link_revoked = 5;
+    CarrierOpened carrier_opened = 6;
+    KeeperFrame frame = 7;
+    CarrierClosed carrier_closed = 8;
+    LinkRefused link_refused = 9;
+  }
+}
+
+// First message on the socket, and again whenever the certificate changes.
+message KeeperHello {
+  // Handed to every client that connects. The relay cannot use or change it.
+  sigla.keeper.identity.v1.SignedChannelKeyCertificate channel_key_certificate = 1;
+}
+
+message KeeperWelcome {
+  uint32 heartbeat_interval_ms = 1;
+  // 0 when Keeper is not linked to an account.
+  uint64 link_generation = 2;
+}
+
+message KeeperHeartbeat {
+  // Whether a deployment is trading with real orders. The relay uses it only to
+  // decide whether a "Keeper is offline" notification may be silent.
+  bool has_live_deployment = 1;
+}
+
+// Answer to a heartbeat.
+message RelayHeartbeat {}
+
+// Lets clients of any account connect for the time given, because no account is
+// linked yet. This limits abuse of the relay. It is not what keeps strangers
+// from pairing; the invite proof is.
+//
+// A Keeper whose link was revoked uses it too, to let a phone it has pinned
+// connect and link it again.
+message OpenPairing {
+  // How long, counted from when the relay receives this. ClosePairing ends it
+  // earlier.
+  uint32 open_for_ms = 1;
+}
+
+message ClosePairing {}
+
+// --- Link: which account's clients may reach this Keeper ---
+
+// Links Keeper to the account of the client on this carrier. Answered by
+// LinkEstablished or LinkRefused, or by CarrierClosed if that client is gone.
+message EstablishLink {
+  uint64 carrier_id = 1;
+}
+
+message LinkEstablished {
+  uint64 carrier_id = 1;
+  // Starts at 1 and only grows. Linking again, even to the same account, ends the
+  // previous generation. Keeper stores it and names it in ticket requests.
+  uint64 generation = 2;
+}
+
+message LinkRefused {
+  uint64 carrier_id = 1;
+  LinkRefusalReason reason = 2;
+}
+
+enum LinkRefusalReason {
+  LINK_REFUSAL_REASON_UNSPECIFIED = 0;
+  // The relay cannot do it right now. Trying again may help.
+  LINK_REFUSAL_REASON_UNAVAILABLE = 1;
+  // This account may not link a Keeper.
+  LINK_REFUSAL_REASON_NOT_ALLOWED = 2;
+}
+
+message RevokeLink {
+  uint64 generation = 1;
+}
+
+// Sent when a link ends, whoever ended it. The relay first stores durably that
+// the generation is over, then sends this and closes the connections that
+// belong to it, so that none of them can come back.
+message LinkRevoked {
+  uint64 generation = 1;
+}
+
+// --- Carriers: one client WebSocket, seen from Keeper ---
+
+// A client sent its first frame. Ids are never reused on one Keeper socket.
+message CarrierOpened {
+  uint64 carrier_id = 1;
+}
+
+message KeeperFrame {
+  uint64 carrier_id = 1;
+  // One frame of the encrypted channel, unchanged. At most 65536 bytes.
+  bytes payload = 2;
+}
+
+message CloseCarrier {
+  uint64 carrier_id = 1;
+}
+
+message CarrierClosed {
+  uint64 carrier_id = 1;
+}
+
+// --- The app's WebSocket ---
+
+message ClientToRelay {
+  uint32 protocol_version = 1;
+  oneof message {
+    ClientHeartbeat heartbeat = 2;
+    ClientFrame frame = 3;
+  }
+}
+
+message RelayToClient {
+  uint32 protocol_version = 1;
+  oneof message {
+    KeeperStatus keeper_status = 2;
+    RelayHeartbeat heartbeat = 3;
+    ClientFrame frame = 4;
+    ClientRefused refused = 5;
+    LinkRevoked link_revoked = 6;
+  }
+}
+
+message ClientHeartbeat {}
+
+// One frame of the encrypted channel, unchanged. The first one opens the
+// carrier, so it may only be sent while Keeper is online. The socket carries one
+// channel; when Keeper closes it or goes offline, the relay closes the socket.
+message ClientFrame {
+  // At most 65536 bytes.
+  bytes payload = 1;
+}
+
+// Sent when a client connects, and again when Keeper comes online.
+message KeeperStatus {
+  bool online = 1;
+  // Unix time in milliseconds, 0 if the relay has not seen this Keeper.
+  int64 last_heartbeat_ms = 2;
+  // Set while online. Check it against the pinned identity key, or during
+  // pairing against the key in the pairing code.
+  sigla.keeper.identity.v1.SignedChannelKeyCertificate channel_key_certificate = 3;
+}
+
+// Sent before the relay closes the socket. It is a hint for the user interface,
+// not evidence: the relay could make it up.
+message ClientRefused {
+  ClientRefusalReason reason = 1;
+  // Set for UNSUPPORTED_VERSION: the versions the relay accepts.
+  uint32 min_protocol_version = 2;
+  uint32 max_protocol_version = 3;
+}
+
+enum ClientRefusalReason {
+  CLIENT_REFUSAL_REASON_UNSPECIFIED = 0;
+  CLIENT_REFUSAL_REASON_UNSUPPORTED_VERSION = 1;
+  // The account is not linked to this Keeper and no pairing is open. During
+  // pairing the usual cause is a code that has expired or was used.
+  CLIENT_REFUSAL_REASON_NOT_LINKED = 2;
+  CLIENT_REFUSAL_REASON_TOO_MANY_CONNECTIONS = 3;
+}

@@ -1,0 +1,75 @@
+syntax = "proto3";
+
+// Statements a Keeper signs with its identity key.
+//
+// The identity key is an Ed25519 key that Keeper creates on its own machine. A
+// phone learns the public half from the pairing code on Keeper's screen and
+// pins it, so these statements need no other authority behind them.
+//
+// How signatures are made and checked is the same for the whole protocol: see
+// "Signatures" in protocol/README.md.
+package sigla.keeper.identity.v1;
+
+// The Hyperliquid network a statement is about.
+enum Network {
+  NETWORK_UNSPECIFIED = 0;
+  NETWORK_MAINNET = 1;
+  NETWORK_TESTNET = 2;
+}
+
+// "This is my agent address, for this account." The phone checks it before it
+// signs Hyperliquid's approveAgent for the agent name `sigla-keeperd`. Nothing
+// else vouches for the address, in particular no server.
+//
+// Before approving, the phone checks that the signature is by the identity key
+// it pinned, that the master address and network are its own, that the statement
+// has not expired, and that agent_valid_until_ms is in the future and at most
+// 90 days after issued_at_ms.
+message AgentAttestation {
+  uint32 protocol_version = 1;
+  // 20 bytes.
+  bytes agent_address = 2;
+  // The account the agent will trade for. 20 bytes.
+  bytes master_address = 3;
+  Network network = 4;
+  // When the approval on Hyperliquid ends. The phone puts this exact value in
+  // approveAgent. Unix time in milliseconds.
+  int64 agent_valid_until_ms = 5;
+  // Unix time in milliseconds.
+  int64 issued_at_ms = 6;
+  // When this statement stops being usable for an approval; at most 15 minutes
+  // after issued_at_ms. It keeps an old statement about a replaced key from
+  // being approved later. Unix time in milliseconds.
+  int64 expires_at_ms = 7;
+}
+
+message SignedAgentAttestation {
+  // Serialized AgentAttestation.
+  bytes attestation = 1;
+  // Ed25519, context `sigla-keeper/v1/agent-attestation`. 64 bytes.
+  bytes signature = 2;
+}
+
+// "This is the static key of my encrypted channel." A device checks it against
+// the pinned identity key before it starts a channel handshake.
+//
+// Serialized SignedChannelKeyCertificate is also what the channel library sends
+// back when a device used a channel key that is no longer current. The library
+// treats it as opaque and allows at most 1024 bytes. The device checks such a
+// replacement in the same way, against the same identity key.
+message ChannelKeyCertificate {
+  uint32 protocol_version = 1;
+  // P-256 ECDH public key, uncompressed SEC1 point. 65 bytes.
+  bytes channel_public_key = 2;
+  // Unix time in milliseconds.
+  int64 issued_at_ms = 3;
+  // At most 7 days after issued_at_ms. Unix time in milliseconds.
+  int64 expires_at_ms = 4;
+}
+
+message SignedChannelKeyCertificate {
+  // Serialized ChannelKeyCertificate.
+  bytes certificate = 1;
+  // Ed25519, context `sigla-keeper/v1/channel-key`. 64 bytes.
+  bytes signature = 2;
+}

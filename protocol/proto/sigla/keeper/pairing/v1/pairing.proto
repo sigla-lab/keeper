@@ -1,0 +1,131 @@
+syntax = "proto3";
+
+// Pairing the first phone with a Keeper. The exchange, and why it is safe, is
+// described in protocol/pairing.md. Read that first.
+package sigla.keeper.pairing.v1;
+
+import "sigla/keeper/identity/v1/identity.proto";
+
+// What the pairing code on Keeper's screen contains. The user takes it from the
+// screen to the phone, by camera or by copying the text. It never passes through
+// the relay, a log or a link.
+message PairingInvite {
+  uint32 protocol_version = 1;
+  // Ed25519 public key. 32 bytes.
+  bytes identity_public_key = 2;
+  // 32 random bytes, new for every code.
+  bytes secret = 3;
+  // A hint for wording an error message. The phone never refuses a code because
+  // of it: only Keeper's clock decides. Unix time in milliseconds.
+  int64 expires_at_ms = 4;
+}
+
+// What the phone states about itself. The exact serialized bytes go into the
+// invite proof, the command key's signature, the verification code and the
+// receipt.
+message PairingClaims {
+  uint32 protocol_version = 1;
+  // Which pairing code this answers. 16 bytes, derived from the secret.
+  bytes invite_id = 2;
+  // The Keeper this is meant for. 32 bytes.
+  bytes keeper_identity_public_key = 3;
+  // Must equal the device key that the channel handshake authenticated.
+  // P-256, uncompressed SEC1 point. 65 bytes.
+  bytes device_channel_public_key = 4;
+  // The key that will sign commands. P-256, uncompressed SEC1 point. 65 bytes.
+  bytes command_public_key = 5;
+  // The Hyperliquid account to trade for. 20 bytes.
+  bytes master_address = 6;
+  sigla.keeper.identity.v1.Network network = 7;
+  // Shown in Keeper's terminal. At most 64 bytes of printable ASCII. It is
+  // untrusted text: Keeper prints `?` for every other byte.
+  string device_label = 8;
+}
+
+// Phone to Keeper, the only message on a stream opened with the metadata
+// `sigla.keeper.pairing.v1`.
+message PairingRequest {
+  uint32 protocol_version = 1;
+  // Serialized PairingClaims.
+  bytes claims = 2;
+  // HMAC-SHA256 with the invite secret, context
+  // `sigla-keeper/v1/pairing-proof`. 32 bytes.
+  bytes invite_proof = 3;
+  // ECDSA P-256 with the command key, context
+  // `sigla-keeper/v1/pairing-claims`. r || s, 64 bytes.
+  bytes command_key_signature = 4;
+}
+
+// Keeper to phone, on the same stream: at most one `pending`, then exactly one
+// of the others.
+message PairingResponse {
+  uint32 protocol_version = 1;
+  oneof result {
+    PairingPending pending = 2;
+    PairingAccepted accepted = 3;
+    PairingRejected rejected = 4;
+  }
+}
+
+// The request is valid and Keeper is waiting for the user to compare the
+// verification code and confirm in the terminal. The phone shows its code only
+// now, never earlier.
+message PairingPending {
+  // How long Keeper will wait, counted from now.
+  uint32 confirm_within_ms = 1;
+}
+
+// Keeper has pinned the phone. The phone pins Keeper once it has checked the
+// receipt.
+message PairingAccepted {
+  SignedPairingReceipt receipt = 1;
+  sigla.keeper.identity.v1.SignedAgentAttestation agent_attestation = 2;
+}
+
+// "I pinned the phone that made these claims."
+message PairingReceipt {
+  uint32 protocol_version = 1;
+  // SHA-256 of the claims bytes Keeper received. 32 bytes.
+  bytes claims_sha256 = 2;
+  // Unix time in milliseconds.
+  int64 paired_at_ms = 3;
+}
+
+message SignedPairingReceipt {
+  // Serialized PairingReceipt.
+  bytes receipt = 1;
+  // Ed25519 with the identity key, context `sigla-keeper/v1/pairing-receipt`.
+  // 64 bytes.
+  bytes signature = 2;
+}
+
+// Every reason but TEMPORARY_FAILURE is final: Keeper has not pinned these claims
+// and will not.
+message PairingRejected {
+  PairingRejectionReason reason = 1;
+  // Set for UNSUPPORTED_VERSION: the versions Keeper accepts.
+  uint32 min_protocol_version = 2;
+  uint32 max_protocol_version = 3;
+}
+
+enum PairingRejectionReason {
+  PAIRING_REJECTION_REASON_UNSPECIFIED = 0;
+  PAIRING_REJECTION_REASON_UNSUPPORTED_VERSION = 1;
+  // The proof does not match the code now on screen. Also the answer to someone
+  // who never saw a code, so it says nothing more.
+  PAIRING_REJECTION_REASON_INVALID_PROOF = 2;
+  PAIRING_REJECTION_REASON_INVITE_EXPIRED = 3;
+  // Another phone answered this code first.
+  PAIRING_REJECTION_REASON_INVITE_USED = 4;
+  // The claims are malformed, name another Keeper or another device key, or the
+  // command key's signature is wrong.
+  PAIRING_REJECTION_REASON_INVALID_CLAIMS = 5;
+  // Keeper runs on the other Hyperliquid network.
+  PAIRING_REJECTION_REASON_NETWORK_MISMATCH = 6;
+  // The user said no in the terminal, or did not answer in time.
+  PAIRING_REJECTION_REASON_DECLINED = 7;
+  // Keeper could not finish yet. The phone sends the same request again.
+  PAIRING_REJECTION_REASON_TEMPORARY_FAILURE = 8;
+  // This phone is pinned already, by a request with other claims.
+  PAIRING_REJECTION_REASON_ALREADY_PAIRED = 9;
+}

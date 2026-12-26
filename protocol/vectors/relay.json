@@ -1,0 +1,315 @@
+{
+  "description": "Messages to and from the relay. Format: see \"Vectors\" in protocol/README.md.",
+  "keys": {
+    "identity": {
+      "comment": "the Keeper",
+      "algorithm": "ed25519",
+      "private_key": "d218d6577e337c1aa09873bc8296bb34ea36f4718c92c97b1a681b8abb9e14a3",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef"
+    }
+  },
+  "messages": [
+    {
+      "name": "ticket-claims",
+      "type": "sigla.keeper.relay.v1.TicketClaims",
+      "json": {
+        "protocolVersion": 1,
+        "relayHost": "relay.example",
+        "issuedAtMs": "1798243200000",
+        "nonce": "eDd7UldXtJRCf4kBT5fXmQ==",
+        "linkGeneration": "3"
+      },
+      "encoded": "0801120d72656c61792e6578616d706c651880d896fdaa34221078377b525757b494427f89014f97d7992803"
+    },
+    {
+      "name": "issue-ticket-request",
+      "type": "sigla.keeper.relay.v1.IssueTicketRequest",
+      "json": {
+        "protocolVersion": 1,
+        "identityPublicKey": "51Fo2IhvnwfQpPajEgyYrwudLGtly9x7uftQVf3PnO8=",
+        "signedClaims": {
+          "claims": "CAESDXJlbGF5LmV4YW1wbGUYgNiW/ao0IhB4N3tSV1e0lEJ/iQFPl9eZKAM=",
+          "signature": "8HJ8rWU2ZHF6laHejrgv/iwEpcFg40kG5p7XEZyJ9x+zFnN6cxfCBtkpjf2OeMT8BYeJLEmllk54VTOdPboICw=="
+        }
+      },
+      "encoded": "08011220e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef1a700a2c0801120d72656c61792e6578616d706c651880d896fdaa34221078377b525757b494427f89014f97d79928031240f0727cad653664717a95a1de8eb82ffe2c04a5c160e34906e69ed7119c89f71fb316737a7317c206d9298dfd8e78c4fc0587892c49a5964e7855339d3dba080b"
+    },
+    {
+      "name": "ticket-issued",
+      "type": "sigla.keeper.relay.v1.IssueTicketResponse",
+      "json": {
+        "protocolVersion": 1,
+        "issued": {
+          "ticket": "example-ticket",
+          "expiresAtMs": "1798243260000"
+        }
+      },
+      "encoded": "080112170a0e6578616d706c652d7469636b657410e0ac9afdaa34"
+    },
+    {
+      "name": "ticket-refused-version",
+      "type": "sigla.keeper.relay.v1.IssueTicketResponse",
+      "json": {
+        "protocolVersion": 1,
+        "refused": {
+          "reason": "TICKET_REFUSAL_REASON_UNSUPPORTED_VERSION",
+          "minProtocolVersion": 2,
+          "maxProtocolVersion": 3
+        }
+      },
+      "encoded": "08011a06080110021803"
+    },
+    {
+      "name": "ticket-refused-link-revoked",
+      "type": "sigla.keeper.relay.v1.IssueTicketResponse",
+      "json": {
+        "protocolVersion": 1,
+        "refused": {
+          "reason": "TICKET_REFUSAL_REASON_LINK_REVOKED"
+        }
+      },
+      "encoded": "08011a020804"
+    },
+    {
+      "name": "keeper-hello",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "hello": {
+          "channelKeyCertificate": {
+            "certificate": "CAESQQQS3axLR2izG6VYS7WMe1zDoEDI250JVa8V+JOn6ShNg9xMwjttzmnTv2NI8LlfT9x2qt91H/IL34Uw3KFWot4dGIDYlv2qNCCA4MidrTQ=",
+            "signature": "U2rSKlhNhyie543NPA0vbB4BVGW1z2ZwFnaVZwBhInHtoVRuzqRsCCfFJLRcFl9lUSJtxBO24zfmKO3BIqiCDg=="
+          }
+        }
+      },
+      "encoded": "0801129a010a97010a53080112410412ddac4b4768b31ba5584bb58c7b5cc3a040c8db9d0955af15f893a7e9284d83dc4cc23b6dce69d3bf6348f0b95f4fdc76aadf751ff20bdf8530dca156a2de1d1880d896fdaa342080e0c89dad341240536ad22a584d87289ee78dcd3c0d2f6c1e015465b5cf66701676956700612271eda1546ecea46c0827c524b45c165f6551226dc413b6e337e628edc122a8820e"
+    },
+    {
+      "name": "keeper-heartbeat",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "heartbeat": {
+          "hasLiveDeployment": true
+        }
+      },
+      "encoded": "08011a020801"
+    },
+    {
+      "name": "open-pairing",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "openPairing": {
+          "openForMs": 600000
+        }
+      },
+      "encoded": "0801220408c0cf24"
+    },
+    {
+      "name": "close-pairing",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "closePairing": {}
+      },
+      "encoded": "08012a00"
+    },
+    {
+      "name": "establish-link",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "establishLink": {
+          "carrierId": "7"
+        }
+      },
+      "encoded": "080132020807"
+    },
+    {
+      "name": "revoke-link",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "revokeLink": {
+          "generation": "3"
+        }
+      },
+      "encoded": "08013a020803"
+    },
+    {
+      "name": "keeper-frame",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "frame": {
+          "carrierId": "7",
+          "payload": "Y2lwaGVydGV4dA=="
+        }
+      },
+      "encoded": "0801420e0807120a63697068657274657874"
+    },
+    {
+      "name": "close-carrier",
+      "type": "sigla.keeper.relay.v1.KeeperToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "closeCarrier": {
+          "carrierId": "7"
+        }
+      },
+      "encoded": "08014a020807"
+    },
+    {
+      "name": "keeper-welcome",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "welcome": {
+          "heartbeatIntervalMs": 15000,
+          "linkGeneration": "3"
+        }
+      },
+      "encoded": "080112050898751003"
+    },
+    {
+      "name": "relay-heartbeat",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "heartbeat": {}
+      },
+      "encoded": "08011a00"
+    },
+    {
+      "name": "link-established",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "linkEstablished": {
+          "carrierId": "7",
+          "generation": "3"
+        }
+      },
+      "encoded": "0801220408071003"
+    },
+    {
+      "name": "link-refused",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "linkRefused": {
+          "carrierId": "7",
+          "reason": "LINK_REFUSAL_REASON_UNAVAILABLE"
+        }
+      },
+      "encoded": "08014a0408071001"
+    },
+    {
+      "name": "link-revoked",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "linkRevoked": {
+          "generation": "3"
+        }
+      },
+      "encoded": "08012a020803"
+    },
+    {
+      "name": "carrier-opened",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "carrierOpened": {
+          "carrierId": "7"
+        }
+      },
+      "encoded": "080132020807"
+    },
+    {
+      "name": "carrier-closed",
+      "type": "sigla.keeper.relay.v1.RelayToKeeper",
+      "json": {
+        "protocolVersion": 1,
+        "carrierClosed": {
+          "carrierId": "7"
+        }
+      },
+      "encoded": "080142020807"
+    },
+    {
+      "name": "client-heartbeat",
+      "type": "sigla.keeper.relay.v1.ClientToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "heartbeat": {}
+      },
+      "encoded": "08011200"
+    },
+    {
+      "name": "client-frame",
+      "type": "sigla.keeper.relay.v1.ClientToRelay",
+      "json": {
+        "protocolVersion": 1,
+        "frame": {
+          "payload": "Y2lwaGVydGV4dA=="
+        }
+      },
+      "encoded": "08011a0c0a0a63697068657274657874"
+    },
+    {
+      "name": "keeper-online",
+      "type": "sigla.keeper.relay.v1.RelayToClient",
+      "json": {
+        "protocolVersion": 1,
+        "keeperStatus": {
+          "online": true,
+          "lastHeartbeatMs": "1798243200000",
+          "channelKeyCertificate": {
+            "certificate": "CAESQQQS3axLR2izG6VYS7WMe1zDoEDI250JVa8V+JOn6ShNg9xMwjttzmnTv2NI8LlfT9x2qt91H/IL34Uw3KFWot4dGIDYlv2qNCCA4MidrTQ=",
+            "signature": "U2rSKlhNhyie543NPA0vbB4BVGW1z2ZwFnaVZwBhInHtoVRuzqRsCCfFJLRcFl9lUSJtxBO24zfmKO3BIqiCDg=="
+          }
+        }
+      },
+      "encoded": "080112a30108011080d896fdaa341a97010a53080112410412ddac4b4768b31ba5584bb58c7b5cc3a040c8db9d0955af15f893a7e9284d83dc4cc23b6dce69d3bf6348f0b95f4fdc76aadf751ff20bdf8530dca156a2de1d1880d896fdaa342080e0c89dad341240536ad22a584d87289ee78dcd3c0d2f6c1e015465b5cf66701676956700612271eda1546ecea46c0827c524b45c165f6551226dc413b6e337e628edc122a8820e"
+    },
+    {
+      "name": "client-refused",
+      "type": "sigla.keeper.relay.v1.RelayToClient",
+      "json": {
+        "protocolVersion": 1,
+        "refused": {
+          "reason": "CLIENT_REFUSAL_REASON_NOT_LINKED"
+        }
+      },
+      "encoded": "08012a020802"
+    }
+  ],
+  "signatures": [
+    {
+      "name": "ticket",
+      "comment": "An ordinary ticket request.",
+      "type": "sigla.keeper.relay.v1.TicketClaims",
+      "context": "sigla-keeper/v1/relay-ticket",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "0801120d72656c61792e6578616d706c651880d896fdaa34221078377b525757b494427f89014f97d7992803",
+      "signature": "f0727cad653664717a95a1de8eb82ffe2c04a5c160e34906e69ed7119c89f71fb316737a7317c206d9298dfd8e78c4fc0587892c49a5964e7855339d3dba080b",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "ticket-other-context",
+      "comment": "Signed as a pairing receipt.",
+      "type": "sigla.keeper.relay.v1.TicketClaims",
+      "context": "sigla-keeper/v1/relay-ticket",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "0801120d72656c61792e6578616d706c651880d896fdaa34221078377b525757b494427f89014f97d7992803",
+      "signature": "46758adab405b52191a9c7f01ad40fb6e75e8b269b9fd97aa4f272868f8bcb732cd8245a21e1763006677d7b8ab234a6e2f5da90055ca96866696d73fb22ac0b",
+      "valid": false,
+      "reencodes_differently": false
+    }
+  ]
+}

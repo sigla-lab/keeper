@@ -25,6 +25,7 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-engine` | Deterministic core, strategy host, risk gate, ledger, reconciliation |
 | `crates/keeper-cli` | The `keeperd` binary: daemon and command line in one |
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
+| `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
 | `strategies/*` | Built-in strategies, one crate each |
 | `protocol/` | Protobuf and WIT, the source of truth for every interface. Read `protocol/README.md` before editing |
@@ -109,10 +110,26 @@ they did not.
    - Anything unverified: set it to `in_review`, say what is missing, and do not
      run the advance script.
 
+## Tag the protocol
+
+Other repositories generate their types from a tag `protocol-v<semver>` that
+covers the whole of `protocol/`. When a ticket asks for one, you may create it:
+
+1. Only on a commit of `main` whose `ci-ok` is green, after the pull request is
+   merged.
+2. Pick the number from the table under "Versions" in `protocol/README.md`:
+   incompatible changes raise the major version, additions the minor, comments
+   and vectors the patch. Below 1.0.0, incompatible changes raise the minor.
+3. `git tag -a protocol-v0.1.0 -m "<what changed>" <commit>`, then push that one
+   tag.
+4. Write the tag name on the ticket.
+
+The tag cannot be moved or deleted afterwards. A mistake gets a new tag.
+
 ## Never
 
 - Create a `v*` tag or a GitHub release. Release tags cannot be changed or
-  deleted. If a ticket needs a tag, stop and ask.
+  deleted. If a ticket needs a tag other than `protocol-v*`, stop and ask.
 - Publish to crates.io, npm or any other registry, or remove `publish = false`.
 - Weaken a check, a ruleset or secret scanning to get a change through.
 - Use a self-hosted runner, or an action that is not pinned to a full commit

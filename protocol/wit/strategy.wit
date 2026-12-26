@@ -1,0 +1,351 @@
+/// The interface between the strategy host and a strategy component.
+///
+/// When each event is sent, what each intent does and how failure is reported
+/// is in README.md next to this file. Comments here only cover formats.
+package sigla:strategy@0.1.0;
+
+/// Everything is declared in this one exported interface on purpose: a
+/// component built for the world below then imports nothing, not even types.
+interface strategy {
+  /// A decimal number as text: `-?(0|[1-9][0-9]*)(\.[0-9]+)?`. No exponent, no
+  /// plus sign. Compare values, not text: `1.5` and `1.50` are the same number.
+  type decimal = string;
+
+  /// Milliseconds since the Unix epoch, UTC.
+  type timestamp = u64;
+
+  /// A Hyperliquid coin name exactly as its API spells it, such as `BTC`.
+  type market = string;
+
+  /// A Hyperliquid candle interval, such as `1m`, `4h` or `1d`.
+  type candle-interval = string;
+
+  /// Names one write for the life of a deployment. 1 to 64 characters out of
+  /// `A-Z a-z 0-9 . _ : -`.
+  type intent-key = string;
+
+  /// Names a timer within a deployment. Same characters as `intent-key`.
+  type timer-id = string;
+
+  // ---- Setup ----
+
+  /// What stays the same for the whole life of a deployment.
+  record setup {
+    /// A JSON object with one member per parameter in the manifest. This is the
+    /// exact text whose hash the user approved.
+    params: string,
+    /// The program to install, for a component that runs scripts. `none` for a
+    /// strategy package.
+    script: option<script>,
+  }
+
+  record script {
+    /// File name to show in error messages.
+    name: string,
+    source: string,
+  }
+
+  // ---- Events ----
+
+  record event {
+    /// Position in the deployment's event log. Strictly increasing; gaps are
+    /// possible.
+    seq: u64,
+    /// When the engine recorded the event. This is the only clock a strategy
+    /// has. It never goes backwards within a deployment.
+    time: timestamp,
+    payload: event-payload,
+  }
+
+  variant event-payload {
+    start(start),
+    stop(stop-cause),
+    candle-closed(candle),
+    quote(quote),
+    intent-result(intent-result),
+    order-update(order-update),
+    fill(fill),
+    funding(funding),
+    timer-fired(timer),
+    timer-missed(timer),
+  }
+
+  record start {
+    cause: start-cause,
+    /// Every market of the deployment.
+    markets: list<market-info>,
+    /// Open positions in those markets. A market without one is left out.
+    positions: list<position>,
+  }
+
+  enum start-cause {
+    /// The first event of a new deployment. The state is empty.
+    deployed,
+    /// The deployment continues after a `stop(paused)`.
+    resumed,
+  }
+
+  enum stop-cause {
+    /// The deployment may be resumed later.
+    paused,
+    /// The deployment is over and will not be resumed.
+    ended,
+  }
+
+  record market-info {
+    market: market,
+    class: market-class,
+    /// Decimal places allowed in a size: Hyperliquid's `szDecimals`.
+    size-decimals: u32,
+    /// `none` where the market has no leverage.
+    max-leverage: option<u32>,
+  }
+
+  enum market-class {
+    perp,
+    spot,
+  }
+
+  record position {
+    market: market,
+    /// Positive for long, negative for short.
+    size: decimal,
+    entry-price: decimal,
+  }
+
+  record candle {
+    market: market,
+    interval: candle-interval,
+    open-time: timestamp,
+    close-time: timestamp,
+    open: decimal,
+    high: decimal,
+    low: decimal,
+    close: decimal,
+    /// In units of the coin.
+    volume: decimal,
+    trades: u64,
+  }
+
+  record quote {
+    market: market,
+    mark-price: decimal,
+    /// `none` while the book has no mid.
+    mid-price: option<decimal>,
+    /// `none` for spot.
+    oracle-price: option<decimal>,
+  }
+
+  record intent-result {
+    /// The key of the intent this answers.
+    key: intent-key,
+    outcome: intent-outcome,
+  }
+
+  variant intent-outcome {
+    accepted,
+    rejected(rejection),
+  }
+
+  record rejection {
+    by: rejected-by,
+    /// Stable and machine-readable. The list is open: treat a code you do not
+    /// know like any other rejection.
+    code: string,
+    /// For people. The text may change at any time.
+    message: string,
+  }
+
+  enum rejected-by {
+    /// The engine refused the intent. Nothing was sent.
+    engine,
+    /// Hyperliquid refused it.
+    venue,
+  }
+
+  record order-update {
+    /// The key of the `place-order` that created the order.
+    order: intent-key,
+    market: market,
+    status: order-status,
+    /// Size not filled yet.
+    remaining-size: decimal,
+    /// Hyperliquid's own name for the status, such as `marginCanceled`. The list
+    /// is open: decide on `status`, use this to log or to tell causes apart.
+    detail: string,
+    /// When Hyperliquid changed the status.
+    time: timestamp,
+  }
+
+  enum order-status {
+    /// Working: resting on the book, or waiting for its trigger price.
+    open,
+    /// The trigger price was reached. Not final.
+    triggered,
+    /// Final: filled in full.
+    filled,
+    /// Final: cancelled with some or all of it unfilled, whoever cancelled it.
+    canceled,
+    /// Final: refused by Hyperliquid after it had been accepted, for example
+    /// when a triggered order could not be placed.
+    rejected,
+  }
+
+  record fill {
+    /// The key of the `place-order` that created the order.
+    order: intent-key,
+    market: market,
+    side: side,
+    price: decimal,
+    size: decimal,
+    /// Includes the builder fee. Negative for a rebate.
+    fee: decimal,
+    fee-token: string,
+    /// Hyperliquid's `closedPnl`.
+    closed-pnl: decimal,
+    liquidity: liquidity,
+    /// Hyperliquid's `tid`.
+    trade-id: u64,
+    /// When the trade happened.
+    time: timestamp,
+  }
+
+  enum liquidity {
+    maker,
+    taker,
+  }
+
+  record funding {
+    market: market,
+    /// In USDC. Negative when the position paid, positive when it received.
+    amount: decimal,
+    /// Signed position size the payment was computed on.
+    position-size: decimal,
+    /// Rate for this payment, as a fraction: `0.0000125` is 0.00125%.
+    rate: decimal,
+    time: timestamp,
+  }
+
+  record timer {
+    id: timer-id,
+    /// The time that was asked for, not the time of delivery.
+    at: timestamp,
+  }
+
+  // ---- Intents ----
+
+  variant intent {
+    place-order(place-order),
+    modify-order(modify-order),
+    cancel-order(cancel-order),
+    set-leverage(set-leverage),
+    set-timer(timer),
+    cancel-timer(timer-id),
+    log(log-entry),
+    notify(notification),
+  }
+
+  record place-order {
+    key: intent-key,
+    market: market,
+    side: side,
+    size: decimal,
+    kind: order-kind,
+    reduce-only: bool,
+  }
+
+  enum side {
+    buy,
+    sell,
+  }
+
+  variant order-kind {
+    limit(limit-order),
+    trigger(trigger-order),
+  }
+
+  record limit-order {
+    price: decimal,
+    time-in-force: time-in-force,
+  }
+
+  enum time-in-force {
+    /// Rests until filled or cancelled.
+    gtc,
+    /// Fills at once as far as it can; the rest is cancelled.
+    ioc,
+    /// Only ever rests: refused if it would match at once ("post only").
+    alo,
+  }
+
+  record trigger-order {
+    trigger-price: decimal,
+    direction: trigger-direction,
+    /// Worst acceptable price once triggered. `none` sends a market order.
+    limit-price: option<decimal>,
+  }
+
+  enum trigger-direction {
+    take-profit,
+    stop-loss,
+  }
+
+  /// A field that is `none` stays as it is.
+  record modify-order {
+    key: intent-key,
+    /// The key of the `place-order` that created the order.
+    order: intent-key,
+    /// Size still to be filled from now on, not counting earlier fills.
+    size: option<decimal>,
+    limit-price: option<decimal>,
+    /// Only for a trigger order.
+    trigger-price: option<decimal>,
+  }
+
+  record cancel-order {
+    key: intent-key,
+    /// The key of the `place-order` that created the order.
+    order: intent-key,
+  }
+
+  record set-leverage {
+    key: intent-key,
+    market: market,
+    leverage: u32,
+  }
+
+  record log-entry {
+    level: log-level,
+    message: string,
+  }
+
+  enum log-level {
+    debug,
+    info,
+    warn,
+    error,
+  }
+
+  record notification {
+    title: string,
+    body: string,
+  }
+
+  // ---- Calls ----
+
+  record output {
+    state: list<u8>,
+    intents: list<intent>,
+  }
+
+  /// Called once on every new instance, before anything else.
+  init: func(setup: setup) -> result<_, string>;
+
+  /// The strategy: `(state, event) -> (new state, intents)`.
+  evaluate: func(state: list<u8>, event: event) -> result<output, string>;
+}
+
+/// What a strategy package and the script engine component both implement.
+world strategy-component {
+  export strategy;
+}

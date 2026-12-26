@@ -8,12 +8,13 @@ written by hand.
 |---|---|
 | `proto/` | Protobuf: messages between Keeper, the relay and the app |
 | `vectors/` | Examples that every implementation is tested against |
-| `wit/` | WIT: the interface between the strategy host and a strategy component |
+| [`wit/`](wit/README.md) | WIT: the interface between the strategy host and a strategy component |
+| [`manifest/`](manifest/README.md) | JSON Schema: what a strategy declares about itself |
 | [`pairing.md`](pairing.md) | How a phone and a Keeper come to trust each other |
 
-`wit/` is empty for now. The encrypted channel between Keeper and a device is not
-defined here: its wire format belongs to the channel library. This directory
-defines what runs inside it, and the frames that carry it.
+The encrypted channel between Keeper and a device is not defined here: its wire
+format belongs to the channel library. This directory defines what runs inside it,
+and the frames that carry it.
 
 | Protobuf package | Contents |
 |---|---|
@@ -29,7 +30,8 @@ defines what runs inside it, and the frames that carry it.
   that matches the package name. `buf lint` enforces both.
 - **Published messages only grow.** `scripts/check` runs `buf breaking` (category
   `FILE`) against the commit the branch started from. An incompatible change goes
-  into a new package version.
+  into a new package version. The WIT package has
+  [its own rule](wit/README.md#changing-the-interface).
 - **Every message that travels on its own, and every payload that is signed,
   starts with `uint32 protocol_version = 1`.** A test enforces it. A `Signed…`
   wrapper has none; the payload inside does. The value is 1.

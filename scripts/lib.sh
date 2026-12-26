@@ -25,6 +25,9 @@ use_pinned_toolchain() {
       break
     fi
   done
+  if ! rustup target list --installed | grep -x wasm32-unknown-unknown >/dev/null; then
+    rustup target add wasm32-unknown-unknown
+  fi
   PATH=$(dirname "$(rustup which cargo)"):$PATH
   export PATH
 }

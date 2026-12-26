@@ -76,6 +76,7 @@ run "cargo clippy" cargo clippy --workspace --all-targets --all-features --locke
 run "cargo test" cargo test --workspace --all-features --locked
 run "cargo deny" cargo-deny --workspace --locked check
 run "protocol: no floats" protocol_has_no_floats
+run "protocol: wit" wasm-tools component wit protocol/wit --wasm --output /dev/null
 run "protocol: buf" protobuf
 
 if [ ${#failed[@]} -gt 0 ]; then

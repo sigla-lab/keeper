@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installs the pinned cargo-deny and buf into .tools/bin. scripts/check calls
-# this, so there is no need to run it by hand.
+# Installs the pinned cargo-deny, buf and wasm-tools into .tools/bin.
+# scripts/check calls this, so there is no need to run it by hand.
 #
 # To upgrade a tool, change its version and take the new checksums from the
 # release page of the upstream repository.
@@ -9,6 +9,7 @@ set -euo pipefail
 
 CARGO_DENY_VERSION=0.22.3
 BUF_VERSION=1.76.0
+WASM_TOOLS_VERSION=1.264.0
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
@@ -16,18 +17,24 @@ case "$(uname -s)-$(uname -m)" in
     deny_sha=be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9
     buf_target=Darwin-arm64
     buf_sha=e911a56bc976944429e4435e754a7bcd2431354e797be622eeed891611f2664c
+    wasm_tools_target=aarch64-macos
+    wasm_tools_sha=d62e818727b3ee2d7c90835ab8cf6f0c5aea3eb14e02ea883dc8332b8ee6a3f1
     ;;
   Linux-x86_64)
     deny_target=x86_64-unknown-linux-musl
     deny_sha=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
     buf_target=Linux-x86_64
     buf_sha=a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8
+    wasm_tools_target=x86_64-linux
+    wasm_tools_sha=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1
     ;;
   Linux-aarch64)
     deny_target=aarch64-unknown-linux-musl
     deny_sha=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
     buf_target=Linux-aarch64
     buf_sha=fdb1d5ab6aedbc5b87974e6266ac45c34335fc68675682809871185d0df8ed49
+    wasm_tools_target=aarch64-linux
+    wasm_tools_sha=1646cc35fb7c740c466595608588ee82e98b09f46b3976c6c79340c942df5bda
     ;;
   *) die "no pinned tools for $(uname -s)-$(uname -m)" ;;
 esac
@@ -61,4 +68,12 @@ if [ "$("$bin/buf" --version 2>/dev/null)" != "$BUF_VERSION" ]; then
   fetch "https://github.com/bufbuild/buf/releases/download/v$BUF_VERSION/buf-$buf_target" \
     "$buf_sha" "$tmp/buf"
   install -m 755 "$tmp/buf" "$bin/buf"
+fi
+
+if [ "$("$bin/wasm-tools" --version 2>/dev/null | cut -d' ' -f1-2)" != "wasm-tools $WASM_TOOLS_VERSION" ]; then
+  name=wasm-tools-$WASM_TOOLS_VERSION-$wasm_tools_target
+  fetch "https://github.com/bytecodealliance/wasm-tools/releases/download/v$WASM_TOOLS_VERSION/$name.tar.gz" \
+    "$wasm_tools_sha" "$tmp/wasm-tools.tar.gz"
+  tar -xzf "$tmp/wasm-tools.tar.gz" -C "$tmp"
+  install -m 755 "$tmp/$name/wasm-tools" "$bin/wasm-tools"
 fi

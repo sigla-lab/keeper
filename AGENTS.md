@@ -61,6 +61,11 @@ cargo run -p keeper-cli -- replay target/strategies/packages/dca \
 
 The format of the file is described in `crates/keeper-engine/src/replay.rs`.
 
+With `--envelope crates/keeper-engine/tests/data/envelope.json`, the intents go
+through the risk gate and the ledger to a simulated exchange, which fills them from
+the candles and answers. The file must then have no answers, order updates or fills
+of its own.
+
 ## No floats
 
 Amounts, prices, sizes, margin, profit and fees are decimal types in code and

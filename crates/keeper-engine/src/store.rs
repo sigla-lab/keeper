@@ -1,4 +1,5 @@
-//! The event log and what else has to survive a crash, in one SQLite file.
+//! The event log, the ledger and what else has to survive a crash, in one SQLite
+//! file.
 //!
 //! For every deployment the log holds each event and, next to it, what the
 //! strategy made of it. The strategy's state is kept in its latest version only,
@@ -12,8 +13,9 @@
 //! (SIG-351). So the rule is:
 //!
 //! - Whatever is about to be noticed outside this program is synced first: an
-//!   outcome with an order, a cancellation or a notification in it, and the start
-//!   and stop of a deployment.
+//!   outcome with an order, a cancellation or a notification in it, the note in
+//!   the ledger that a write is being sent, and everything that starts or stops a
+//!   deployment.
 //! - Everything else, market data above all, waits for the next sync, at most
 //!   [`MAX_UNSYNCED_MS`]. An order never has to queue behind it.
 //!
@@ -31,14 +33,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::host::Failure;
 use crate::package::Hash;
 
+mod writes;
+
+pub(crate) use writes::{Progress, WriteRecord, WriteState};
+
 /// How much of the log a power cut may cost, in milliseconds of event time.
 ///
 /// An interim value, chosen from the mid-run report of the wasmtime soak in
 /// SIG-351. To be reviewed when that run is finished.
 pub const MAX_UNSYNCED_MS: u64 = 60_000;
 
-/// Kept in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+/// Kept in `PRAGMA user_version`. No program that wrote version 1 was ever
+/// released, so there is no way from there to here.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -81,6 +88,42 @@ CREATE TABLE timers (
   at         INTEGER NOT NULL,
   PRIMARY KEY (deployment, id)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE ledgers (
+  deployment TEXT PRIMARY KEY REFERENCES deployments (id),
+  -- The deployment's part of the client order ids.
+  tag        INTEGER NOT NULL UNIQUE,
+  envelope   TEXT NOT NULL,
+  ledger     TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Every write that was ever wanted, also those that were refused. They are never
+-- deleted: that a key is in here is what keeps it from being used again.
+CREATE TABLE writes (
+  -- In the order they were wanted.
+  number       INTEGER PRIMARY KEY,
+  cloid        TEXT NOT NULL UNIQUE,
+  deployment   TEXT NOT NULL REFERENCES ledgers (deployment),
+  -- NULL if the engine wanted it and not the strategy.
+  key          TEXT,
+  -- What to send. NULL if the gate refused it.
+  write        TEXT,
+  state        TEXT NOT NULL,
+  submitted_at INTEGER,
+  -- Set if it is settled and was not accepted.
+  rejection    TEXT,
+  -- Whether the strategy was told how it ended.
+  reported     INTEGER NOT NULL,
+  UNIQUE (deployment, key)
+) STRICT;
+CREATE INDEX open_writes ON writes (number) WHERE state <> 'settled';
+CREATE INDEX unreported_writes ON writes (deployment, number) WHERE reported = 0;
+
+-- One row, or none if it was never engaged.
+CREATE TABLE kill_switch (
+  id    INTEGER PRIMARY KEY CHECK (id = 1),
+  state TEXT NOT NULL
+) STRICT;
 ";
 
 #[derive(Debug)]
@@ -157,10 +200,13 @@ pub struct LogEntry {
 pub struct Store {
     connection: Connection,
     /// Event time of the latest commit that was synced.
-    synced: Option<Timestamp>,
+    pub(crate) synced: Option<Timestamp>,
     /// Tests only: how many more commits go through before the program dies.
     #[cfg(test)]
     pub(crate) commits_left: Option<usize>,
+    /// Tests only: nothing can be written.
+    #[cfg(test)]
+    pub(crate) disk_full: bool,
 }
 
 impl Store {
@@ -197,6 +243,8 @@ impl Store {
             synced: None,
             #[cfg(test)]
             commits_left: None,
+            #[cfg(test)]
+            disk_full: false,
         })
     }
 
@@ -217,6 +265,10 @@ impl Store {
         let before = self.connection.total_changes();
         let transaction = self.connection.transaction()?;
         let value = write(&transaction)?;
+        #[cfg(test)]
+        if self.disk_full {
+            return Err(StoreError::Corrupt("the test has filled the disk".into()));
+        }
         transaction.commit()?;
         // SQLite does not sync a transaction that changed nothing.
         if sync && self.connection.total_changes() != before {
@@ -235,21 +287,7 @@ impl Store {
 
     /// Returns `false` if there is a deployment with this id already.
     pub(crate) fn create(&mut self, id: &str, record: &Record) -> Result<bool> {
-        let inserted = self.connection.execute(
-            "INSERT INTO deployments VALUES
-             (:id, :component_hash, :manifest_hash, :params, :status, :running_since, :state)
-             ON CONFLICT DO NOTHING",
-            named_params! {
-                ":id": id,
-                ":component_hash": record.component_hash.to_string(),
-                ":manifest_hash": record.manifest_hash.to_string(),
-                ":params": record.params,
-                ":status": to_json(&record.status)?,
-                ":running_since": to_sql(record.running_since)?,
-                ":state": record.state,
-            },
-        )?;
-        Ok(inserted == 1)
+        insert_deployment(&self.connection, id, record)
     }
 
     pub(crate) fn record(&self, id: &str) -> Result<Option<Record>> {
@@ -454,6 +492,24 @@ impl Store {
     }
 }
 
+fn insert_deployment(connection: &Connection, id: &str, record: &Record) -> Result<bool> {
+    let inserted = connection.execute(
+        "INSERT INTO deployments VALUES
+         (:id, :component_hash, :manifest_hash, :params, :status, :running_since, :state)
+         ON CONFLICT DO NOTHING",
+        named_params! {
+            ":id": id,
+            ":component_hash": record.component_hash.to_string(),
+            ":manifest_hash": record.manifest_hash.to_string(),
+            ":params": record.params,
+            ":status": to_json(&record.status)?,
+            ":running_since": to_sql(record.running_since)?,
+            ":state": record.state,
+        },
+    )?;
+    Ok(inserted == 1)
+}
+
 /// SQLite has no unsigned 64-bit integers.
 fn to_sql(number: u64) -> Result<i64> {
     i64::try_from(number).map_err(|error| corrupt(&error))
@@ -543,11 +599,13 @@ mod tests {
         drop(Store::open(&path).unwrap());
 
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection
+            .pragma_update(None, "user_version", 1000)
+            .unwrap();
         drop(connection);
         assert!(matches!(
             Store::open(&path),
-            Err(StoreError::UnknownVersion(2))
+            Err(StoreError::UnknownVersion(1000))
         ));
     }
 }

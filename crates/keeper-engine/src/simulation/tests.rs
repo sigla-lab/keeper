@@ -1,0 +1,1297 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
+
+use keeper_events::{
+    Candle, CandleInterval, Decimal, Funding, IntentOutcome, MarketClass, MarketInfo, PlaceOrder,
+    Position,
+};
+use keeper_strategy_build::Source;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::*;
+use crate::{
+    Durability, Envelope, Hash, Limits, Package, PauseReason, Refusal, Status, Store, Strategy,
+    StrategyHost, StrategyVersion, Tag, Write,
+};
+
+const DCA_MANIFEST: &str = include_str!("../../../../strategies/dca/manifest.json");
+const MINUTE: Timestamp = 60_000;
+/// When every deployment starts.
+const START: Timestamp = 1_767_225_600_000;
+
+fn number(text: &str) -> Decimal {
+    text.parse().unwrap()
+}
+
+fn compile(manifest: &str, component: Vec<u8>) -> Arc<Strategy> {
+    let package = Package::new(manifest, component).unwrap();
+    let host = StrategyHost::new(Limits::LIVE).unwrap();
+    Arc::new(host.compile(&package).unwrap())
+}
+
+fn markets() -> Vec<MarketInfo> {
+    vec![MarketInfo {
+        market: "BTC".into(),
+        class: MarketClass::Perp,
+        size_decimals: 5,
+        max_leverage: Some(40),
+    }]
+}
+
+/// Generous limits.
+fn envelope(strategy: &Strategy, params: &str) -> Envelope {
+    Envelope {
+        strategy: StrategyVersion::of(strategy),
+        markets: vec!["BTC".into()],
+        allocated_usdc: number("1000"),
+        max_leverage: 2,
+        max_open_orders: 10,
+        max_drawdown_percent: number("50"),
+        params_hash: Hash::of(params.as_bytes()),
+    }
+}
+
+/// The candle that opens this many minutes after the start.
+fn candle(minute: u64, low: &str, high: &str, close: &str) -> Candle {
+    let open_time = START + minute * MINUTE;
+    Candle {
+        market: "BTC".into(),
+        interval: CandleInterval::M1,
+        open_time,
+        close_time: open_time + MINUTE - 1,
+        open: number(close),
+        high: number(high),
+        low: number(low),
+        close: number(close),
+        volume: Decimal::ONE,
+        trades: 1,
+    }
+}
+
+fn at_close(candle: Candle) -> Input {
+    Input::Event {
+        time: candle.close_time,
+        payload: EventPayload::CandleClosed(candle),
+    }
+}
+
+/// A candle in which the price stays where it is.
+fn flat(minute: u64, price: &str) -> Input {
+    at_close(candle(minute, price, price, price))
+}
+
+// ---- DCA ----
+
+static DCA: LazyLock<Arc<Strategy>> = LazyLock::new(|| {
+    let component = keeper_strategy_build::component(Source::Package("keeper-strategy-dca"));
+    compile(DCA_MANIFEST, component.unwrap())
+});
+
+/// Four purchases of 25 USDC, one a minute.
+const DCA_PARAMS: &str = r#"{"market":"BTC","amount_per_purchase":"25","total_amount":"100","interval":60,"max_slippage":"0.5"}"#;
+
+fn dca_envelope() -> Envelope {
+    Envelope {
+        allocated_usdc: number("100"),
+        max_leverage: 1,
+        max_open_orders: 1,
+        ..envelope(&DCA, DCA_PARAMS)
+    }
+}
+
+fn start_dca(store: Store, envelope: Envelope) -> Simulation {
+    let mut engine = Engine::open(store).unwrap();
+    engine
+        .start(
+            "dca",
+            START,
+            DCA.clone(),
+            envelope,
+            DCA_PARAMS,
+            markets(),
+            vec![],
+        )
+        .unwrap();
+    Simulation::new(
+        engine,
+        SimulatedVenue::new(markets(), Fees::default()),
+        START,
+    )
+}
+
+/// Ten minutes in which the price goes up by 100 a minute.
+fn rising() -> Vec<Input> {
+    (0..10)
+        .map(|minute| flat(minute, &(87_500 + minute * 100).to_string()))
+        .collect()
+}
+
+fn run(simulation: &mut Simulation, id: &str, inputs: &[Input]) -> Vec<Step> {
+    inputs
+        .iter()
+        .flat_map(|input| simulation.input(id, input.clone()).unwrap())
+        .collect()
+}
+
+/// Every rejection the strategy was told of, in order.
+fn rejections(simulation: &Simulation, id: &str) -> Vec<(String, String)> {
+    let log = simulation.engine.store().log(id, 0).unwrap();
+    log.into_iter()
+        .filter_map(|entry| match entry.event.payload {
+            EventPayload::IntentResult(result) => match result.outcome {
+                IntentOutcome::Accepted => None,
+                IntentOutcome::Rejected(rejection) => {
+                    Some((result.key.to_string(), rejection.code))
+                }
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// What counts in the end: the exchange, the ledger and the log agree.
+fn assert_consistent(simulation: &Simulation, id: &str) {
+    let ledger = simulation.engine.ledger(id).unwrap();
+    assert_eq!(
+        ledger.markets()["BTC"].holding.size,
+        simulation.venue.position("BTC")
+    );
+    assert_eq!(
+        ledger.open_orders().count(),
+        simulation.venue.open_orders().count()
+    );
+    assert_eq!(simulation.engine.unresolved().unwrap(), []);
+    let ids: BTreeSet<_> = simulation.venue.sent().iter().collect();
+    assert_eq!(ids.len(), simulation.venue.sent().len(), "sent twice");
+    let deployment = simulation.engine.deployment(id).unwrap();
+    deployment.verify(simulation.engine.store()).unwrap();
+
+    // No key has two answers, and none is left without one.
+    let log = simulation.engine.store().log(id, 0).unwrap();
+    let mut wanted = BTreeSet::new();
+    let mut answered = Vec::new();
+    for entry in &log {
+        if let EventPayload::IntentResult(result) = &entry.event.payload {
+            answered.push(result.key.clone());
+        }
+        if let Some(crate::Outcome::Evaluated(intents)) = &entry.outcome {
+            wanted.extend(intents.iter().filter_map(|intent| intent.key().cloned()));
+        }
+    }
+    assert_eq!(answered.len(), wanted.len(), "{answered:?}");
+    assert_eq!(answered.into_iter().collect::<BTreeSet<_>>(), wanted);
+}
+
+#[test]
+fn dca_buys_as_often_and_as_much_as_its_parameters_say() {
+    let mut simulation = start_dca(Store::in_memory().unwrap(), dca_envelope());
+    let steps = run(&mut simulation, "dca", &rising());
+
+    let orders: Vec<_> = simulation
+        .venue
+        .arrived()
+        .iter()
+        .map(|(_, order)| {
+            let keeper_events::OrderKind::Limit(limit) = &order.kind else {
+                panic!("a trigger order");
+            };
+            (
+                order.key.to_string(),
+                order.size.to_string(),
+                limit.price.to_string(),
+            )
+        })
+        .collect();
+    // 25 USDC at the worst price, which is 0.5% above the close.
+    let order = |minute: u64, size: &str, price: &str| {
+        (
+            format!("buy-{}", START + minute * MINUTE),
+            size.to_owned(),
+            price.to_owned(),
+        )
+    };
+    assert_eq!(
+        orders,
+        [
+            order(0, "0.00028", "87937"),
+            order(1, "0.00028", "87937"),
+            order(2, "0.00028", "88038"),
+            order(3, "0.00028", "88138"),
+        ]
+    );
+    for (_, order) in simulation.venue.arrived() {
+        let keeper_events::OrderKind::Limit(limit) = &order.kind else {
+            unreachable!()
+        };
+        let most = order.size * limit.price;
+        assert!(most <= number("25") && most > number("24"), "{most}");
+    }
+
+    // Bought at the closes: 87500 twice, 87600 and 87700.
+    let ledger = simulation.engine.ledger("dca").unwrap();
+    let holding = &ledger.markets()["BTC"].holding;
+    assert_eq!(holding.size, number("0.00112"));
+    assert_eq!(holding.cost, number("98.084"));
+    assert_eq!(ledger.traded, number("98.084"));
+    assert_eq!(ledger.fills, 4);
+    // 0.045% of each, to the sixth decimal: 0.011025 twice, 0.011038, 0.011050.
+    assert_eq!(ledger.fees, number("0.044138"));
+    assert_eq!(rejections(&simulation, "dca"), []);
+    assert_consistent(&simulation, "dca");
+
+    let state = simulation.engine.deployment("dca").unwrap().state();
+    let state = String::from_utf8(state.to_vec()).unwrap();
+    assert!(state.contains(r#""spent":"100""#), "{state}");
+    assert!(state.contains(r#""finished":true"#), "{state}");
+    assert!(!steps.is_empty());
+
+    // Everything it placed can be recognized.
+    let tag = simulation.engine.tag("dca").unwrap();
+    for (cloid, order) in simulation.venue.arrived() {
+        assert_eq!(Tag::of(*cloid), Some(tag));
+        assert_eq!(*cloid, tag.cloid("dca", order.key.as_str(), 0));
+        assert_eq!(
+            simulation.engine.owner(*cloid).unwrap(),
+            Some(("dca".into(), order.key.clone()))
+        );
+    }
+}
+
+#[test]
+fn two_simulations_are_the_same() {
+    let logs = [(); 2].map(|()| {
+        let mut simulation = start_dca(Store::in_memory().unwrap(), dca_envelope());
+        run(&mut simulation, "dca", &rising());
+        simulation.engine.store().log("dca", 0).unwrap()
+    });
+    assert!(logs[0] == logs[1]);
+}
+
+/// Everything a killed program leaves behind: its files, as they are right now.
+fn copy_files(from: &Path, to: &Path) {
+    for file in std::fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+    }
+}
+
+/// Where a killed program leaves its data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    /// Real files, copied while the program still has them open.
+    Files,
+    /// The same database without the files, for tests that kill a lot.
+    Memory,
+}
+
+/// Runs DCA, lets the program die once, and goes on with what it stored. `None` if
+/// it did not die.
+fn run_with_a_crash(disk: Disk, prepare: impl FnOnce(&mut Simulation)) -> Option<Simulation> {
+    let (before, after) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store = match disk {
+        Disk::Files => Store::open(&before.path().join("keeper.db")).unwrap(),
+        Disk::Memory => Store::in_memory().unwrap(),
+    };
+    let mut simulation = start_dca(store, dca_envelope());
+    prepare(&mut simulation);
+
+    let inputs = rising();
+    let died = inputs
+        .iter()
+        .position(|input| simulation.input("dca", input.clone()).is_err())?;
+    let Simulation {
+        engine, venue, now, ..
+    } = simulation;
+    let store = match disk {
+        Disk::Files => {
+            copy_files(before.path(), after.path());
+            Store::open(&after.path().join("keeper.db")).unwrap()
+        }
+        Disk::Memory => engine.into_store(),
+    };
+
+    let mut engine = Engine::open(store).unwrap();
+    assert_eq!(
+        engine.not_loaded().unwrap(),
+        [("dca".into(), dca_envelope())]
+    );
+    engine.load("dca", DCA.clone()).unwrap();
+    let mut simulation = Simulation::new(engine, venue, now);
+    run(&mut simulation, "dca", &inputs[died..]);
+    Some(simulation)
+}
+
+fn orders(simulation: &Simulation) -> &[(keeper_hyperliquid::Cloid, PlaceOrder)] {
+    simulation.venue.arrived()
+}
+
+/// The two moments that matter most, for every request of the run: the leverage
+/// and the four purchases.
+#[test]
+fn a_kill_around_a_request_neither_repeats_nor_loses_it() {
+    let mut undisturbed = start_dca(Store::in_memory().unwrap(), dca_envelope());
+    run(&mut undisturbed, "dca", &rising());
+    let expected = orders(&undisturbed);
+
+    for request in 0..5 {
+        // The exchange has it and nobody knows: found by its id, not sent again.
+        let simulation = run_with_a_crash(Disk::Files, |simulation| {
+            simulation.kill = Some((request, Moment::BeforeTheAnswer))
+        })
+        .unwrap();
+        assert_eq!(orders(&simulation), expected, "{request}");
+        assert_eq!(rejections(&simulation, "dca"), [], "{request}");
+        assert_consistent(&simulation, "dca");
+
+        // The ledger says that it may have been sent, but it was not. The strategy
+        // is told, and spends the money on a later purchase instead.
+        let simulation = run_with_a_crash(Disk::Files, |simulation| {
+            simulation.kill = Some((request, Moment::BeforeSending))
+        })
+        .unwrap();
+        let [(_, code)] = rejections(&simulation, "dca").try_into().unwrap();
+        assert_eq!(code, "never-arrived", "{request}");
+        assert_eq!(orders(&simulation).len(), 4, "{request}");
+        assert_eq!(simulation.engine.ledger("dca").unwrap().fills, 4);
+        assert_consistent(&simulation, "dca");
+    }
+}
+
+/// Kills the program after every single commit. This includes the moment in which
+/// the ledger has a write that was certainly not sent: that one goes out after
+/// the restart.
+#[test]
+fn a_kill_after_any_commit_neither_repeats_nor_loses_an_order() {
+    let mut undisturbed = start_dca(Store::in_memory().unwrap(), dca_envelope());
+    run(&mut undisturbed, "dca", &rising());
+
+    let mut commits = 0;
+    let mut uncertain = 0;
+    while let Some(simulation) = run_with_a_crash(Disk::Memory, |simulation| {
+        simulation.engine.store_for_tests().commits_left = Some(commits + 1);
+    }) {
+        commits += 1;
+        assert_consistent(&simulation, "dca");
+        assert_eq!(simulation.engine.ledger("dca").unwrap().fills, 4);
+        let rejections = rejections(&simulation, "dca");
+        if rejections.is_empty() {
+            assert_eq!(orders(&simulation), orders(&undisturbed), "{commits}");
+        } else {
+            assert_eq!(rejections.len(), 1, "{commits}");
+            assert_eq!(rejections[0].1, "never-arrived", "{commits}");
+            uncertain += 1;
+        }
+    }
+    assert!(commits > 60, "{commits}");
+    assert_eq!(uncertain, 5, "one for each request");
+}
+
+#[test]
+fn a_lost_request_or_answer_does_not_lead_to_a_second_order() {
+    for request in 0..5 {
+        for fault in [Fault::RequestLost, Fault::AnswerLost] {
+            let mut simulation = start_dca(Store::in_memory().unwrap(), dca_envelope());
+            let before = std::iter::repeat_n(None, request);
+            simulation.venue.inject(before.chain([Some(fault)]));
+            run(&mut simulation, "dca", &rising());
+
+            assert_consistent(&simulation, "dca");
+            assert_eq!(orders(&simulation).len(), 4, "{request} {fault:?}");
+            assert_eq!(simulation.engine.ledger("dca").unwrap().fills, 4);
+            let lost = usize::from(fault == Fault::RequestLost);
+            assert_eq!(rejections(&simulation, "dca").len(), lost);
+        }
+    }
+}
+
+#[test]
+fn dca_cannot_spend_more_than_the_envelope_allows() {
+    let envelope = Envelope {
+        allocated_usdc: number("60"),
+        ..dca_envelope()
+    };
+    let mut simulation = start_dca(Store::in_memory().unwrap(), envelope);
+    run(&mut simulation, "dca", &rising());
+    // Two purchases fit, the third would not.
+    assert_eq!(orders(&simulation).len(), 2);
+    let rejections = rejections(&simulation, "dca");
+    assert!(!rejections.is_empty());
+    assert!(
+        rejections
+            .iter()
+            .all(|(_, code)| code == "allocation-exceeded")
+    );
+    assert_consistent(&simulation, "dca");
+}
+
+// ---- The puppet ----
+
+static PUPPET: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    keeper_strategy_build::component(Source::Example {
+        package: "keeper-strategy-sdk",
+        name: "puppet",
+    })
+    .unwrap()
+});
+
+/// A strategy that follows `examples/puppet.rs`, with its parameters.
+fn puppet(script: &str) -> (Arc<Strategy>, String) {
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": "puppet",
+        "version": "0.1.0",
+        "publisher": "test",
+        "title": "Puppet",
+        "description": "Follows a script.",
+        "interface": "sigla:strategy@0.1.0",
+        "markets": [{
+            "market": { "param": "market" },
+            "channels": [{ "type": "candle", "interval": "1m" }]
+        }],
+        "intents": ["place-order", "modify-order", "cancel-order", "set-leverage", "set-timer"],
+        "params": [
+            { "name": "market", "type": "market", "title": "Market" },
+            {
+                "name": "script",
+                "type": "choice",
+                "title": "Script",
+                "options": [{ "value": script, "title": "The only one" }]
+            }
+        ],
+        "backtest": { "fidelity": "none" },
+        "builder_fee": { "tier": "standard" }
+    });
+    let params = json!({ "market": "BTC", "script": script }).to_string();
+    (compile(&manifest.to_string(), PUPPET.clone()), params)
+}
+
+struct Stage {
+    simulation: Simulation,
+    strategy: Arc<Strategy>,
+    minute: u64,
+}
+
+impl Stage {
+    fn new(script: &str) -> Self {
+        Self::with(script, |_| {})
+    }
+
+    fn with(script: &str, change: impl FnOnce(&mut Envelope)) -> Self {
+        let (strategy, params) = puppet(script);
+        let mut envelope = envelope(&strategy, &params);
+        change(&mut envelope);
+        let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+        engine
+            .start(
+                "test",
+                START,
+                strategy.clone(),
+                envelope,
+                &params,
+                markets(),
+                vec![],
+            )
+            .unwrap();
+        let venue = SimulatedVenue::new(markets(), Fees::default());
+        let mut simulation = Simulation::new(engine, venue, START);
+        simulation.exchange().unwrap();
+        Self {
+            simulation,
+            strategy,
+            minute: 0,
+        }
+    }
+
+    fn engine(&mut self) -> &mut Engine {
+        &mut self.simulation.engine
+    }
+
+    fn now(&self) -> Timestamp {
+        self.simulation.now
+    }
+
+    /// The next candle, with a price that does not move.
+    fn flat(&mut self, price: &str) {
+        self.candle(price, price, price);
+    }
+
+    fn candle(&mut self, low: &str, high: &str, close: &str) {
+        let input = at_close(candle(self.minute, low, high, close));
+        self.simulation.input("test", input).unwrap();
+        self.minute += 1;
+    }
+
+    /// What the strategy has heard, in order.
+    fn heard(&self) -> Vec<String> {
+        #[derive(Deserialize)]
+        struct State {
+            heard: Vec<String>,
+        }
+        let state = self.engine_ref().deployment("test").unwrap().state();
+        serde_json::from_slice::<State>(state).unwrap().heard
+    }
+
+    const fn engine_ref(&self) -> &Engine {
+        &self.simulation.engine
+    }
+
+    fn book(&self) -> Vec<String> {
+        let orders = self.simulation.venue.open_orders();
+        orders.map(|order| order.key.to_string()).collect()
+    }
+
+    fn pause_reasons(&self) -> Vec<PauseReason> {
+        let pause = self.engine_ref().ledger("test").unwrap().pause();
+        pause.map_or_else(Vec::new, |pause| {
+            pause.causes.iter().map(|cause| cause.reason).collect()
+        })
+    }
+
+    fn positions(&self) -> Vec<Position> {
+        let size = self.simulation.venue.position("BTC");
+        if size.is_zero() {
+            return vec![];
+        }
+        vec![Position {
+            market: "BTC".into(),
+            size,
+            entry_price: number("90000"),
+        }]
+    }
+
+    fn resume(&mut self) -> Result<(), Error> {
+        let (now, positions) = (self.now(), self.positions());
+        self.engine()
+            .resume("test", now, markets(), positions, false)?;
+        self.simulation.exchange().unwrap();
+        Ok(())
+    }
+
+    fn pause(&mut self) {
+        let now = self.now();
+        let durability = self
+            .engine()
+            .pause("test", now, PauseReason::Requested, "")
+            .unwrap();
+        assert_eq!(durability, Durability::Stored);
+    }
+
+    /// Ends the program and starts it again, with the same files.
+    fn restart(self) -> Self {
+        let Self {
+            simulation,
+            strategy,
+            minute,
+        } = self;
+        let Simulation {
+            engine, venue, now, ..
+        } = simulation;
+        let mut engine = Engine::open(engine.into_store()).unwrap();
+        engine.load("test", strategy.clone()).unwrap();
+        Self {
+            simulation: Simulation::new(engine, venue, now),
+            strategy,
+            minute,
+        }
+    }
+}
+
+fn refused(result: Result<(), Error>) -> Refusal {
+    match result {
+        Err(Error::NotAllowed(refusal)) => refusal,
+        other => panic!("{other:?}"),
+    }
+}
+
+const HOLD: &str = "start leverage l 1
+candle-1 place hold buy 0.001 91000 ioc
+";
+
+// ---- The kill switch ----
+
+#[test]
+fn the_kill_switch_lets_only_what_reduces_risk_through() {
+    let mut stage = Stage::new(&format!(
+        "{HOLD}
+        candle-2 place resting buy 0.001 80000 gtc
+        candle-3 place more buy 0.001 91000 ioc
+        candle-3 leverage l2 2
+        candle-3 modify larger resting 0.002 -
+        candle-3 place protection sell 0.001 99000 gtc reduce-only
+        candle-4 cancel undo resting
+        candle-4 place way-out sell 0.0004 89000 ioc reduce-only
+        candle-5 place again buy 0.001 91000 ioc"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.engine().engage_kill_switch(1), Durability::Stored);
+
+    stage.flat("90000");
+    // What was on the book before stays there: the switch blocks new writes.
+    assert_eq!(stage.book(), ["resting", "protection"]);
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["protection"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.0006"));
+    let refusals = |keys: &[&str]| -> Vec<(String, String)> {
+        keys.iter()
+            .map(|key| ((*key).to_owned(), "kill-switch".to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        rejections(&stage.simulation, "test"),
+        refusals(&["more", "l2", "larger"])
+    );
+
+    // Not paused, so it goes on by itself.
+    assert_eq!(stage.pause_reasons(), []);
+    stage.engine().release_kill_switch(2).unwrap();
+    stage.flat("90000");
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.0016"));
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn dca_does_not_buy_while_the_kill_switch_is_engaged() {
+    let mut simulation = start_dca(Store::in_memory().unwrap(), dca_envelope());
+    let inputs = rising();
+    run(&mut simulation, "dca", &inputs[..2]);
+    let bought = orders(&simulation).len();
+    let _ = simulation.engine.engage_kill_switch(1);
+    run(&mut simulation, "dca", &inputs[2..4]);
+    assert_eq!(orders(&simulation).len(), bought);
+    let rejected = rejections(&simulation, "dca");
+    assert!(!rejected.is_empty());
+    assert!(rejected.iter().all(|(_, code)| code == "kill-switch"));
+
+    simulation.engine.release_kill_switch(2).unwrap();
+    run(&mut simulation, "dca", &inputs[4..]);
+    assert_eq!(orders(&simulation).len(), 4, "the money was still there");
+}
+
+/// What was allowed a moment ago is not sent once the switch is engaged.
+#[test]
+fn the_kill_switch_stops_what_was_not_sent_yet() {
+    let mut stage = Stage::new("start leverage l 1\ncandle-1 place buy buy 0.001 91000 ioc");
+    let payload = EventPayload::CandleClosed(candle(0, "90000", "90000", "90000"));
+    let now = START + MINUTE;
+    stage.engine().handle("test", now, payload).unwrap();
+    let _ = stage.engine().engage_kill_switch(now);
+    assert_eq!(stage.engine().next_request(now).unwrap(), None);
+    assert_eq!(stage.heard().last().unwrap(), "buy-rejected:kill-switch");
+}
+
+#[test]
+fn the_kill_switch_survives_a_restart_and_blocks_starts() {
+    let mut stage = Stage::new("");
+    stage.pause();
+    let _ = stage.engine().engage_kill_switch(5);
+    let first = stage.engine().kill_switch().unwrap();
+    let mut stage = stage.restart();
+    assert_eq!(stage.engine().kill_switch(), Some(first));
+
+    assert_eq!(refused(stage.resume()), Refusal::KillSwitchEngaged);
+    let (strategy, params) = puppet("");
+    let envelope = envelope(&strategy, &params);
+    let started =
+        stage
+            .engine()
+            .start("new", START, strategy, envelope, &params, markets(), vec![]);
+    assert_eq!(refused(started.map(drop)), Refusal::KillSwitchEngaged);
+
+    let _ = stage.engine().engage_kill_switch(6);
+    let second = stage.engine().kill_switch().unwrap();
+    assert_ne!(first.engagement, second.engagement);
+    stage.engine().release_kill_switch(7).unwrap();
+    assert_eq!(
+        refused(stage.engine().release_kill_switch(8)),
+        Refusal::WrongState
+    );
+    assert_eq!(
+        stage.engine().kill_switch().unwrap().engagement,
+        second.engagement
+    );
+    // Releasing it does not resume anybody.
+    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+}
+
+/// Stopping has to work even if the disk does not.
+#[test]
+fn a_stop_that_cannot_be_stored_is_in_force() {
+    let script = format!("{HOLD}candle-2 place more buy 0.001 91000 ioc");
+    // Either nothing was written, or it was and nobody knows.
+    let breaks: [fn(&mut Store); 2] = [
+        |store| store.disk_full = true,
+        |store| store.commits_left = Some(1),
+    ];
+    for break_disk in breaks {
+        let mut stage = Stage::new(&script);
+        stage.flat("90000");
+        break_disk(stage.engine().store_for_tests());
+        let durability = stage
+            .engine()
+            .pause("test", START, PauseReason::Requested, "");
+        assert_eq!(durability.unwrap(), Durability::InMemoryOnly);
+        assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+        stage.engine().store_for_tests().disk_full = false;
+        // The disk works again, and the pause gets there without being asked for
+        // once more.
+        stage.flat("90000");
+        assert_eq!(stage.simulation.venue.arrived().len(), 1);
+        let mut stage = stage.restart();
+        assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+        stage.resume().unwrap();
+
+        let mut stage = Stage::new(&script);
+        stage.flat("90000");
+        break_disk(stage.engine().store_for_tests());
+        assert_eq!(
+            stage.engine().engage_kill_switch(1),
+            Durability::InMemoryOnly
+        );
+        stage.engine().store_for_tests().disk_full = false;
+        stage.flat("90000");
+        assert_eq!(stage.simulation.venue.arrived().len(), 1);
+    }
+}
+
+/// Before anybody can send a request, a power cut can no longer undo that it is
+/// being sent.
+#[test]
+fn a_request_is_synced_before_it_is_handed_out() {
+    let mut stage = Stage::new("start leverage l 1\ncandle-1 place buy buy 0.001 91000 ioc");
+    let payload = EventPayload::CandleClosed(candle(0, "90000", "90000", "90000"));
+    let now = START + MINUTE;
+    stage.engine().handle("test", now, payload).unwrap();
+    assert!(stage.engine().next_request(now + 1).unwrap().is_some());
+    assert_eq!(stage.engine().store_for_tests().synced, Some(now + 1));
+}
+
+// ---- Pauses ----
+
+#[test]
+fn a_pause_withdraws_opening_orders_and_keeps_the_rest() {
+    let mut stage = Stage::new(&format!(
+        "{HOLD}
+        candle-2 place low buy 0.001 80000 gtc
+        candle-2 place lower buy 0.001 70000 gtc
+        candle-2 place protection sell 0.001 99000 gtc reduce-only
+        stop place late buy 0.001 91000 ioc
+        stop cancel mine lower"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    // What reduces risk is sent first.
+    assert_eq!(stage.book(), ["protection", "low", "lower"]);
+
+    // The strategy's own cancellation arrives, the first one of the engine is
+    // lost.
+    let faults = [None, Some(Fault::RequestLost)];
+    stage.simulation.venue.inject(faults);
+    stage.pause();
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.book(), ["protection"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    let heard = stage.heard();
+    assert!(heard.contains(&"late-rejected:paused".into()), "{heard:?}");
+    assert!(heard.contains(&"low-canceled".into()), "{heard:?}");
+    assert_eq!(
+        rejections(&stage.simulation, "test"),
+        [("late".into(), "paused".into())]
+    );
+    assert_consistent(&stage.simulation, "test");
+
+    // No market data while paused, and none is made up for.
+    stage.flat("90000");
+    assert!(!stage.heard().contains(&"candle-3".into()));
+
+    let mut stage = stage.restart();
+    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+    assert_eq!(
+        stage.engine().deployment("test").unwrap().status(),
+        Status::Paused
+    );
+    stage.resume().unwrap();
+    assert_eq!(stage.pause_reasons(), []);
+    assert_eq!(stage.heard().last().unwrap(), "resume");
+    assert_eq!(refused(stage.resume()), Refusal::WrongState);
+}
+
+#[test]
+fn every_pause_has_its_own_name() {
+    let mut stage = Stage::new("");
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        stage.pause();
+        ids.push(
+            stage
+                .engine_ref()
+                .ledger("test")
+                .unwrap()
+                .pause()
+                .unwrap()
+                .id,
+        );
+    }
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+}
+
+#[test]
+fn a_strategy_that_fails_is_paused_and_hears_of_its_timer_later() {
+    let mut stage = Stage::new(&format!(
+        "{HOLD}
+        candle-2 place resting buy 0.001 80000 gtc
+        candle-2 timer wake 1000
+        wake-fired fail"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["resting"]);
+    stage.flat("90000");
+    assert_eq!(stage.pause_reasons(), [PauseReason::StrategyFailed]);
+    let pause = stage.engine_ref().ledger("test").unwrap().pause().unwrap();
+    assert!(pause.causes[0].message.contains("the script says so"));
+    assert_eq!(stage.book(), [""; 0], "its opening orders are cancelled");
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+
+    // Somebody asks for a pause as well. That does not hide the failure.
+    stage.pause();
+    assert_eq!(
+        stage.pause_reasons(),
+        [PauseReason::StrategyFailed, PauseReason::Requested]
+    );
+
+    let mut stage = stage.restart();
+    stage.resume().unwrap();
+    // Without this, a strategy that lives by its timer would never wake up again.
+    let heard = stage.heard();
+    assert_eq!(heard[heard.len() - 2..], ["resume", "wake-missed"]);
+}
+
+#[test]
+fn a_strategy_that_never_gives_up_is_paused() {
+    let mut stage = Stage::with(
+        "candle-1 leverage l# 5\nrejected leverage l# 5",
+        |envelope| envelope.max_leverage = 1,
+    );
+    stage.flat("90000");
+    assert_eq!(stage.pause_reasons(), [PauseReason::StrategyFailed]);
+    let events = stage.heard().len();
+    assert!(events < 40, "{events}");
+}
+
+// ---- The drawdown limit ----
+
+#[test]
+fn a_deployment_that_lost_too_much_never_runs_again() {
+    let new = || {
+        Stage::with(
+            "start leverage l 1
+            candle-1 place hold buy 0.01 91000 ioc
+            candle-3 place more buy 0.001 91000 ioc
+            candle-3 place way-out sell 0.01 70000 ioc reduce-only",
+            |envelope| envelope.max_drawdown_percent = number("10"),
+        )
+    };
+    let mut stage = new();
+    stage.flat("90000");
+    // 1000 allocated and 0.405 of fees: the equity is 999.595, and then 1099.595.
+    stage.flat("100000");
+    assert_eq!(stage.pause_reasons(), []);
+    // The limit is 10% below the highest equity, at 989.6355.
+    stage.flat("89100");
+    assert_eq!(stage.pause_reasons(), []);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    assert_eq!(stage.engine_ref().ledger("test").unwrap().fills, 3);
+
+    let mut stage = new();
+    stage.flat("90000");
+    stage.flat("100000");
+    stage.flat("89000");
+    assert_eq!(stage.pause_reasons(), [PauseReason::DrawdownLimit]);
+    assert_eq!(
+        rejections(&stage.simulation, "test"),
+        [("more".into(), "drawdown-limit".into())]
+    );
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    let mut stage = stage.restart();
+    assert_eq!(refused(stage.resume()), Refusal::DrawdownLimit);
+}
+
+/// The strategy gets no market data then, but the loss is real.
+#[test]
+fn the_drawdown_limit_counts_during_a_pause() {
+    let mut stage = Stage::with(
+        "start leverage l 1\ncandle-1 place hold buy 0.01 91000 ioc",
+        |envelope| envelope.max_drawdown_percent = number("10"),
+    );
+    stage.flat("90000");
+    stage.pause();
+    let id = stage
+        .engine_ref()
+        .ledger("test")
+        .unwrap()
+        .pause()
+        .unwrap()
+        .id;
+    stage.flat("79000");
+    stage.flat("90000");
+    assert_eq!(
+        stage.pause_reasons(),
+        [PauseReason::Requested, PauseReason::DrawdownLimit]
+    );
+    let pause = stage.engine_ref().ledger("test").unwrap().pause().unwrap();
+    assert_ne!(pause.id, id, "a command to resume signed before is void");
+    assert_eq!(refused(stage.resume()), Refusal::DrawdownLimit);
+
+    // While it runs, it does not depend on the candles the strategy asked for.
+    let mut stage = Stage::with(
+        "start leverage l 1\ncandle-1 place hold buy 0.01 91000 ioc",
+        |envelope| envelope.max_drawdown_percent = number("10"),
+    );
+    stage.flat("90000");
+    let now = stage.now();
+    let mut mark = |price: &str, time| {
+        let price = number(price);
+        stage.engine().mark_price(now, "BTC", price, time).unwrap();
+        stage.pause_reasons()
+    };
+    assert_eq!(mark("70000", now - 1), [], "an old price told again");
+    assert_eq!(mark("79000", now), [PauseReason::DrawdownLimit]);
+    assert_eq!(
+        stage.engine_ref().deployment("test").unwrap().status(),
+        Status::Paused
+    );
+}
+
+// ---- Positions that changed from outside ----
+
+#[test]
+fn a_changed_position_has_to_be_accepted() {
+    let mut stage = Stage::new(HOLD);
+    stage.flat("90000");
+    stage.pause();
+    let sold = |stage: &mut Stage, accept| {
+        let now = stage.now();
+        stage
+            .engine()
+            .resume("test", now, markets(), vec![], accept)
+            .map(drop)
+    };
+    assert_eq!(refused(sold(&mut stage, false)), Refusal::PositionMismatch);
+    let before = stage
+        .engine_ref()
+        .ledger("test")
+        .unwrap()
+        .equity(number("1000"));
+    sold(&mut stage, true).unwrap();
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.markets()["BTC"].holding.size, Decimal::ZERO);
+    assert_eq!(ledger.equity(number("1000")), before);
+
+    // Found by reconciliation, and since then undone by hand.
+    let mut stage = Stage::new("");
+    let now = stage.now();
+    let _ = stage
+        .engine()
+        .pause("test", now, PauseReason::PositionMismatch, "")
+        .unwrap();
+    assert_eq!(refused(stage.resume()), Refusal::PositionMismatch);
+}
+
+// ---- What the strategy hears ----
+
+/// Hyperliquid may report an order before the answer to its request is here, or
+/// when that is lost.
+#[test]
+fn the_result_comes_before_everything_else_about_an_order() {
+    let mut stage = Stage::new(HOLD);
+    stage.simulation.venue.inject([Some(Fault::AnswerLost)]);
+    stage.flat("90000");
+    assert_eq!(
+        stage.heard(),
+        [
+            "start",
+            "l-accepted",
+            "candle-1",
+            "hold-accepted",
+            "hold-filled",
+            "hold-fill"
+        ]
+    );
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn a_used_key_is_ignored() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place buy buy 0.001 91000 ioc
+        candle-1 place buy buy 0.002 91000 ioc
+        candle-2 place buy buy 0.003 91000 ioc
+        candle-2 leverage buy 2
+        candle-3 place zero buy 0.001 80000 ioc
+        candle-4 place zero buy 0.001 91000 ioc",
+    );
+    for _ in 0..4 {
+        stage.flat("90000");
+    }
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    assert_eq!(
+        rejections(&stage.simulation, "test"),
+        [("zero".into(), "ioc-cancel".into())],
+        "also after a rejection"
+    );
+    assert_consistent(&stage.simulation, "test");
+}
+
+/// Turned down for good, because it never arrived, and then it is there.
+#[test]
+fn an_order_that_must_not_exist_pauses_the_deployment() {
+    let mut stage = Stage::new("start leverage l 1\ncandle-1 place buy buy 0.001 80000 gtc");
+    let payload = EventPayload::CandleClosed(candle(0, "90000", "90000", "90000"));
+    let now = START + MINUTE;
+    stage.engine().handle("test", now, payload).unwrap();
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    let engine = stage.engine();
+    engine.answered(now, request.id, Answer::Unknown).unwrap();
+    engine.answered(now, request.id, Answer::Unknown).unwrap();
+    assert_eq!(engine.unresolved().unwrap(), std::slice::from_ref(&request));
+    engine
+        .answered(now, request.id, Answer::NeverArrived)
+        .unwrap();
+
+    stage.simulation.venue.send(&request, now);
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.pause_reasons(), [PauseReason::PositionMismatch]);
+    assert!(!stage.heard().contains(&"buy-open".into()));
+    assert_eq!(stage.book(), [""; 0], "and it is cancelled");
+
+    // History is told again after a restart. This is not news.
+    let mut stage = stage.restart();
+    let now = stage.now();
+    stage
+        .engine()
+        .resume("test", now, markets(), vec![], true)
+        .unwrap();
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.pause_reasons(), []);
+}
+
+/// A rate limit, for example. The order would stay open otherwise.
+#[test]
+fn a_refused_withdrawal_is_tried_again() {
+    let mut stage = Stage::new("start leverage l 1\ncandle-1 place buy buy 0.001 80000 gtc");
+    stage.flat("90000");
+    stage.pause();
+    let now = stage.now();
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    assert!(matches!(request.write, Write::Cancel { .. }));
+    let refusal = Answer::Rejected {
+        code: "rate-limit".into(),
+        message: String::new(),
+    };
+    stage.engine().answered(now, request.id, refusal).unwrap();
+    assert_eq!(stage.engine().next_request(now).unwrap(), None);
+    let later = now + 10_000;
+    stage.engine().poll(later).unwrap();
+    let again = stage.engine().next_request(later).unwrap().unwrap();
+    assert_eq!(again.write, request.write);
+    assert_ne!(again.id, request.id);
+}
+
+// ---- The exchange ----
+
+#[test]
+fn a_limit_order_fills_only_when_the_price_goes_through_it() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place buy buy 0.001 89000 gtc
+        candle-1 place sell sell 0.001 91000 gtc
+        candle-4 modify lower sell - 90500
+        candle-6 place now buy 0.001 90001 gtc
+        candle-6 place refused buy 0.001 90001 alo
+        candle-6 place touching buy 0.001 90000 ioc",
+    );
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["buy", "sell"]);
+    // Touching is not enough.
+    stage.candle("89000", "91000", "90000");
+    assert_eq!(stage.book(), ["buy", "sell"]);
+    stage.candle("88999", "91000", "90000");
+    assert_eq!(stage.book(), ["sell"]);
+    stage.flat("90000");
+    stage.candle("90000", "90501", "90000");
+    assert_eq!(stage.book(), [""; 0]);
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    // Bought at 89000, sold at 90500, with 0.015% of each.
+    assert_eq!(ledger.realized_pnl, number("1.5"));
+    assert_eq!(ledger.fees, number("0.026925"));
+
+    stage.flat("90000");
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    assert_eq!(
+        rejections(&stage.simulation, "test"),
+        [
+            ("refused".into(), "bad-alo-px".into()),
+            ("touching".into(), "ioc-cancel".into())
+        ]
+    );
+    assert_consistent(&stage.simulation, "test");
+}
+
+/// Its high and low may have been before the order.
+#[test]
+fn a_candle_that_was_open_already_counts_only_with_its_close() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 timer half 30000
+        half-fired place buy buy 0.001 89000 gtc",
+    );
+    stage.flat("90000");
+    stage.candle("80000", "90000", "90000");
+    assert_eq!(stage.book(), ["buy"]);
+    stage.candle("80000", "90000", "90000");
+    assert_eq!(stage.book(), [""; 0]);
+}
+
+#[test]
+fn the_exchange_refuses_what_hyperliquid_would() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place lot buy 0.0010001 90000 gtc
+        candle-1 place tick buy 0.001 89000.5 gtc
+        candle-1 place value buy 0.0001 90000 gtc
+        candle-1 place reduce sell 0.001 91000 gtc reduce-only",
+    );
+    stage.flat("90000");
+    let expected = [
+        ("reduce", "reduce-only"),
+        ("lot", "lot-size"),
+        ("tick", "tick"),
+        ("value", "min-trade-ntl"),
+    ]
+    .map(|(key, code)| (key.to_owned(), code.to_owned()));
+    assert_eq!(rejections(&stage.simulation, "test"), expected);
+}
+
+// ---- Starting ----
+
+#[test]
+fn an_envelope_for_something_else_does_not_start_anything() {
+    let (strategy, params) = puppet("");
+    let good = envelope(&strategy, &params);
+    let other = Hash::of(b"other");
+    let change = |change: &dyn Fn(&mut Envelope)| {
+        let mut envelope = good.clone();
+        change(&mut envelope);
+        envelope
+    };
+    let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+    let mut start = |id: &str, envelope: Envelope| {
+        engine
+            .start(
+                id,
+                START,
+                strategy.clone(),
+                envelope,
+                &params,
+                markets(),
+                vec![],
+            )
+            .map(drop)
+    };
+    // Each of the five fields counts.
+    for envelope in [
+        change(&|envelope| envelope.strategy.publisher = "other".into()),
+        change(&|envelope| envelope.strategy.id = "other".into()),
+        change(&|envelope| envelope.strategy.version = "0.1.1".into()),
+        change(&|envelope| envelope.strategy.component_hash = other),
+        change(&|envelope| envelope.strategy.manifest_hash = other),
+    ] {
+        assert_eq!(refused(start("test", envelope)), Refusal::StrategyMismatch);
+    }
+    for envelope in [
+        change(&|envelope| envelope.params_hash = other),
+        change(&|envelope| envelope.markets = vec!["ETH".into()]),
+        change(&|envelope| envelope.markets.push("ETH".into())),
+    ] {
+        assert_eq!(refused(start("test", envelope)), Refusal::ParamsMismatch);
+    }
+    for envelope in [
+        change(&|envelope| envelope.markets.clear()),
+        change(&|envelope| envelope.markets.push("BTC".into())),
+        change(&|envelope| envelope.allocated_usdc = Decimal::ZERO),
+        change(&|envelope| envelope.max_leverage = 0),
+        change(&|envelope| envelope.max_open_orders = 0),
+        change(&|envelope| envelope.max_drawdown_percent = Decimal::ZERO),
+        change(&|envelope| envelope.max_drawdown_percent = number("100.1")),
+    ] {
+        assert_eq!(refused(start("test", envelope)), Refusal::InvalidEnvelope);
+    }
+
+    start("test", good.clone()).unwrap();
+    assert_eq!(
+        refused(start("test", good.clone())),
+        Refusal::DeploymentExists
+    );
+    assert_eq!(refused(start("second", good.clone())), Refusal::MarketInUse);
+}
+
+#[test]
+fn a_restart_with_another_strategy_is_refused() {
+    let mut stage = Stage::new("");
+    let store = std::mem::replace(
+        stage.engine(),
+        Engine::open(Store::in_memory().unwrap()).unwrap(),
+    )
+    .into_store();
+    let mut engine = Engine::open(store).unwrap();
+    assert!(matches!(
+        engine.load("test", DCA.clone()),
+        Err(Error::OtherStrategy { .. })
+    ));
+}
+
+#[test]
+fn funding_counts() {
+    let mut stage = Stage::new(HOLD);
+    stage.flat("90000");
+    let funding = |time| {
+        EventPayload::Funding(Funding {
+            market: "BTC".into(),
+            amount: number("-0.25"),
+            position_size: number("0.001"),
+            rate: number("0.0001"),
+            time,
+        })
+    };
+    let time = stage.now() + 1;
+    for _ in 0..2 {
+        let payload = funding(time);
+        stage
+            .simulation
+            .input("test", Input::Event { time, payload })
+            .unwrap();
+    }
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.funding, number("-0.25"), "told twice, counted once");
+}
+
+#[test]
+fn unexpected_input_is_refused() {
+    let mut stage = Stage::new(HOLD);
+    let now = stage.now();
+    let fill = EventPayload::Stop(keeper_events::StopCause::Paused);
+    assert!(stage.engine().handle("test", now, fill.clone()).is_err());
+    let input = Input::Event {
+        time: now,
+        payload: fill,
+    };
+    assert!(matches!(
+        stage.simulation.input("test", input),
+        Err(SimulationError::Unexpected)
+    ));
+}

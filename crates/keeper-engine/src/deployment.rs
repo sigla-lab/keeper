@@ -22,7 +22,11 @@ use keeper_events::{
     Event, EventPayload, Intent, Start, StartCause, StopCause, Timer, TimerId, Timestamp,
 };
 
+use crate::cloid::Tag;
+use crate::engine::Refusal;
+use crate::envelope::Envelope;
 use crate::host::{Failure, HostError, Strategy};
+use crate::ledger::Ledger;
 use crate::manifest::{Declared, InvalidParams};
 use crate::package::Hash;
 use crate::store::{Outcome, Record, Status, Store, StoreError};
@@ -56,6 +60,8 @@ pub enum Error {
     },
     /// The caller may not feed this event, or not now.
     Unexpected(String),
+    /// What was asked for is not allowed, or not now. Nothing changed.
+    NotAllowed(Refusal),
     /// The time does not fit into the log.
     TimeOutOfRange(Timestamp),
     /// Replaying the log led somewhere else. This is a bug, or the log was
@@ -80,6 +86,7 @@ impl fmt::Display for Error {
                 "the deployment belongs to the strategy {expected}, not to {found}"
             ),
             Self::Unexpected(reason) => write!(f, "unexpected event: {reason}"),
+            Self::NotAllowed(refusal) => refusal.fmt(f),
             Self::TimeOutOfRange(time) => write!(f, "{time} is not a time"),
             Self::Diverged { seq: Some(seq) } => {
                 write!(f, "the replay differs from the log at event {seq}")
@@ -100,6 +107,12 @@ impl From<StoreError> for Error {
 impl From<HostError> for Error {
     fn from(error: HostError) -> Self {
         Self::Host(error)
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::NotAllowed(refusal)
     }
 }
 
@@ -176,6 +189,38 @@ impl Deployment {
         Self::open(store, id, strategy)
     }
 
+    /// Makes a new deployment that has a ledger, together with its start. Call
+    /// [`Deployment::poll`] next.
+    pub(crate) fn start(
+        store: &mut Store,
+        id: &str,
+        strategy: Arc<Strategy>,
+        params: &str,
+        now: Timestamp,
+        start: Start,
+        (envelope, ledger): (&Envelope, &Ledger),
+    ) -> Result<(Self, Tag), Error> {
+        check_markets(&strategy.manifest.declared(params)?, &start)?;
+        strategy.check(params)?.map_err(Error::Refused)?;
+        let record = Record {
+            component_hash: strategy.component_hash,
+            manifest_hash: strategy.manifest_hash,
+            params: params.to_owned(),
+            status: Status::Running,
+            running_since: now,
+            state: Vec::new(),
+        };
+        let event = Event {
+            seq: 1,
+            time: now,
+            payload: EventPayload::Start(start),
+        };
+        let tag = store
+            .start(id, &record, envelope, ledger, &event)?
+            .ok_or(Refusal::DeploymentExists)?;
+        Ok((Self::open(store, id, strategy)?, tag))
+    }
+
     /// Continues a deployment after a restart. Call [`Deployment::poll`] next:
     /// it finishes the event that was interrupted, if there was one.
     pub fn open(store: &Store, id: &str, strategy: Arc<Strategy>) -> Result<Self, Error> {
@@ -214,6 +259,27 @@ impl Deployment {
     #[must_use]
     pub const fn status(&self) -> Status {
         self.status
+    }
+
+    /// The text the strategy gets.
+    #[must_use]
+    pub fn params(&self) -> &str {
+        &self.params
+    }
+
+    /// No event in the log is behind this position.
+    pub(crate) fn end_of_log(&self) -> u64 {
+        // If writing an event failed, it may be there all the same.
+        self.last.0 + u64::from(self.stale)
+    }
+
+    /// Puts a timer back that was delivered in vain, unless there is another one
+    /// with its id by now. Only while paused: the next start reports it as
+    /// missed.
+    pub(crate) fn restore_timer(&mut self, store: &mut Store, timer: &Timer) -> Result<(), Error> {
+        store.restore_timer(&self.id, timer)?;
+        self.timers.entry(timer.id.clone()).or_insert(timer.at);
+        Ok(())
     }
 
     /// What the latest successful evaluation returned.
@@ -374,7 +440,7 @@ impl Deployment {
                         ));
                     }
                 }
-                self.check_markets(start)
+                check_markets(&self.declared, start)
             }
             (_, Status::New) => unexpected("the deployment has not started".into()),
             (EventPayload::Stop(StopCause::Paused), Status::Running)
@@ -401,18 +467,6 @@ impl Deployment {
             }
             _ => Ok(()),
         }
-    }
-
-    fn check_markets(&self, start: &Start) -> Result<(), Error> {
-        for entry in &self.declared.markets {
-            if !start.markets.iter().any(|info| info.market == entry.market) {
-                return Err(Error::Unexpected(format!(
-                    "start does not describe the market {}",
-                    entry.market
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Writes an event to the log, unless it is there already.
@@ -491,6 +545,19 @@ impl Deployment {
         }
         Ok(())
     }
+}
+
+/// Whether a start describes every market the strategy trades.
+fn check_markets(declared: &Declared, start: &Start) -> Result<(), Error> {
+    for entry in &declared.markets {
+        if !start.markets.iter().any(|info| info.market == entry.market) {
+            return Err(Error::Unexpected(format!(
+                "start does not describe the market {}",
+                entry.market
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What makes two reports the same event. After a lost connection, whatever

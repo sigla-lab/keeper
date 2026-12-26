@@ -1,0 +1,324 @@
+//! The part of the store that belongs to the ledger.
+
+use keeper_events::{Event, IntentKey, Rejection, Timer, Timestamp};
+use keeper_hyperliquid::Cloid;
+use rusqlite::{OptionalExtension, Row, Transaction, params};
+
+use super::{
+    Record, Result, Store, corrupt, from_json, from_sql, insert_deployment, to_json, to_sql,
+};
+use crate::cloid::Tag;
+use crate::engine::KillSwitch;
+use crate::envelope::Envelope;
+use crate::ledger::{Ledger, Write};
+
+/// Where a write is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteState {
+    /// It was allowed. It has certainly not been sent.
+    Pending,
+    /// It is about to be sent, or was. Never sent again from here on.
+    Submitted,
+    /// The answer was lost. Has to be looked up.
+    Unresolved,
+    /// Accepted or rejected, for good.
+    Settled,
+}
+
+impl WriteState {
+    const ALL: [Self; 4] = [
+        Self::Pending,
+        Self::Submitted,
+        Self::Unresolved,
+        Self::Settled,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Submitted => "submitted",
+            Self::Unresolved => "unresolved",
+            Self::Settled => "settled",
+        }
+    }
+}
+
+/// One write in the ledger. Its id is also the client order id, if it places an
+/// order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WriteRecord {
+    pub cloid: Cloid,
+    /// `None` if the engine wanted it and not the strategy.
+    pub key: Option<IntentKey>,
+    /// `None` if the gate refused it.
+    pub write: Option<Write>,
+    pub state: WriteState,
+    pub submitted_at: Option<Timestamp>,
+    /// Set if it is settled and was not accepted.
+    pub rejection: Option<Rejection>,
+}
+
+/// What belongs to a new version of a ledger.
+#[derive(Default)]
+pub(crate) struct Progress {
+    /// New writes.
+    pub added: Vec<WriteRecord>,
+    /// A write that is in another state now.
+    pub moved: Option<WriteRecord>,
+    /// The strategy was told what became of this one.
+    pub reported: Option<IntentKey>,
+    /// Something outside is about to depend on it.
+    pub sync: bool,
+}
+
+const COLUMNS: &str = "cloid, key, write, state, submitted_at, rejection";
+
+type Columns = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<String>,
+);
+
+fn columns(row: &Row) -> rusqlite::Result<Columns> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn write_record(
+    (cloid, key, write, state, submitted_at, rejection): Columns,
+) -> Result<WriteRecord> {
+    Ok(WriteRecord {
+        cloid: cloid.parse().map_err(|error| corrupt(&error))?,
+        key: key
+            .map(|key| key.parse().map_err(|error| corrupt(&error)))
+            .transpose()?,
+        write: write.map(|json| from_json(&json)).transpose()?,
+        state: WriteState::ALL
+            .into_iter()
+            .find(|known| known.as_str() == state)
+            .ok_or_else(|| corrupt(&format_args!("{state:?} is no state of a write")))?,
+        submitted_at: submitted_at.map(from_sql).transpose()?,
+        rejection: rejection.map(|json| from_json(&json)).transpose()?,
+    })
+}
+
+impl Store {
+    /// Makes a deployment with its first event, which is a start. `None` if there
+    /// is a deployment with this id already.
+    pub(crate) fn start(
+        &mut self,
+        id: &str,
+        record: &Record,
+        envelope: &Envelope,
+        ledger: &Ledger,
+        start: &Event,
+    ) -> Result<Option<Tag>> {
+        let payload = to_json(&start.payload)?;
+        let (envelope, ledger) = (to_json(envelope)?, to_json(ledger)?);
+        self.commit(start.time, true, |transaction| {
+            if !insert_deployment(transaction, id, record)? {
+                return Ok(None);
+            }
+            transaction.execute(
+                "INSERT INTO events VALUES (?1, ?2, ?3, ?4, NULL)",
+                params![id, to_sql(start.seq)?, to_sql(start.time)?, payload],
+            )?;
+            let mut tag = Tag::preferred(id);
+            while !insert_ledger(transaction, id, tag, &envelope, &ledger)? {
+                tag = tag.next();
+                if tag == Tag::preferred(id) {
+                    return Err(corrupt(&"every short number is taken"));
+                }
+            }
+            Ok(Some(tag))
+        })
+    }
+
+    pub(crate) fn ledger(&self, id: &str) -> Result<Option<(Tag, Envelope, Ledger)>> {
+        let row = self
+            .connection
+            .prepare_cached("SELECT tag, envelope, ledger FROM ledgers WHERE deployment = ?1")?
+            .query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?;
+        row.map(|(number, envelope, ledger)| {
+            Ok((Tag { number }, from_json(&envelope)?, from_json(&ledger)?))
+        })
+        .transpose()
+    }
+
+    /// The ids of all deployments that have a ledger.
+    pub(crate) fn ledgers(&self) -> Result<Vec<String>> {
+        self.connection
+            .prepare_cached("SELECT deployment FROM ledgers ORDER BY deployment")?
+            .query_map([], |row| row.get(0))?
+            .map(|id| Ok(id?))
+            .collect()
+    }
+
+    /// Stores a new version of a ledger. All of it, or nothing.
+    pub(crate) fn advance(
+        &mut self,
+        id: &str,
+        time: Timestamp,
+        ledger: &Ledger,
+        step: &Progress,
+    ) -> Result<()> {
+        let ledger = to_json(ledger)?;
+        self.commit(time, step.sync, |transaction| {
+            transaction
+                .prepare_cached("UPDATE ledgers SET ledger = ?2 WHERE deployment = ?1")?
+                .execute(params![id, ledger])?;
+            for write in &step.added {
+                transaction
+                    .prepare_cached(
+                        "INSERT INTO writes
+                         (cloid, deployment, key, write, state, submitted_at, rejection, reported)
+                         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+                    )?
+                    .execute(params![
+                        write.cloid.to_string(),
+                        id,
+                        write.key.as_ref().map(IntentKey::as_str),
+                        write.write.as_ref().map(to_json).transpose()?,
+                        write.state.as_str(),
+                        write.rejection.as_ref().map(to_json).transpose()?,
+                        // Nobody waits for the outcome of the engine's own.
+                        write.key.is_none(),
+                    ])?;
+            }
+            if let Some(write) = &step.moved {
+                transaction
+                    .prepare_cached(
+                        "UPDATE writes
+                         SET state = ?2, submitted_at = ?3, rejection = ?4, write = ?5
+                         WHERE cloid = ?1",
+                    )?
+                    .execute(params![
+                        write.cloid.to_string(),
+                        write.state.as_str(),
+                        write.submitted_at.map(to_sql).transpose()?,
+                        write.rejection.as_ref().map(to_json).transpose()?,
+                        write.write.as_ref().map(to_json).transpose()?,
+                    ])?;
+            }
+            if let Some(key) = &step.reported {
+                transaction
+                    .prepare_cached(
+                        "UPDATE writes SET reported = 1 WHERE deployment = ?1 AND key = ?2",
+                    )?
+                    .execute(params![id, key.as_str()])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores a timer, unless there is another one with its id.
+    pub(crate) fn restore_timer(&mut self, id: &str, timer: &Timer) -> Result<()> {
+        self.connection
+            .prepare_cached("INSERT INTO timers VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING")?
+            .execute(params![id, timer.id.as_str(), to_sql(timer.at)?])?;
+        Ok(())
+    }
+
+    pub(crate) fn write_of_key(&self, id: &str, key: &IntentKey) -> Result<Option<WriteRecord>> {
+        self.connection
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM writes WHERE deployment = ?1 AND key = ?2"
+            ))?
+            .query_row(params![id, key.as_str()], columns)
+            .optional()?
+            .map(write_record)
+            .transpose()
+    }
+
+    /// A write with its deployment.
+    pub(crate) fn write(&self, cloid: Cloid) -> Result<Option<(String, WriteRecord)>> {
+        self.connection
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS}, deployment FROM writes WHERE cloid = ?1"
+            ))?
+            .query_row([cloid.to_string()], |row| Ok((row.get(6)?, columns(row)?)))
+            .optional()?
+            .map(|(id, row)| Ok((id, write_record(row)?)))
+            .transpose()
+    }
+
+    /// Every write that is not settled, with its deployment, in the order they
+    /// were wanted.
+    pub(crate) fn open_writes(&self) -> Result<Vec<(String, WriteRecord)>> {
+        self.connection
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS}, deployment FROM writes WHERE state <> 'settled' ORDER BY number"
+            ))?
+            .query_map([], |row| Ok((row.get(6)?, columns(row)?)))?
+            .map(|row| {
+                let (id, row) = row?;
+                Ok((id, write_record(row)?))
+            })
+            .collect()
+    }
+
+    /// Settled writes whose outcome is not in the event log yet, as far as the
+    /// ledger knows.
+    pub(crate) fn unreported(&self, id: &str) -> Result<Vec<WriteRecord>> {
+        self.connection
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM writes
+                 WHERE deployment = ?1 AND reported = 0 AND state = 'settled' ORDER BY number"
+            ))?
+            .query_map([id], columns)?
+            .map(|row| write_record(row?))
+            .collect()
+    }
+
+    pub(crate) fn kill_switch(&self) -> Result<Option<KillSwitch>> {
+        self.connection
+            .query_row("SELECT state FROM kill_switch", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|json| from_json(&json))
+            .transpose()
+    }
+
+    pub(crate) fn set_kill_switch(&mut self, state: &KillSwitch) -> Result<()> {
+        let json = to_json(state)?;
+        self.commit(state.changed_at, true, |transaction| {
+            transaction.execute(
+                "INSERT OR REPLACE INTO kill_switch VALUES (1, ?1)",
+                params![json],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+/// Returns `false` if the tag is taken.
+fn insert_ledger(
+    transaction: &Transaction,
+    id: &str,
+    tag: Tag,
+    envelope: &str,
+    ledger: &str,
+) -> Result<bool> {
+    let inserted = transaction.execute(
+        "INSERT INTO ledgers VALUES (?1, ?2, ?3, ?4) ON CONFLICT (tag) DO NOTHING",
+        params![id, tag.number, envelope, ledger],
+    )?;
+    Ok(inserted == 1)
+}

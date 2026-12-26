@@ -1,0 +1,6 @@
+{
+  "allocated_usdc": "100",
+  "max_leverage": 1,
+  "max_open_orders": 1,
+  "max_drawdown_percent": "30"
+}

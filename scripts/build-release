@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Builds keeperd so that the same commit gives the same bytes whatever
+# directory it is built in. Unsigned; see scripts/sign-macos.
+#
+#   scripts/build-release [extra cargo build arguments]
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+use_pinned_toolchain
+
+target_dir=${CARGO_TARGET_DIR:-$ROOT/target}
+case "$target_dir" in /*) ;; *) target_dir=$ROOT/$target_dir ;; esac
+export CARGO_TARGET_DIR=$target_dir
+
+# Absolute paths end up in panic messages and debug info. The last matching
+# prefix wins, so the target directory comes after the root that contains it.
+flags=(
+  "--remap-path-prefix=$ROOT=/src"
+  "--remap-path-prefix=$target_dir=/target"
+  "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+)
+# Apple's linker hashes debug entries that hold absolute paths into LC_UUID
+# before rustc strips them. -S drops those entries at link time.
+[ "$(uname -s)" = Darwin ] && flags+=("-Clink-arg=-Wl,-S")
+
+# The encoded form allows spaces in paths and outranks RUSTFLAGS.
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f' && echo "${flags[*]}")
+export CARGO_ENCODED_RUSTFLAGS
+
+cargo build --release --locked --package keeper-cli "$@"

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Every check CI runs, and nothing else: CI calls this same script.
+# Runs all of them even when one fails, then lists the failures.
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+
+use_pinned_toolchain
+scripts/install-tools
+PATH=$ROOT/.tools/bin:$PATH
+
+failed=()
+run() { # <name> <command...>
+  local name=$1
+  shift
+  echo "==> $name"
+  "$@" || failed+=("$name")
+}
+
+# The lints that ban floats live in [workspace.lints]. A crate that does not
+# inherit them would silently escape.
+lints_inherited() {
+  local manifest status=0
+  for manifest in crates/*/Cargo.toml strategies/*/Cargo.toml; do
+    if ! grep -A1 '^\[lints\]$' "$manifest" | grep '^workspace = true$' >/dev/null; then
+      echo "$manifest: missing \"[lints] workspace = true\"" >&2
+      status=1
+    fi
+  done
+  return $status
+}
+
+protocol_has_no_floats() {
+  local found
+  found=$(find protocol -name '*.proto' -o -name '*.wit' | while read -r file; do
+    sed 's://.*::' "$file" |
+      grep -nwE 'float|double|FloatValue|DoubleValue|f32|f64|float32|float64' |
+      sed "s:^:$file\::"
+  done) || true
+  [ -z "$found" ] && return
+  echo "$found" >&2
+  echo "amounts, prices and sizes are decimal strings; see protocol/README.md" >&2
+  return 1
+}
+
+# buf refuses to run on a module without .proto files, so each check is skipped
+# only while the side it reads is empty. Deleting every file still fails.
+protobuf() {
+  local base has_files base_has_files
+  has_files=$(find protocol/proto -name '*.proto')
+  if [ -n "$has_files" ]; then
+    buf lint protocol || return 1
+    buf format --diff --exit-code protocol || return 1
+  else
+    echo "no .proto files yet: lint skipped"
+  fi
+
+  base=$(git merge-base HEAD origin/main) || {
+    echo "origin/main is missing; run: git fetch origin main" >&2
+    return 1
+  }
+  # On main itself, compare the last commit with the one before it.
+  if [ "$base" = "$(git rev-parse HEAD)" ] && [ -z "$(git status --porcelain)" ]; then
+    base=$(git rev-parse HEAD^) || return 1
+  fi
+  base_has_files=$(git ls-tree -r --name-only "$base" -- protocol/proto | grep '\.proto$' || true)
+  if [ -n "$base_has_files" ]; then
+    buf breaking protocol --against ".git#ref=$base,subdir=protocol" || return 1
+  else
+    echo "no .proto files at $base: breaking-change check skipped"
+  fi
+}
+
+run "cargo fmt" cargo fmt --all --check
+run "lint inheritance" lints_inherited
+run "cargo clippy" cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+run "cargo test" cargo test --workspace --all-features --locked
+run "cargo deny" cargo-deny --workspace --locked check
+run "protocol: no floats" protocol_has_no_floats
+run "protocol: buf" protobuf
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo
+  echo "FAILED:"
+  printf '  %s\n' "${failed[@]}"
+  exit 1
+fi
+echo
+echo "all checks passed"

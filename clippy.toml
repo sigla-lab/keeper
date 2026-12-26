@@ -1,0 +1,18 @@
+# See "No floats" in AGENTS.md before touching these lists.
+disallowed-types = [
+  { path = "f32", reason = "amounts, prices and sizes are decimals; see \"No floats\" in AGENTS.md" },
+  { path = "f64", reason = "amounts, prices and sizes are decimals; see \"No floats\" in AGENTS.md" },
+]
+
+# Conversions that produce a float without naming its type.
+disallowed-methods = [
+  { path = "num_traits::ToPrimitive::to_f32", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "num_traits::ToPrimitive::to_f64", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "num_traits::FromPrimitive::from_f32", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "num_traits::FromPrimitive::from_f64", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "rust_decimal::Decimal::from_f32_retain", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "rust_decimal::Decimal::from_f64_retain", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "serde_json::Value::as_f64", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "serde_json::Number::as_f64", reason = "see \"No floats\" in AGENTS.md" },
+  { path = "serde_json::Number::from_f64", reason = "see \"No floats\" in AGENTS.md" },
+]

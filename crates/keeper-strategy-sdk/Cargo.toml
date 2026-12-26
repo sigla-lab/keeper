@@ -1,0 +1,12 @@
+[package]
+name = "keeper-strategy-sdk"
+description = "SDK for writing Keeper strategies as WebAssembly components"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

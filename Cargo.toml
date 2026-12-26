@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/*", "strategies/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/sigla-lab/keeper"
+# Publishing to crates.io cannot be undone, so it is never done from CI or by
+# an agent. A maintainer flips this per crate when the time comes.
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Money, prices and sizes never pass through binary floating point. The banned
+# types and conversions are listed in clippy.toml. See "No floats" in AGENTS.md.
+disallowed_types = "deny"
+disallowed_methods = "deny"
+float_arithmetic = "deny"
+# Exceptions must be `#[expect(..., reason = "...")]`, never a silent `allow`.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# Part of the reproducible build; see scripts/build-release.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

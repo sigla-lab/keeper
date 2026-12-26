@@ -23,11 +23,13 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | Path | Contents |
 |---|---|
 | `crates/keeper-engine` | Deterministic core, strategy host, risk gate, ledger, reconciliation |
+| `crates/keeper-events` | The engine's events and order intents. For whoever produces or consumes them without needing the engine |
 | `crates/keeper-cli` | The `keeperd` binary: daemon and command line in one |
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
 | `crates/keeper-agent-key` | Creates, stores and uses the agent key. The only crate that touches key storage |
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
+| `crates/keeper-strategy-build` | Turns a strategy crate into a package: component, manifest and their hashes |
 | `strategies/*` | Built-in strategies, one crate each |
 | `protocol/` | Protobuf, WIT and the manifest schema, the source of truth for every interface. Read `protocol/README.md` before editing |
 
@@ -39,6 +41,24 @@ Two boundaries hold everywhere:
 - A strategy is a pure function of its state and an event. It has no clock, no
   randomness, no network and no files, and it only returns order intents.
 - Only the engine talks to Hyperliquid and only the engine asks for signatures.
+
+## Run a strategy
+
+```bash
+cargo run -p keeper-strategy-build -- dca
+```
+
+builds `strategies/dca` into `target/strategies/packages/dca` and prints the
+hashes. This runs it over a file of events and prints its intents, without
+sending anything:
+
+```bash
+cargo run -p keeper-cli -- replay target/strategies/packages/dca \
+  --params crates/keeper-engine/tests/data/dca-params.json \
+  --events crates/keeper-engine/tests/data/dca.jsonl
+```
+
+The format of the file is described in `crates/keeper-engine/src/replay.rs`.
 
 ## No floats
 

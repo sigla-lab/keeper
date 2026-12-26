@@ -1,0 +1,17 @@
+[package]
+name = "keeper-strategy-build"
+description = "Builds strategy packages: the component, its manifest and their hashes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hex = "0.4.3"
+sha2 = "0.11.3"
+wit-component = "0.264.0"
+
+[lints]
+workspace = true

@@ -165,8 +165,8 @@ pub struct KeeperHeartbeat {
 /// Answer to a heartbeat.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RelayHeartbeat {}
-/// Lets clients of any account connect until the time given, because no account
-/// is linked yet. This limits abuse of the relay. It is not what keeps strangers
+/// Lets clients of any account connect for the time given, because no account is
+/// linked yet. This limits abuse of the relay. It is not what keeps strangers
 /// from pairing; the invite proof is.
 ///
 /// A Keeper whose link was revoked uses it too, to let a phone it has pinned

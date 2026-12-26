@@ -39,9 +39,9 @@ defines what runs inside it, and the frames that carry it.
 - **A missing field reads as zero or empty, so treat those as invalid** wherever a
   value is required, including the `UNSPECIFIED` value of an enum. Check the
   length of every key, hash, address and signature.
-- **Times** are `int64` Unix milliseconds and end in `_at_ms` or `_until_ms`.
-  Durations are `uint32` milliseconds. Do not send a deadline of a few minutes as
-  a time, because the other clock may be off by as much.
+- **Times** are `int64` Unix milliseconds, **durations** `uint32` milliseconds.
+  Both end in `_ms`. Send a deadline of a few minutes as a duration, because the
+  other clock may be off by as much.
 
 ## Signatures
 

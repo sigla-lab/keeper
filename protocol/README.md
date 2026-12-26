@@ -11,6 +11,8 @@ written by hand.
 | [`wit/`](wit/README.md) | WIT: the interface between the strategy host and a strategy component |
 | [`manifest/`](manifest/README.md) | JSON Schema: what a strategy declares about itself |
 | [`pairing.md`](pairing.md) | How a phone and a Keeper come to trust each other |
+| [`commands.md`](commands.md) | What a device can tell Keeper to do, and what the phone shows before it signs |
+| [`status.md`](status.md) | How a device follows what Keeper is doing |
 
 The encrypted channel between Keeper and a device is not defined here: its wire
 format belongs to the channel library. This directory defines what runs inside it,
@@ -21,11 +23,15 @@ and the frames that carry it.
 | `sigla.keeper.identity.v1` | What Keeper signs about itself: agent address, channel key |
 | `sigla.keeper.pairing.v1` | Pairing code, request, receipt |
 | `sigla.keeper.relay.v1` | Ticket, link and its generation, heartbeat, frames |
+| `sigla.keeper.command.v1` | Deployment envelope, commands and their answers |
+| `sigla.keeper.status.v1` | Status snapshot, deltas and the subscription cursor |
 
 ## Rules
 
 - **Amounts, prices and sizes are decimal strings.** No float types anywhere in
-  this directory; `scripts/check` rejects them.
+  this directory; `scripts/check` rejects them. The format is that of `decimal` in
+  [`wit/strategy.wit`](wit/strategy.wit): no exponent, no plus sign. A receiver that
+  cannot hold a value exactly refuses it and never rounds.
 - **Protobuf packages are versioned**: `sigla.keeper.<area>.v1`, in the directory
   that matches the package name. `buf lint` enforces both.
 - **Published messages only grow.** `scripts/check` runs `buf breaking` (category
@@ -67,6 +73,9 @@ never over a message but over bytes:
 | `PairingReceipt` | `sigla-keeper/v1/pairing-receipt` | identity | Ed25519 |
 | `TicketClaims` | `sigla-keeper/v1/relay-ticket` | identity | Ed25519 |
 | `PairingClaims` | `sigla-keeper/v1/pairing-claims` | command | ECDSA P-256 |
+| `StartDeployment` | `sigla-keeper/v1/start-deployment` | command | ECDSA P-256 |
+| `ResumeDeployment` | `sigla-keeper/v1/resume-deployment` | command | ECDSA P-256 |
+| `ReleaseKillSwitch` | `sigla-keeper/v1/release-kill-switch` | command | ECDSA P-256 |
 
 - Ed25519 keys are 32 bytes and signatures 64. Verify strictly: reject keys of
   small order and non-canonical encodings.

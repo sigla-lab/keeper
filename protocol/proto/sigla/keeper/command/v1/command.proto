@@ -1,0 +1,258 @@
+syntax = "proto3";
+
+// What a paired device tells Keeper to do.
+//
+// Commands that start or loosen something are signed with the phone's command
+// key. Commands that only tighten are not: any device Keeper has let into the
+// encrypted channel may send them. How a command is checked, and what the phone
+// shows before it signs, is described in protocol/commands.md. Read that first.
+package sigla.keeper.command.v1;
+
+// --- What a deployment may do ---
+
+// One exact version of a strategy.
+message StrategyVersion {
+  // `publisher`, `id` and `version` of the strategy manifest. They are here so
+  // that the phone can show a name. Keeper refuses a command in which they are
+  // not those of the installed package with these hashes.
+  string publisher = 1;
+  string id = 2;
+  string version = 3;
+  // SHA-256 of the component's bytes. 32 bytes. This is what decides which
+  // program runs.
+  bytes component_sha256 = 4;
+  // SHA-256 of the bytes of the package's manifest.json. 32 bytes. The manifest
+  // decides which markets, intents and builder fee the program gets.
+  bytes manifest_sha256 = 5;
+}
+
+// The limits the user approves for one deployment. Inside them Keeper trades
+// without asking again; it refuses whatever goes beyond them. Margin is always
+// isolated.
+//
+// Every field is required.
+message DeploymentEnvelope {
+  StrategyVersion strategy = 1;
+  // The only markets it may trade: Hyperliquid coin names exactly as its API
+  // spells them, without repeats. They are the markets the strategy's manifest
+  // and the parameters lead to.
+  repeated string markets = 2;
+  // How much of the account's USDC it may use as margin. The amount is not
+  // transferred or locked. Decimal string, above zero.
+  string allocated_usdc = 3;
+  // The highest leverage it may set in any of its markets. At least 1.
+  uint32 max_leverage = 4;
+  // How many of its orders may be open at Hyperliquid at the same time, resting
+  // or waiting for a trigger price. At least 1.
+  uint32 max_open_orders = 5;
+  // How far the deployment's equity may fall below the highest it has been since
+  // the start. When it has, the deployment is paused and cannot be resumed.
+  // Equity is allocated_usdc plus realized and unrealized profit, fees and
+  // funding included. In percent: `30` is 30%. Decimal string, above 0 and at
+  // most 100.
+  string max_drawdown_percent = 6;
+  // SHA-256 of the parameters, as UTF-8 text. 32 bytes.
+  bytes params_sha256 = 7;
+}
+
+// --- Signed commands ---
+
+// Fields 1 to 6 are the same in all of them. A new field in one of them, or in the
+// messages they contain, always raises protocol_version: neither the phone nor
+// Keeper may overlook it.
+
+// "Start this deployment with real orders." Signed under the context
+// `sigla-keeper/v1/start-deployment`.
+message StartDeployment {
+  uint32 protocol_version = 1;
+  // 16 random bytes, new for every command. Keeper carries out an id once.
+  bytes command_id = 2;
+  // The Keeper this is meant for. 32 bytes.
+  bytes keeper_identity_public_key = 3;
+  // Unix time in milliseconds.
+  int64 issued_at_ms = 4;
+  // At most 5 minutes after issued_at_ms. Unix time in milliseconds.
+  int64 expires_at_ms = 5;
+  // KillSwitchStatus.engagement_id as the phone knows it, empty if the switch was
+  // never engaged. Engaging the switch thereby voids every command signed before.
+  bytes engagement_id = 6;
+  // Names the deployment from now on. 16 random bytes, chosen by the phone.
+  bytes deployment_id = 7;
+  DeploymentEnvelope envelope = 8;
+  // The parameters: a JSON object with one member for each parameter in the
+  // manifest, defaults included. The strategy gets exactly this text. At most
+  // 8192 bytes. See "Parameters" in protocol/commands.md.
+  string params = 9;
+}
+
+// "Let this paused deployment go on." Signed under the context
+// `sigla-keeper/v1/resume-deployment`.
+message ResumeDeployment {
+  uint32 protocol_version = 1;
+  bytes command_id = 2;
+  bytes keeper_identity_public_key = 3;
+  int64 issued_at_ms = 4;
+  int64 expires_at_ms = 5;
+  bytes engagement_id = 6;
+  bytes deployment_id = 7;
+  // The deployment's envelope, unchanged, so that the phone shows what it signs.
+  // Keeper refuses the command if any field differs from the one it has. It
+  // compares strings as text and markets in order.
+  DeploymentEnvelope envelope = 8;
+  // The pause this ends: DeploymentStatus.pause_id. A command signed for an
+  // earlier pause does not end a later one. 16 bytes.
+  bytes pause_id = 9;
+  // "I know that the positions were changed from outside. Go on from what
+  // Hyperliquid reports now." Without it Keeper refuses to resume after
+  // PAUSE_REASON_POSITION_MISMATCH.
+  bool accept_changed_positions = 10;
+}
+
+// "Take back the kill switch." Every deployment that is not paused may open
+// positions again. Signed under the context
+// `sigla-keeper/v1/release-kill-switch`.
+message ReleaseKillSwitch {
+  uint32 protocol_version = 1;
+  bytes command_id = 2;
+  bytes keeper_identity_public_key = 3;
+  int64 issued_at_ms = 4;
+  int64 expires_at_ms = 5;
+  // What this takes back: KillSwitchStatus.engagement_id. A command signed for an
+  // earlier engagement does not take back a later one. 16 bytes.
+  bytes engagement_id = 6;
+}
+
+message SignedCommand {
+  // Serialized StartDeployment, ResumeDeployment or ReleaseKillSwitch.
+  bytes payload = 1;
+  // ECDSA P-256 with the command key, under the context of the payload's type.
+  // r || s, 64 bytes.
+  bytes signature = 2;
+}
+
+// --- Commands that only tighten ---
+
+// Stops the deployment from opening anything. Keeper cancels its unfilled orders
+// that would open or add to a position. Positions stay, and so do the orders
+// that protect them.
+//
+// Keeper accepts it for a deployment it does not know, too: none with that id can
+// be started any more. The pause may have overtaken the start.
+message PauseDeployment {
+  // 16 random bytes, new for every command. Keeper carries out an id once.
+  bytes command_id = 1;
+  bytes deployment_id = 2;
+}
+
+// From now on only writes that reduce risk go through, for every deployment.
+message EngageKillSwitch {
+  // 16 random bytes, new for every command. Keeper carries out an id once.
+  bytes command_id = 1;
+}
+
+// --- Request and response ---
+
+// Device to Keeper, the only message on a stream opened with the metadata
+// `sigla.keeper.command.v1`. At most 65536 bytes.
+message CommandRequest {
+  uint32 protocol_version = 1;
+  // The field says what a signed payload is, and so which context its signature
+  // must have.
+  oneof command {
+    // Payload StartDeployment.
+    SignedCommand start_deployment = 2;
+    // Payload ResumeDeployment.
+    SignedCommand resume_deployment = 3;
+    // Payload ReleaseKillSwitch.
+    SignedCommand release_kill_switch = 4;
+    PauseDeployment pause_deployment = 5;
+    EngageKillSwitch engage_kill_switch = 6;
+  }
+}
+
+// Keeper to device, exactly one, on the same stream.
+message CommandResponse {
+  uint32 protocol_version = 1;
+  oneof result {
+    CommandAccepted accepted = 2;
+    CommandRejected rejected = 3;
+  }
+}
+
+// The command is in force. What follows from it, such as orders being placed or
+// cancelled, shows in the status.
+message CommandAccepted {
+  // Whether it is stored and so survives a restart. Always true for a signed
+  // command. False only for one that tightens, when Keeper could not write to its
+  // disk: it is in force, and the device should send the same bytes again.
+  bool durable = 1;
+}
+
+// The command changed nothing.
+message CommandRejected {
+  CommandRejectionReason reason = 1;
+  // Set for UNSUPPORTED_VERSION: the versions Keeper accepts.
+  uint32 min_protocol_version = 2;
+  uint32 max_protocol_version = 3;
+  // Set for DUPLICATE_COMMAND_ID: what became of the first command with this id.
+  EarlierResult earlier_result = 4;
+  // Set for NOT_READY: a stable, machine-readable code for what is missing. The
+  // list is open: treat a code you do not know like the reason alone.
+  string detail = 5;
+}
+
+// How it was then. It may have been undone since.
+message EarlierResult {
+  bool accepted = 1;
+  // Set when it was not accepted.
+  CommandRejectionReason reason = 2;
+}
+
+enum CommandRejectionReason {
+  COMMAND_REJECTION_REASON_UNSPECIFIED = 0;
+  COMMAND_REJECTION_REASON_UNSUPPORTED_VERSION = 1;
+  // It does not parse, a required field is missing, or a value is not allowed.
+  COMMAND_REJECTION_REASON_MALFORMED = 2;
+  // Not signed by the command key pinned together with this device, or signed as
+  // another kind of command.
+  COMMAND_REJECTION_REASON_INVALID_SIGNATURE = 3;
+  // Meant for another Keeper.
+  COMMAND_REJECTION_REASON_WRONG_KEEPER = 4;
+  // A command with this id was answered before. This one was not carried out.
+  COMMAND_REJECTION_REASON_DUPLICATE_COMMAND_ID = 5;
+  // Outside its time by Keeper's clock. If the phone sees it otherwise, one of
+  // the two clocks is wrong.
+  COMMAND_REJECTION_REASON_EXPIRED = 6;
+  // There is no such deployment.
+  COMMAND_REJECTION_REASON_UNKNOWN_DEPLOYMENT = 7;
+  // The deployment id is taken.
+  COMMAND_REJECTION_REASON_DEPLOYMENT_EXISTS = 8;
+  // Nothing to resume, pause or release: the deployment is running or has ended,
+  // or the kill switch is not engaged. Pausing a paused deployment is fine.
+  COMMAND_REJECTION_REASON_WRONG_STATE = 9;
+  // The kill switch was engaged, or the deployment paused, after the state the
+  // command was signed for.
+  COMMAND_REJECTION_REASON_SUPERSEDED = 10;
+  // No installed strategy package has these hashes, publisher, id and version.
+  COMMAND_REJECTION_REASON_STRATEGY_MISMATCH = 11;
+  // The parameters do not have the hash in the envelope, do not fit the
+  // manifest, or lead to other markets than the envelope names.
+  COMMAND_REJECTION_REASON_PARAMS_MISMATCH = 12;
+  // The envelope is not the one this deployment was started with.
+  COMMAND_REJECTION_REASON_ENVELOPE_MISMATCH = 13;
+  // Another deployment has one of the markets, or the account holds a position
+  // or an order there.
+  COMMAND_REJECTION_REASON_MARKET_IN_USE = 14;
+  // Nothing may start or resume while the kill switch is engaged.
+  COMMAND_REJECTION_REASON_KILL_SWITCH_ENGAGED = 15;
+  // The account cannot trade yet, for example because the agent is not approved.
+  // `detail` says what is missing.
+  COMMAND_REJECTION_REASON_NOT_READY = 16;
+  // Keeper could not decide, for example because Hyperliquid did not answer. The
+  // device may send the same bytes again.
+  COMMAND_REJECTION_REASON_TEMPORARY_FAILURE = 17;
+  // The positions were changed from outside and the command does not accept that.
+  COMMAND_REJECTION_REASON_POSITION_MISMATCH = 18;
+  // The deployment reached max_drawdown_percent. It cannot be resumed.
+  COMMAND_REJECTION_REASON_DRAWDOWN_LIMIT = 19;
+}

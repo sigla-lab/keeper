@@ -1,0 +1,276 @@
+{
+  "description": "Status updates and the subscription cursor. Format: see \"Vectors\" in protocol/README.md; the rules are in protocol/status.md.",
+  "keys": {},
+  "messages": [
+    {
+      "name": "subscribe",
+      "type": "sigla.keeper.status.v1.StatusSubscribeRequest",
+      "json": {
+        "protocolVersion": 1
+      },
+      "encoded": "0801"
+    },
+    {
+      "name": "subscribe-resume",
+      "type": "sigla.keeper.status.v1.StatusSubscribeRequest",
+      "json": {
+        "protocolVersion": 1,
+        "resumeFrom": {
+          "generation": "12297829382473034411",
+          "sequence": "41"
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa011029"
+    },
+    {
+      "name": "snapshot",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "41"
+        },
+        "snapshot": {
+          "takenAtMs": "1798333200000",
+          "killSwitch": {
+            "engagementId": "9/xn/pjoX4s++BwaBH8ylQ==",
+            "changedAtMs": "1798246800000"
+          },
+          "deployments": [
+            {
+              "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+              "envelope": {
+                "strategy": {
+                  "publisher": "sigla",
+                  "id": "dca",
+                  "version": "0.1.0",
+                  "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+                  "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+                },
+                "markets": [
+                  "BTC"
+                ],
+                "allocatedUsdc": "1000",
+                "maxLeverage": 1,
+                "maxOpenOrders": 1,
+                "maxDrawdownPercent": "30",
+                "paramsSha256": "9eYXbVCzNLm08kelLT7owlZ0vr1apJYWfV3zFt/oUmA="
+              },
+              "params": "{\"market\":\"BTC\",\"amount_per_purchase\":\"50\",\"total_amount\":\"1000\",\"interval\":86400,\"max_slippage\":\"0.5\"}",
+              "state": "DEPLOYMENT_STATE_RUNNING",
+              "pauseId": "Ed7oOtp4xD7FNYkP8zsmHw==",
+              "startedAtMs": "1798243200000",
+              "stateChangedAtMs": "1798250400000"
+            }
+          ],
+          "ledgers": [
+            {
+              "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+              "positions": [
+                {
+                  "market": "BTC",
+                  "size": "0.00104",
+                  "entryPrice": "96153.8"
+                }
+              ],
+              "writesUnresolved": 1,
+              "fills": "2",
+              "tradedUsdc": "99.999952",
+              "realizedPnlUsdc": "0",
+              "feesUsdc": "0.094999",
+              "fundingUsdc": "-0.0125",
+              "lastFillAtMs": "1798329600000"
+            }
+          ],
+          "strategyPackages": [
+            {
+              "strategy": {
+                "publisher": "sigla",
+                "id": "dca",
+                "version": "0.1.0",
+                "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+                "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+              },
+              "manifest": "{\"manifest_version\":1,\"id\":\"dca\",\"version\":\"0.1.0\",\"publisher\":\"sigla\",\"title\":\"Dollar-cost averaging\",\"description\":\"Buys a fixed amount at a fixed interval until the total is spent. A purchase missed while Keeper was not running is skipped, not made up for.\",\"interface\":\"sigla:strategy@0.1.0\",\"markets\":[{\"market\":{\"param\":\"market\"},\"channels\":[{\"type\":\"candle\",\"interval\":\"1m\"}]}],\"intents\":[\"place-order\",\"set-leverage\",\"set-timer\",\"log\",\"notify\"],\"params\":[{\"name\":\"market\",\"type\":\"market\",\"title\":\"Market\"},{\"name\":\"amount_per_purchase\",\"type\":\"decimal\",\"title\":\"Amount per purchase\",\"description\":\"Hyperliquid refuses orders worth less than $10. The minimum leaves room for rounding the size down.\",\"unit\":\"usdc\",\"min\":\"11\"},{\"name\":\"total_amount\",\"type\":\"decimal\",\"title\":\"Total amount\",\"description\":\"The strategy finishes when the next purchase would exceed this.\",\"unit\":\"usdc\",\"min\":\"11\"},{\"name\":\"interval\",\"type\":\"duration\",\"title\":\"Time between purchases\",\"min\":60,\"default\":86400},{\"name\":\"max_slippage\",\"type\":\"decimal\",\"title\":\"Maximum slippage\",\"description\":\"How far above the last close a purchase may fill.\",\"unit\":\"percent\",\"min\":\"0.01\",\"max\":\"5\",\"default\":\"0.5\"}],\"backtest\":{\"fidelity\":\"candles\",\"interval\":\"1m\"},\"builder_fee\":{\"tier\":\"standard\"}}"
+            }
+          ]
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa0110291a840e0880ed8ba8ab3412191210f7fc67fe98e85f8b3ef81c1a047f32951880b5f2feaa341aae020a1027a9997721aa170df6f38add8c64ea8c128e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852601a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d2001321011dee83ada78c43ec535890ff33b261f3880d896fdaa34408092ce80ab3422570a1027a9997721aa170df6f38add8c64ea8c12170a034254431207302e30303130341a0739363135332e38280130023a0939392e3939393935324201304a08302e30393439393952072d302e30313235588090b0a6ab342ad50a0a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12f9097b226d616e69666573745f76657273696f6e223a312c226964223a22646361222c2276657273696f6e223a22302e312e30222c227075626c6973686572223a227369676c61222c227469746c65223a22446f6c6c61722d636f737420617665726167696e67222c226465736372697074696f6e223a2242757973206120666978656420616d6f756e74206174206120666978656420696e74657276616c20756e74696c2074686520746f74616c206973207370656e742e2041207075726368617365206d6973736564207768696c65204b656570657220776173206e6f742072756e6e696e6720697320736b69707065642c206e6f74206d61646520757020666f722e222c22696e74657266616365223a227369676c613a737472617465677940302e312e30222c226d61726b657473223a5b7b226d61726b6574223a7b22706172616d223a226d61726b6574227d2c226368616e6e656c73223a5b7b2274797065223a2263616e646c65222c22696e74657276616c223a22316d227d5d7d5d2c22696e74656e7473223a5b22706c6163652d6f72646572222c227365742d6c65766572616765222c227365742d74696d6572222c226c6f67222c226e6f74696679225d2c22706172616d73223a5b7b226e616d65223a226d61726b6574222c2274797065223a226d61726b6574222c227469746c65223a224d61726b6574227d2c7b226e616d65223a22616d6f756e745f7065725f7075726368617365222c2274797065223a22646563696d616c222c227469746c65223a22416d6f756e7420706572207075726368617365222c226465736372697074696f6e223a2248797065726c69717569642072656675736573206f726465727320776f727468206c657373207468616e202431302e20546865206d696e696d756d206c656176657320726f6f6d20666f7220726f756e64696e67207468652073697a6520646f776e2e222c22756e6974223a2275736463222c226d696e223a223131227d2c7b226e616d65223a22746f74616c5f616d6f756e74222c2274797065223a22646563696d616c222c227469746c65223a22546f74616c20616d6f756e74222c226465736372697074696f6e223a225468652073747261746567792066696e6973686573207768656e20746865206e65787420707572636861736520776f756c642065786365656420746869732e222c22756e6974223a2275736463222c226d696e223a223131227d2c7b226e616d65223a22696e74657276616c222c2274797065223a226475726174696f6e222c227469746c65223a2254696d65206265747765656e20707572636861736573222c226d696e223a36302c2264656661756c74223a38363430307d2c7b226e616d65223a226d61785f736c697070616765222c2274797065223a22646563696d616c222c227469746c65223a224d6178696d756d20736c697070616765222c226465736372697074696f6e223a22486f77206661722061626f766520746865206c61737420636c6f73652061207075726368617365206d61792066696c6c2e222c22756e6974223a2270657263656e74222c226d696e223a22302e3031222c226d6178223a2235222c2264656661756c74223a22302e35227d5d2c226261636b74657374223a7b22666964656c697479223a2263616e646c6573222c22696e74657276616c223a22316d227d2c226275696c6465725f666565223a7b2274696572223a227374616e64617264227d7d"
+    },
+    {
+      "name": "snapshot-new-keeper",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "1"
+        },
+        "snapshot": {
+          "takenAtMs": "1798333200000",
+          "killSwitch": {}
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa0110011a090880ed8ba8ab341200"
+    },
+    {
+      "name": "delta-paused",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "42"
+        },
+        "delta": {
+          "changedAtMs": "1798333200000",
+          "changes": [
+            {
+              "deployment": {
+                "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+                "envelope": {
+                  "strategy": {
+                    "publisher": "sigla",
+                    "id": "dca",
+                    "version": "0.1.0",
+                    "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+                    "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+                  },
+                  "markets": [
+                    "BTC"
+                  ],
+                  "allocatedUsdc": "1000",
+                  "maxLeverage": 1,
+                  "maxOpenOrders": 1,
+                  "maxDrawdownPercent": "30",
+                  "paramsSha256": "9eYXbVCzNLm08kelLT7owlZ0vr1apJYWfV3zFt/oUmA="
+                },
+                "params": "{\"market\":\"BTC\",\"amount_per_purchase\":\"50\",\"total_amount\":\"1000\",\"interval\":86400,\"max_slippage\":\"0.5\"}",
+                "state": "DEPLOYMENT_STATE_PAUSED",
+                "pauseReasons": [
+                  "PAUSE_REASON_POSITION_MISMATCH"
+                ],
+                "pauseId": "+1xQNYztANNvgjGxgVSUeQ==",
+                "startedAtMs": "1798243200000",
+                "stateChangedAtMs": "1798333200000"
+              }
+            },
+            {
+              "ledger": {
+                "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+                "positions": [
+                  {
+                    "market": "BTC",
+                    "size": "0.00104",
+                    "entryPrice": "96153.8"
+                  }
+                ],
+                "fills": "2",
+                "tradedUsdc": "99.999952",
+                "realizedPnlUsdc": "0",
+                "feesUsdc": "0.094999",
+                "fundingUsdc": "-0.0125",
+                "lastFillAtMs": "1798329600000"
+              }
+            }
+          ]
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa01102a2297030880ed8ba8ab3412b40212b1020a1027a9997721aa170df6f38add8c64ea8c128e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852601a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d20022a01023210fb5c50358ced00d36f8231b1815494793880d896fdaa344080ed8ba8ab3412571a550a1027a9997721aa170df6f38add8c64ea8c12170a034254431207302e30303130341a0739363135332e3830023a0939392e3939393935324201304a08302e30393439393952072d302e30313235588090b0a6ab34"
+    },
+    {
+      "name": "delta-kill-switch",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "43"
+        },
+        "delta": {
+          "changedAtMs": "1798333200000",
+          "changes": [
+            {
+              "killSwitch": {
+                "engaged": true,
+                "engagementId": "mYb9vYFuJfSGiL9D9RyFdg==",
+                "changedAtMs": "1798333200000"
+              }
+            }
+          ]
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa01102b22260880ed8ba8ab34121d0a1b080112109986fdbd816e25f48688bf43f51c85761880ed8ba8ab34"
+    },
+    {
+      "name": "delta-packages",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "44"
+        },
+        "delta": {
+          "changedAtMs": "1798333200000",
+          "changes": [
+            {
+              "strategyPackage": {
+                "strategy": {
+                  "publisher": "sigla",
+                  "id": "dca",
+                  "version": "0.1.1",
+                  "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+                  "manifestSha256": "BUHFU/A59hnxc3DA91/AWqnKy+kUmDW/5XvdSmeas2o="
+                },
+                "manifest": "{\"manifest_version\":1,\"id\":\"dca\",\"version\":\"0.1.1\",\"publisher\":\"sigla\",\"title\":\"Dollar-cost averaging\",\"description\":\"Buys a fixed amount at a fixed interval until the total is spent. A purchase missed while Keeper was not running is skipped, not made up for.\",\"interface\":\"sigla:strategy@0.1.0\",\"markets\":[{\"market\":{\"param\":\"market\"},\"channels\":[{\"type\":\"candle\",\"interval\":\"1m\"}]}],\"intents\":[\"place-order\",\"set-leverage\",\"set-timer\",\"log\",\"notify\"],\"params\":[{\"name\":\"market\",\"type\":\"market\",\"title\":\"Market\"},{\"name\":\"amount_per_purchase\",\"type\":\"decimal\",\"title\":\"Amount per purchase\",\"description\":\"Hyperliquid refuses orders worth less than $10. The minimum leaves room for rounding the size down.\",\"unit\":\"usdc\",\"min\":\"11\"},{\"name\":\"total_amount\",\"type\":\"decimal\",\"title\":\"Total amount\",\"description\":\"The strategy finishes when the next purchase would exceed this.\",\"unit\":\"usdc\",\"min\":\"11\"},{\"name\":\"interval\",\"type\":\"duration\",\"title\":\"Time between purchases\",\"min\":60,\"default\":86400},{\"name\":\"max_slippage\",\"type\":\"decimal\",\"title\":\"Maximum slippage\",\"description\":\"How far above the last close a purchase may fill.\",\"unit\":\"percent\",\"min\":\"0.01\",\"max\":\"5\",\"default\":\"0.5\"}],\"backtest\":{\"fidelity\":\"candles\",\"interval\":\"1m\"},\"builder_fee\":{\"tier\":\"standard\"}}"
+              }
+            },
+            {
+              "removedStrategy": {
+                "publisher": "sigla",
+                "id": "dca",
+                "version": "0.1.0",
+                "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+                "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+              }
+            },
+            {
+              "removedDeploymentId": "J6mZdyGqFw3284rdjGTqjA=="
+            }
+          ]
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa01102c22d10b0880ed8ba8ab3412d80a22d50a0a570a057369676c6112036463611a05302e312e31222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a200541c553f039f619f17370c0f75fc05aa9cacbe9149835bfe57bdd4a679ab36a12f9097b226d616e69666573745f76657273696f6e223a312c226964223a22646361222c2276657273696f6e223a22302e312e31222c227075626c6973686572223a227369676c61222c227469746c65223a22446f6c6c61722d636f737420617665726167696e67222c226465736372697074696f6e223a2242757973206120666978656420616d6f756e74206174206120666978656420696e74657276616c20756e74696c2074686520746f74616c206973207370656e742e2041207075726368617365206d6973736564207768696c65204b656570657220776173206e6f742072756e6e696e6720697320736b69707065642c206e6f74206d61646520757020666f722e222c22696e74657266616365223a227369676c613a737472617465677940302e312e30222c226d61726b657473223a5b7b226d61726b6574223a7b22706172616d223a226d61726b6574227d2c226368616e6e656c73223a5b7b2274797065223a2263616e646c65222c22696e74657276616c223a22316d227d5d7d5d2c22696e74656e7473223a5b22706c6163652d6f72646572222c227365742d6c65766572616765222c227365742d74696d6572222c226c6f67222c226e6f74696679225d2c22706172616d73223a5b7b226e616d65223a226d61726b6574222c2274797065223a226d61726b6574222c227469746c65223a224d61726b6574227d2c7b226e616d65223a22616d6f756e745f7065725f7075726368617365222c2274797065223a22646563696d616c222c227469746c65223a22416d6f756e7420706572207075726368617365222c226465736372697074696f6e223a2248797065726c69717569642072656675736573206f726465727320776f727468206c657373207468616e202431302e20546865206d696e696d756d206c656176657320726f6f6d20666f7220726f756e64696e67207468652073697a6520646f776e2e222c22756e6974223a2275736463222c226d696e223a223131227d2c7b226e616d65223a22746f74616c5f616d6f756e74222c2274797065223a22646563696d616c222c227469746c65223a22546f74616c20616d6f756e74222c226465736372697074696f6e223a225468652073747261746567792066696e6973686573207768656e20746865206e65787420707572636861736520776f756c642065786365656420746869732e222c22756e6974223a2275736463222c226d696e223a223131227d2c7b226e616d65223a22696e74657276616c222c2274797065223a226475726174696f6e222c227469746c65223a2254696d65206265747765656e20707572636861736573222c226d696e223a36302c2264656661756c74223a38363430307d2c7b226e616d65223a226d61785f736c697070616765222c2274797065223a22646563696d616c222c227469746c65223a224d6178696d756d20736c697070616765222c226465736372697074696f6e223a22486f77206661722061626f766520746865206c61737420636c6f73652061207075726368617365206d61792066696c6c2e222c22756e6974223a2270657263656e74222c226d696e223a22302e3031222c226d6178223a2235222c2264656661756c74223a22302e35227d5d2c226261636b74657374223a7b22666964656c697479223a2263616e646c6573222c22696e74657276616c223a22316d227d2c226275696c6465725f666565223a7b2274696572223a227374616e64617264227d7d125932570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12122a1027a9997721aa170df6f38add8c64ea8c"
+    },
+    {
+      "name": "live",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "44"
+        },
+        "live": {}
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa01102c2a00"
+    },
+    {
+      "name": "refused-version",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "refused": {
+          "reason": "STATUS_REFUSAL_REASON_UNSUPPORTED_VERSION",
+          "minProtocolVersion": 2,
+          "maxProtocolVersion": 3
+        }
+      },
+      "encoded": "08013206080110021803"
+    }
+  ],
+  "signatures": []
+}

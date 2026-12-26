@@ -26,6 +26,7 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-events` | The engine's events and order intents. For whoever produces or consumes them without needing the engine |
 | `crates/keeper-cli` | The `keeperd` binary: daemon and command line in one |
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
+| `crates/keeper-hyperliquid-client` | The connection to Hyperliquid: limits, priorities, subscriptions and recovery. Holds no key |
 | `crates/keeper-agent-key` | Creates, stores and uses the agent key. The only crate that touches key storage |
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |

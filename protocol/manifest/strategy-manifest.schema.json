@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Strategy manifest",
+  "description": "What a strategy declares about itself before it runs. README.md next to this file explains the fields and the rules a schema cannot express.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_version",
+    "id",
+    "version",
+    "publisher",
+    "title",
+    "description",
+    "interface",
+    "markets",
+    "intents",
+    "params",
+    "backtest",
+    "builder_fee"
+  ],
+  "properties": {
+    "manifest_version": {
+      "description": "Version of this format. An incompatible change gets a new number.",
+      "const": 1
+    },
+    "id": {
+      "description": "Name of the strategy, unique per publisher.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,63}$"
+    },
+    "version": {
+      "description": "Version of the strategy, as major.minor.patch.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "publisher": {
+      "description": "Who claims to have written it. Only a signature on the package proves it.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,63}$"
+    },
+    "title": { "$ref": "#/$defs/title" },
+    "description": { "$ref": "#/$defs/text" },
+    "interface": {
+      "description": "The WIT package the component was built against.",
+      "type": "string",
+      "pattern": "^sigla:strategy@(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "markets": {
+      "description": "Every market the strategy trades or watches, with the market data it wants.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["market", "channels"],
+        "properties": {
+          "market": { "$ref": "#/$defs/market_ref" },
+          "channels": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/channel" }
+          }
+        }
+      }
+    },
+    "intents": {
+      "description": "Every kind of intent the strategy may return: case names of `intent` in the WIT interface.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "place-order",
+          "modify-order",
+          "cancel-order",
+          "set-leverage",
+          "set-timer",
+          "cancel-timer",
+          "log",
+          "notify"
+        ]
+      }
+    },
+    "params": {
+      "description": "What the user fills in, in the order to show it.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/param" }
+    },
+    "backtest": {
+      "description": "How faithful a backtest of this strategy can be.",
+      "oneOf": [
+        {
+          "description": "Replays closed candles. A limit order fills only when the price trades through it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fidelity", "interval"],
+          "properties": {
+            "fidelity": { "const": "candles" },
+            "interval": { "$ref": "#/$defs/candle_interval" }
+          }
+        },
+        {
+          "description": "Cannot be backtested in a meaningful way.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fidelity"],
+          "properties": {
+            "fidelity": { "const": "none" }
+          }
+        }
+      ]
+    },
+    "builder_fee": {
+      "description": "The builder fee on this strategy's orders.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tier"],
+      "properties": {
+        "tier": {
+          "description": "`reduced` is for strategies that trade often. The engine maps a tier to a rate.",
+          "enum": ["standard", "reduced"]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "decimal": {
+      "description": "A decimal number as text, never a JSON number.",
+      "type": "string",
+      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+    },
+    "integer": {
+      "description": "Within the range every JSON parser represents exactly.",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "candle_interval": {
+      "enum": ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d", "3d", "1w", "1M"]
+    },
+    "param_name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "market_ref": {
+      "description": "A fixed market, or the one the user picks in a `market` parameter.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["coin"],
+          "properties": {
+            "coin": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["param"],
+          "properties": {
+            "param": { "$ref": "#/$defs/param_name" }
+          }
+        }
+      ]
+    },
+    "channel": {
+      "oneOf": [
+        {
+          "description": "Sends `candle-closed`.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "interval"],
+          "properties": {
+            "type": { "const": "candle" },
+            "interval": { "$ref": "#/$defs/candle_interval" }
+          }
+        },
+        {
+          "description": "Sends `quote`, at most once per `min_interval_ms`.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "min_interval_ms"],
+          "properties": {
+            "type": { "const": "quote" },
+            "min_interval_ms": { "type": "integer", "minimum": 100, "maximum": 3600000 }
+          }
+        }
+      ]
+    },
+    "param": {
+      "oneOf": [
+        {
+          "description": "A Hyperliquid coin name. The value is a string.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "title"],
+          "properties": {
+            "name": { "$ref": "#/$defs/param_name" },
+            "type": { "const": "market" },
+            "title": { "$ref": "#/$defs/title" },
+            "description": { "$ref": "#/$defs/text" },
+            "default": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        },
+        {
+          "description": "An amount, price, size or ratio. The value is a decimal string.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "title"],
+          "properties": {
+            "name": { "$ref": "#/$defs/param_name" },
+            "type": { "const": "decimal" },
+            "title": { "$ref": "#/$defs/title" },
+            "description": { "$ref": "#/$defs/text" },
+            "unit": {
+              "description": "What to show next to the value: USDC, units of the coin, or percent.",
+              "enum": ["usdc", "coin", "percent"]
+            },
+            "min": { "$ref": "#/$defs/decimal" },
+            "max": { "$ref": "#/$defs/decimal" },
+            "default": { "$ref": "#/$defs/decimal" }
+          }
+        },
+        {
+          "description": "A count. The value is a JSON integer.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "title"],
+          "properties": {
+            "name": { "$ref": "#/$defs/param_name" },
+            "type": { "const": "integer" },
+            "title": { "$ref": "#/$defs/title" },
+            "description": { "$ref": "#/$defs/text" },
+            "min": { "$ref": "#/$defs/integer" },
+            "max": { "$ref": "#/$defs/integer" },
+            "default": { "$ref": "#/$defs/integer" }
+          }
+        },
+        {
+          "description": "A length of time. The value is a JSON integer, in seconds.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "title"],
+          "properties": {
+            "name": { "$ref": "#/$defs/param_name" },
+            "type": { "const": "duration" },
+            "title": { "$ref": "#/$defs/title" },
+            "description": { "$ref": "#/$defs/text" },
+            "min": { "$ref": "#/$defs/seconds" },
+            "max": { "$ref": "#/$defs/seconds" },
+            "default": { "$ref": "#/$defs/seconds" }
+          }
+        },
+        {
+          "description": "On or off. The value is a JSON boolean.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "title"],
+          "properties": {
+            "name": { "$ref": "#/$defs/param_name" },
+            "type": { "const": "boolean" },
+            "title": { "$ref": "#/$defs/title" },
+            "description": { "$ref": "#/$defs/text" },
+            "default": { "type": "boolean" }
+          }
+        },
+        {
+          "description": "One of a fixed list. The value is the `value` of the option.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "title", "options"],
+          "properties": {
+            "name": { "$ref": "#/$defs/param_name" },
+            "type": { "const": "choice" },
+            "title": { "$ref": "#/$defs/title" },
+            "description": { "$ref": "#/$defs/text" },
+            "options": {
+              "type": "array",
+              "minItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["value", "title"],
+                "properties": {
+                  "value": { "type": "string", "minLength": 1, "maxLength": 64 },
+                  "title": { "$ref": "#/$defs/title" }
+                }
+              }
+            },
+            "default": { "type": "string", "minLength": 1, "maxLength": 64 }
+          }
+        }
+      ]
+    }
+  }
+}

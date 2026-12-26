@@ -1,0 +1,58 @@
+{
+  "manifest_version": 1,
+  "id": "dca",
+  "version": "0.1.0",
+  "publisher": "sigla",
+  "title": "Dollar-cost averaging",
+  "description": "Buys a fixed amount at a fixed interval until the total is spent. A purchase missed while Keeper was not running is skipped, not made up for.",
+  "interface": "sigla:strategy@0.1.0",
+  "markets": [
+    {
+      "market": { "param": "market" },
+      "channels": [{ "type": "candle", "interval": "1m" }]
+    }
+  ],
+  "intents": ["place-order", "set-leverage", "set-timer", "log", "notify"],
+  "params": [
+    {
+      "name": "market",
+      "type": "market",
+      "title": "Market"
+    },
+    {
+      "name": "amount_per_purchase",
+      "type": "decimal",
+      "title": "Amount per purchase",
+      "description": "Hyperliquid refuses orders worth less than $10. The minimum leaves room for rounding the size down.",
+      "unit": "usdc",
+      "min": "11"
+    },
+    {
+      "name": "total_amount",
+      "type": "decimal",
+      "title": "Total amount",
+      "description": "The strategy finishes when the next purchase would exceed this.",
+      "unit": "usdc",
+      "min": "11"
+    },
+    {
+      "name": "interval",
+      "type": "duration",
+      "title": "Time between purchases",
+      "min": 60,
+      "default": 86400
+    },
+    {
+      "name": "max_slippage",
+      "type": "decimal",
+      "title": "Maximum slippage",
+      "description": "How far above the last close a purchase may fill.",
+      "unit": "percent",
+      "min": "0.01",
+      "max": "5",
+      "default": "0.5"
+    }
+  ],
+  "backtest": { "fidelity": "candles", "interval": "1m" },
+  "builder_fee": { "tier": "standard" }
+}

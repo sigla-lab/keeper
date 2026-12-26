@@ -12,9 +12,9 @@ scripts/check
 
 CI runs this same script on Linux and macOS, so a green run here means a green
 run there, apart from platform differences. It installs the pinned Rust
-toolchain, `cargo-deny` and `buf` on first use; you need `rustup`, `git` and
-`curl`. It covers formatting, clippy with warnings as errors, tests, dependency
-licenses and advisories, and the protocol rules.
+toolchain, `cargo-deny`, `buf` and `wasm-tools` on first use; you need `rustup`,
+`git` and `curl`. It covers formatting, clippy with warnings as errors, tests,
+dependency licenses and advisories, and the protocol rules.
 
 To add a check, add it to `scripts/check`, never to the workflow file alone.
 
@@ -28,7 +28,7 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
 | `strategies/*` | Built-in strategies, one crate each |
-| `protocol/` | Protobuf and WIT, the source of truth for every interface. Read `protocol/README.md` before editing |
+| `protocol/` | Protobuf, WIT and the manifest schema, the source of truth for every interface. Read `protocol/README.md` before editing |
 
 A new crate goes under `crates/` or `strategies/`, takes its package fields from
 the workspace, and has `[lints] workspace = true`.

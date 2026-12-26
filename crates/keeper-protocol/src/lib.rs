@@ -40,6 +40,12 @@ pub mod context {
     pub const RELAY_TICKET: &str = "sigla-keeper/v1/relay-ticket";
     /// Payload `PairingClaims`, signed with the command key.
     pub const PAIRING_CLAIMS: &str = "sigla-keeper/v1/pairing-claims";
+    /// Payload `StartDeployment`, signed with the command key.
+    pub const START_DEPLOYMENT: &str = "sigla-keeper/v1/start-deployment";
+    /// Payload `ResumeDeployment`, signed with the command key.
+    pub const RESUME_DEPLOYMENT: &str = "sigla-keeper/v1/resume-deployment";
+    /// Payload `ReleaseKillSwitch`, signed with the command key.
+    pub const RELEASE_KILL_SWITCH: &str = "sigla-keeper/v1/release-kill-switch";
 }
 
 /// The bytes a signature covers: `context ‖ 0x00 ‖ payload`.

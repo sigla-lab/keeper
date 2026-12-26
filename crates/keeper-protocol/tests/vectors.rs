@@ -8,7 +8,8 @@ use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use hmac::{Hmac, KeyInit, Mac};
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::{
-    identity::v1 as identity, pairing::v1 as pairing, relay::v1 as relay,
+    command::v1 as command, identity::v1 as identity, pairing::v1 as pairing, relay::v1 as relay,
+    status::v1 as status,
 };
 use keeper_protocol::{PROTOCOL_VERSION, context, signing_input};
 use prost_reflect::{DescriptorPool, DynamicMessage, SerializeOptions};
@@ -62,7 +63,7 @@ fn hex(text: &str) -> Vec<u8> {
 
 fn pool() -> DescriptorPool {
     let root = protocol_dir().join("proto");
-    let files = ["identity", "pairing", "relay"]
+    let files = ["command", "identity", "pairing", "relay", "status"]
         .map(|area| root.join(format!("sigla/keeper/{area}/v1/{area}.proto")));
     DescriptorPool::from_file_descriptor_set(protox::compile(files, [root]).unwrap()).unwrap()
 }
@@ -73,6 +74,12 @@ fn reencode(message_type: &str, bytes: &[u8]) -> Vec<u8> {
         T::decode(bytes).unwrap().encode_to_vec()
     }
     match message_type.strip_prefix("sigla.keeper.").unwrap() {
+        "command.v1.DeploymentEnvelope" => through::<command::DeploymentEnvelope>(bytes),
+        "command.v1.StartDeployment" => through::<command::StartDeployment>(bytes),
+        "command.v1.ResumeDeployment" => through::<command::ResumeDeployment>(bytes),
+        "command.v1.ReleaseKillSwitch" => through::<command::ReleaseKillSwitch>(bytes),
+        "command.v1.CommandRequest" => through::<command::CommandRequest>(bytes),
+        "command.v1.CommandResponse" => through::<command::CommandResponse>(bytes),
         "identity.v1.AgentAttestation" => through::<identity::AgentAttestation>(bytes),
         "identity.v1.SignedAgentAttestation" => through::<identity::SignedAgentAttestation>(bytes),
         "identity.v1.ChannelKeyCertificate" => through::<identity::ChannelKeyCertificate>(bytes),
@@ -91,6 +98,8 @@ fn reencode(message_type: &str, bytes: &[u8]) -> Vec<u8> {
         "relay.v1.RelayToKeeper" => through::<relay::RelayToKeeper>(bytes),
         "relay.v1.ClientToRelay" => through::<relay::ClientToRelay>(bytes),
         "relay.v1.RelayToClient" => through::<relay::RelayToClient>(bytes),
+        "status.v1.StatusSubscribeRequest" => through::<status::StatusSubscribeRequest>(bytes),
+        "status.v1.StatusUpdate" => through::<status::StatusUpdate>(bytes),
         other => panic!("no Rust type listed for {other}"),
     }
 }
@@ -162,6 +171,9 @@ fn check_signatures(area: &str) {
             "PairingReceipt" => context::PAIRING_RECEIPT,
             "TicketClaims" => context::RELAY_TICKET,
             "PairingClaims" => context::PAIRING_CLAIMS,
+            "StartDeployment" => context::START_DEPLOYMENT,
+            "ResumeDeployment" => context::RESUME_DEPLOYMENT,
+            "ReleaseKillSwitch" => context::RELEASE_KILL_SWITCH,
             other => panic!("{other} is not a signed payload"),
         };
         assert_eq!(vector.context, expected_context, "{name}");
@@ -179,6 +191,11 @@ fn check_signatures(area: &str) {
 }
 
 #[test]
+fn command_messages() {
+    check_messages("command");
+}
+
+#[test]
 fn identity_messages() {
     check_messages("identity");
 }
@@ -191,6 +208,16 @@ fn pairing_messages() {
 #[test]
 fn relay_messages() {
     check_messages("relay");
+}
+
+#[test]
+fn status_messages() {
+    check_messages("status");
+}
+
+#[test]
+fn command_signatures() {
+    check_signatures("command");
 }
 
 #[test]
@@ -274,4 +301,76 @@ fn pairing_values() {
         Sha256::digest(&claims_bytes).as_slice()
     );
     assert_eq!(hex(&derived["claims_sha256"]), receipt.claims_sha256);
+}
+
+/// The rules in `protocol/commands.md` that tie the examples together.
+#[test]
+fn command_values() {
+    let VectorFile {
+        messages,
+        signatures,
+    } = load("command");
+    let bytes = |name: &str| hex(&messages.iter().find(|m| m.name == name).unwrap().encoded);
+
+    let envelope = command::DeploymentEnvelope::decode(&*bytes("deployment-envelope")).unwrap();
+    let start = command::StartDeployment::decode(&*bytes("start-deployment")).unwrap();
+    let resume = command::ResumeDeployment::decode(&*bytes("resume-deployment")).unwrap();
+    assert_eq!(start.envelope.as_ref(), Some(&envelope));
+    assert_eq!(resume.envelope.as_ref(), Some(&envelope));
+    assert_eq!(resume.deployment_id, start.deployment_id);
+    assert_eq!(
+        envelope.params_sha256,
+        Sha256::digest(&start.params).as_slice()
+    );
+    assert_eq!(start.command_id.len(), 16);
+    assert_eq!(start.deployment_id.len(), 16);
+
+    let status = load("status").messages;
+    let snapshot = status.iter().find(|m| m.name == "snapshot").unwrap();
+    let update = status::StatusUpdate::decode(&*hex(&snapshot.encoded)).unwrap();
+    let Some(status::status_update::Update::Snapshot(snapshot)) = update.update else {
+        panic!("not a snapshot");
+    };
+    let package = &snapshot.strategy_packages[0];
+    assert_eq!(package.strategy, envelope.strategy);
+    assert_eq!(
+        envelope.strategy.unwrap().manifest_sha256,
+        Sha256::digest(&package.manifest).as_slice()
+    );
+    assert_eq!(
+        snapshot.kill_switch.unwrap().engagement_id,
+        start.engagement_id
+    );
+
+    // The field of the request decides which context the signature must have.
+    let mut signed = 0;
+    for vector in messages.iter().filter(|m| m.name.starts_with("request-")) {
+        use command::command_request::Command;
+        let request = command::CommandRequest::decode(&*hex(&vector.encoded)).unwrap();
+        let (context, payload, command) = match request.command.unwrap() {
+            Command::StartDeployment(c) => {
+                (context::START_DEPLOYMENT, bytes("start-deployment"), c)
+            }
+            Command::ResumeDeployment(c) => {
+                (context::RESUME_DEPLOYMENT, bytes("resume-deployment"), c)
+            }
+            Command::ReleaseKillSwitch(c) => (
+                context::RELEASE_KILL_SWITCH,
+                bytes("release-kill-switch"),
+                c,
+            ),
+            Command::PauseDeployment(_) | Command::EngageKillSwitch(_) => continue,
+        };
+        assert_eq!(command.payload, payload, "{}", vector.name);
+        assert!(
+            signatures.iter().any(|s| s.valid
+                && s.context == context
+                && hex(&s.payload) == payload
+                && hex(&s.signature) == command.signature),
+            "{}: no valid signature vector",
+            vector.name
+        );
+        signed += 1;
+    }
+    assert_eq!(signed, 3);
 }

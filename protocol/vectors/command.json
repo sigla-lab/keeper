@@ -1,0 +1,369 @@
+{
+  "description": "Commands and their answers. Format: see \"Vectors\" in protocol/README.md; the rules are in protocol/commands.md.",
+  "keys": {
+    "identity": {
+      "comment": "the Keeper",
+      "algorithm": "ed25519",
+      "private_key": "d218d6577e337c1aa09873bc8296bb34ea36f4718c92c97b1a681b8abb9e14a3",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef"
+    },
+    "command": {
+      "comment": "the phone's command key",
+      "algorithm": "p256",
+      "private_key": "4cf7507b26f07d474ec6d38d9cd63f4e21f825cf8d98944e2de2c46db2a434ba",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6"
+    },
+    "other_command": {
+      "comment": "another phone's command key",
+      "algorithm": "p256",
+      "private_key": "d4d27572bcce87eae8b40478effaeae7cf24315ec48aad1ac3ddca0eaafd386f",
+      "public_key": "04bb2131fef528228a31a10fb744e5f42a847db2ccfc2f908373b3206f249be1a6554e48f291aef91b5fce5c45469a2381ba9b01f2ba68b37538604ebd77e22364"
+    }
+  },
+  "messages": [
+    {
+      "name": "deployment-envelope",
+      "type": "sigla.keeper.command.v1.DeploymentEnvelope",
+      "json": {
+        "strategy": {
+          "publisher": "sigla",
+          "id": "dca",
+          "version": "0.1.0",
+          "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+          "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+        },
+        "markets": [
+          "BTC"
+        ],
+        "allocatedUsdc": "1000",
+        "maxLeverage": 1,
+        "maxOpenOrders": 1,
+        "maxDrawdownPercent": "30",
+        "paramsSha256": "9eYXbVCzNLm08kelLT7owlZ0vr1apJYWfV3zFt/oUmA="
+      },
+      "encoded": "0a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe85260"
+    },
+    {
+      "name": "start-deployment",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "json": {
+        "protocolVersion": 1,
+        "commandId": "v1W8m6TCgS6sTmydlNuuQw==",
+        "keeperIdentityPublicKey": "51Fo2IhvnwfQpPajEgyYrwudLGtly9x7uftQVf3PnO8=",
+        "issuedAtMs": "1798243200000",
+        "expiresAtMs": "1798243500000",
+        "engagementId": "9/xn/pjoX4s++BwaBH8ylQ==",
+        "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+        "envelope": {
+          "strategy": {
+            "publisher": "sigla",
+            "id": "dca",
+            "version": "0.1.0",
+            "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+            "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+          },
+          "markets": [
+            "BTC"
+          ],
+          "allocatedUsdc": "1000",
+          "maxLeverage": 1,
+          "maxOpenOrders": 1,
+          "maxDrawdownPercent": "30",
+          "paramsSha256": "9eYXbVCzNLm08kelLT7owlZ0vr1apJYWfV3zFt/oUmA="
+        },
+        "params": "{\"market\":\"BTC\",\"amount_per_purchase\":\"50\",\"total_amount\":\"1000\",\"interval\":86400,\"max_slippage\":\"0.5\"}"
+      },
+      "encoded": "08011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d"
+    },
+    {
+      "name": "resume-deployment",
+      "type": "sigla.keeper.command.v1.ResumeDeployment",
+      "json": {
+        "protocolVersion": 1,
+        "commandId": "Ju+OHEud2Imh6KwsYu46IQ==",
+        "keeperIdentityPublicKey": "51Fo2IhvnwfQpPajEgyYrwudLGtly9x7uftQVf3PnO8=",
+        "issuedAtMs": "1798243200000",
+        "expiresAtMs": "1798243500000",
+        "engagementId": "9/xn/pjoX4s++BwaBH8ylQ==",
+        "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+        "envelope": {
+          "strategy": {
+            "publisher": "sigla",
+            "id": "dca",
+            "version": "0.1.0",
+            "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+            "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+          },
+          "markets": [
+            "BTC"
+          ],
+          "allocatedUsdc": "1000",
+          "maxLeverage": 1,
+          "maxOpenOrders": 1,
+          "maxDrawdownPercent": "30",
+          "paramsSha256": "9eYXbVCzNLm08kelLT7owlZ0vr1apJYWfV3zFt/oUmA="
+        },
+        "pauseId": "+1xQNYztANNvgjGxgVSUeQ==",
+        "acceptChangedPositions": true
+      },
+      "encoded": "0801121026ef8e1c4b9dd889a1e8ac2c62ee3a211a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a10fb5c50358ced00d36f8231b1815494795001"
+    },
+    {
+      "name": "release-kill-switch",
+      "type": "sigla.keeper.command.v1.ReleaseKillSwitch",
+      "json": {
+        "protocolVersion": 1,
+        "commandId": "7tWssI6NMbxHTBRvBvWt2g==",
+        "keeperIdentityPublicKey": "51Fo2IhvnwfQpPajEgyYrwudLGtly9x7uftQVf3PnO8=",
+        "issuedAtMs": "1798243200000",
+        "expiresAtMs": "1798243500000",
+        "engagementId": "9/xn/pjoX4s++BwaBH8ylQ=="
+      },
+      "encoded": "08011210eed5acb08e8d31bc474c146f06f5adda1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f3295"
+    },
+    {
+      "name": "request-start-deployment",
+      "type": "sigla.keeper.command.v1.CommandRequest",
+      "json": {
+        "protocolVersion": 1,
+        "startDeployment": {
+          "payload": "CAESEL9VvJukwoEurE5snZTbrkMaIOdRaNiIb58H0KT2oxIMmK8LnSxrZcvce7n7UFX9z5zvIIDYlv2qNCjg/6j9qjQyEPf8Z/6Y6F+LPvgcGgR/MpU6ECepmXchqhcN9vOK3Yxk6oxCjgEKVwoFc2lnbGESA2RjYRoFMC4xLjAiIDCnR5c1j1Wnu6cmOOX2eveb5TShG0Pl5mRE+Y9rmHIsKiDcl3QGMbaGfoEWl3M5jAhrpYaJ1+jWrkTrTgnRkcSlLRIDQlRDGgQxMDAwIAEoATICMzA6IPXmF21QszS5tPJHpS0+6MJWdL69WqSWFn1d8xbf6FJgSmd7Im1hcmtldCI6IkJUQyIsImFtb3VudF9wZXJfcHVyY2hhc2UiOiI1MCIsInRvdGFsX2Ftb3VudCI6IjEwMDAiLCJpbnRlcnZhbCI6ODY0MDAsIm1heF9zbGlwcGFnZSI6IjAuNSJ9",
+          "signature": "BKF2u8qWlN2PkDZNdF+U9tp0C6SGE/iC1fOU9iOb9JtfnvTxDV7YeJWxaTgrybktICHuVDeumcZFiO/+a3E4Fg=="
+        }
+      },
+      "encoded": "080112a7030ae20208011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d124004a176bbca9694dd8f90364d745f94f6da740ba48613f882d5f394f6239bf49b5f9ef4f10d5ed87895b169382bc9b92d2021ee5437ae99c64588effe6b713816"
+    },
+    {
+      "name": "request-resume-deployment",
+      "type": "sigla.keeper.command.v1.CommandRequest",
+      "json": {
+        "protocolVersion": 1,
+        "resumeDeployment": {
+          "payload": "CAESECbvjhxLndiJoeisLGLuOiEaIOdRaNiIb58H0KT2oxIMmK8LnSxrZcvce7n7UFX9z5zvIIDYlv2qNCjg/6j9qjQyEPf8Z/6Y6F+LPvgcGgR/MpU6ECepmXchqhcN9vOK3Yxk6oxCjgEKVwoFc2lnbGESA2RjYRoFMC4xLjAiIDCnR5c1j1Wnu6cmOOX2eveb5TShG0Pl5mRE+Y9rmHIsKiDcl3QGMbaGfoEWl3M5jAhrpYaJ1+jWrkTrTgnRkcSlLRIDQlRDGgQxMDAwIAEoATICMzA6IPXmF21QszS5tPJHpS0+6MJWdL69WqSWFn1d8xbf6FJgShD7XFA1jO0A02+CMbGBVJR5UAE=",
+          "signature": "O9Rl1yRwTuE8ApDIGF2lNfwj+pSfO30LNwZakAyGndpmFzmVpu3bjS0LAHmJJncpbY8ClD3NQ0GiG380S9KsWw=="
+        }
+      },
+      "encoded": "08011ad2020a8d020801121026ef8e1c4b9dd889a1e8ac2c62ee3a211a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a10fb5c50358ced00d36f8231b181549479500112403bd465d724704ee13c0290c8185da535fc23fa949f3b7d0b37065a900c869dda66173995a6eddb8d2d0b0079892677296d8f02943dcd4341a21b7f344bd2ac5b"
+    },
+    {
+      "name": "request-release-kill-switch",
+      "type": "sigla.keeper.command.v1.CommandRequest",
+      "json": {
+        "protocolVersion": 1,
+        "releaseKillSwitch": {
+          "payload": "CAESEO7VrLCOjTG8R0wUbwb1rdoaIOdRaNiIb58H0KT2oxIMmK8LnSxrZcvce7n7UFX9z5zvIIDYlv2qNCjg/6j9qjQyEPf8Z/6Y6F+LPvgcGgR/MpU=",
+          "signature": "TAOnHqXRwNyoGKW0Yp8A7GHheephxynTuWi5Es2lTLgKoX3XMEo3xS+O4nNQBkAeuZFQd0YhUKZOA8scJAopMA=="
+        }
+      },
+      "encoded": "0801229a010a5608011210eed5acb08e8d31bc474c146f06f5adda1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f329512404c03a71ea5d1c0dca818a5b4629f00ec61e179ea61c729d3b968b912cda54cb80aa17dd7304a37c52f8ee2735006401eb9915077462150a64e03cb1c240a2930"
+    },
+    {
+      "name": "request-pause-deployment",
+      "type": "sigla.keeper.command.v1.CommandRequest",
+      "json": {
+        "protocolVersion": 1,
+        "pauseDeployment": {
+          "commandId": "+X81GscS2jT73BoI0Oq6KQ==",
+          "deploymentId": "J6mZdyGqFw3284rdjGTqjA=="
+        }
+      },
+      "encoded": "08012a240a10f97f351ac712da34fbdc1a08d0eaba29121027a9997721aa170df6f38add8c64ea8c"
+    },
+    {
+      "name": "request-engage-kill-switch",
+      "type": "sigla.keeper.command.v1.CommandRequest",
+      "json": {
+        "protocolVersion": 1,
+        "engageKillSwitch": {
+          "commandId": "ww4OGjA6zr5dvEBDj72a7w=="
+        }
+      },
+      "encoded": "080132120a10c30e0e1a303acebe5dbc40438fbd9aef"
+    },
+    {
+      "name": "response-accepted",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "accepted": {
+          "durable": true
+        }
+      },
+      "encoded": "080112020801"
+    },
+    {
+      "name": "response-accepted-not-durable",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "accepted": {}
+      },
+      "encoded": "08011200"
+    },
+    {
+      "name": "response-rejected-version",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "COMMAND_REJECTION_REASON_UNSUPPORTED_VERSION",
+          "minProtocolVersion": 2,
+          "maxProtocolVersion": 3
+        }
+      },
+      "encoded": "08011a06080110021803"
+    },
+    {
+      "name": "response-rejected-params-mismatch",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "COMMAND_REJECTION_REASON_PARAMS_MISMATCH"
+        }
+      },
+      "encoded": "08011a02080c"
+    },
+    {
+      "name": "response-rejected-not-ready",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "COMMAND_REJECTION_REASON_NOT_READY",
+          "detail": "agent-not-approved"
+        }
+      },
+      "encoded": "08011a1608102a126167656e742d6e6f742d617070726f766564"
+    },
+    {
+      "name": "response-rejected-duplicate-accepted",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "COMMAND_REJECTION_REASON_DUPLICATE_COMMAND_ID",
+          "earlierResult": {
+            "accepted": true
+          }
+        }
+      },
+      "encoded": "08011a06080522020801"
+    },
+    {
+      "name": "response-rejected-duplicate-rejected",
+      "type": "sigla.keeper.command.v1.CommandResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "COMMAND_REJECTION_REASON_DUPLICATE_COMMAND_ID",
+          "earlierResult": {
+            "reason": "COMMAND_REJECTION_REASON_MARKET_IN_USE"
+          }
+        }
+      },
+      "encoded": "08011a0608052202100e"
+    }
+  ],
+  "signatures": [
+    {
+      "name": "start-deployment",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "context": "sigla-keeper/v1/start-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d",
+      "signature": "04a176bbca9694dd8f90364d745f94f6da740ba48613f882d5f394f6239bf49b5f9ef4f10d5ed87895b169382bc9b92d2021ee5437ae99c64588effe6b713816",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "resume-deployment",
+      "type": "sigla.keeper.command.v1.ResumeDeployment",
+      "context": "sigla-keeper/v1/resume-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "0801121026ef8e1c4b9dd889a1e8ac2c62ee3a211a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a10fb5c50358ced00d36f8231b1815494795001",
+      "signature": "3bd465d724704ee13c0290c8185da535fc23fa949f3b7d0b37065a900c869dda66173995a6eddb8d2d0b0079892677296d8f02943dcd4341a21b7f344bd2ac5b",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "release-kill-switch",
+      "type": "sigla.keeper.command.v1.ReleaseKillSwitch",
+      "context": "sigla-keeper/v1/release-kill-switch",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210eed5acb08e8d31bc474c146f06f5adda1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f3295",
+      "signature": "4c03a71ea5d1c0dca818a5b4629f00ec61e179ea61c729d3b968b912cda54cb80aa17dd7304a37c52f8ee2735006401eb9915077462150a64e03cb1c240a2930",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "start-deployment-high-s",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "context": "sigla-keeper/v1/start-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d",
+      "signature": "04a176bbca9694dd8f90364d745f94f6da740ba48613f882d5f394f6239bf49ba0610b0df2a127886a4e96c7d43646d29cc50c596f6904beae30dac490f1ed3b",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "start-deployment-payload-changed",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "context": "sigla-keeper/v1/start-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020142801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d",
+      "signature": "04a176bbca9694dd8f90364d745f94f6da740ba48613f882d5f394f6239bf49b5f9ef4f10d5ed87895b169382bc9b92d2021ee5437ae99c64588effe6b713816",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "start-deployment-signature-changed",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "context": "sigla-keeper/v1/start-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d",
+      "signature": "04a176bbca9694dd8f90364d745f94f6da740ba48613f882d5f394f6239bf49b5f9ef4f10d5ed87895b169382bc9b92d2021ee5437ae99c64588effe6b713817",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "start-deployment-other-key",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "context": "sigla-keeper/v1/start-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04bb2131fef528228a31a10fb744e5f42a847db2ccfc2f908373b3206f249be1a6554e48f291aef91b5fce5c45469a2381ba9b01f2ba68b37538604ebd77e22364",
+      "payload": "08011210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d",
+      "signature": "04a176bbca9694dd8f90364d745f94f6da740ba48613f882d5f394f6239bf49b5f9ef4f10d5ed87895b169382bc9b92d2021ee5437ae99c64588effe6b713816",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "resume-deployment-signed-as-start",
+      "type": "sigla.keeper.command.v1.ResumeDeployment",
+      "context": "sigla-keeper/v1/resume-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "0801121026ef8e1c4b9dd889a1e8ac2c62ee3a211a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a10fb5c50358ced00d36f8231b1815494795001",
+      "signature": "937396ee2f8986df2bbd6264c25ce8028a66b07f1c3865bbd1b8ae00f533f27f7e4907bc789f0e0a4628f0c78c291649add0a07899624f1ee472fc98b69b236e",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "start-deployment-reordered-fields",
+      "type": "sigla.keeper.command.v1.StartDeployment",
+      "context": "sigla-keeper/v1/start-deployment",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "1210bf55bc9ba4c2812eac4e6c9d94dbae431a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef2080d896fdaa3428e0ffa8fdaa343210f7fc67fe98e85f8b3ef81c1a047f32953a1027a9997721aa170df6f38add8c64ea8c428e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852604a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d0801",
+      "signature": "86b1e745a9fbe2fcb64e22472a6496a5209480bdae4c9fd2bfe5da49e9135d4a3f2d5b719390ade0cc136c7c44a65146771e964d05357976b9e7cf6252a9e534",
+      "valid": true,
+      "reencodes_differently": true
+    }
+  ]
+}

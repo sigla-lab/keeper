@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Installs the pinned cargo-deny and buf into .tools/bin. scripts/check calls
+# this, so there is no need to run it by hand.
+#
+# To upgrade a tool, change its version and take the new checksums from the
+# release page of the upstream repository.
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+
+CARGO_DENY_VERSION=0.22.3
+BUF_VERSION=1.76.0
+
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64)
+    deny_target=aarch64-apple-darwin
+    deny_sha=be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9
+    buf_target=Darwin-arm64
+    buf_sha=e911a56bc976944429e4435e754a7bcd2431354e797be622eeed891611f2664c
+    ;;
+  Linux-x86_64)
+    deny_target=x86_64-unknown-linux-musl
+    deny_sha=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    buf_target=Linux-x86_64
+    buf_sha=a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8
+    ;;
+  Linux-aarch64)
+    deny_target=aarch64-unknown-linux-musl
+    deny_sha=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
+    buf_target=Linux-aarch64
+    buf_sha=fdb1d5ab6aedbc5b87974e6266ac45c34335fc68675682809871185d0df8ed49
+    ;;
+  *) die "no pinned tools for $(uname -s)-$(uname -m)" ;;
+esac
+
+bin=.tools/bin
+mkdir -p "$bin"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fetch() { # <url> <sha256> <output>
+  echo "downloading $1"
+  curl -fsSL --retry 3 --proto '=https' -o "$3" "$1"
+  local actual
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$3" | cut -d' ' -f1)
+  else
+    actual=$(shasum -a 256 "$3" | cut -d' ' -f1)
+  fi
+  [ "$actual" = "$2" ] || die "checksum mismatch for $1: got $actual"
+}
+
+if [ "$("$bin/cargo-deny" --version 2>/dev/null)" != "cargo-deny $CARGO_DENY_VERSION" ]; then
+  name=cargo-deny-$CARGO_DENY_VERSION-$deny_target
+  fetch "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz" \
+    "$deny_sha" "$tmp/deny.tar.gz"
+  tar -xzf "$tmp/deny.tar.gz" -C "$tmp"
+  install -m 755 "$tmp/$name/cargo-deny" "$bin/cargo-deny"
+fi
+
+if [ "$("$bin/buf" --version 2>/dev/null)" != "$BUF_VERSION" ]; then
+  fetch "https://github.com/bufbuild/buf/releases/download/v$BUF_VERSION/buf-$buf_target" \
+    "$buf_sha" "$tmp/buf"
+  install -m 755 "$tmp/buf" "$bin/buf"
+fi

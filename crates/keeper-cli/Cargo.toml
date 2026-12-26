@@ -1,0 +1,16 @@
+[package]
+name = "keeper-cli"
+description = "The keeperd binary: long-running daemon and command line in one"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "keeperd"
+path = "src/main.rs"

@@ -1,0 +1,13 @@
+/target/
+/.tools/
+
+# Signing material never belongs in this repository.
+*.p12
+*.p8
+*.cer
+*.key
+*.pem
+*.keychain
+*.keychain-db
+.env
+.env.*

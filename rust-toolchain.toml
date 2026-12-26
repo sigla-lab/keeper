@@ -1,0 +1,6 @@
+# Exact version: the toolchain is an input to the reproducible build. Upgrading
+# it is a change of its own, never a side effect of other work.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

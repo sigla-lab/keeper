@@ -1,0 +1,41 @@
+# https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+
+[graph]
+# Every platform Keeper is meant to run on, plus the strategy sandbox.
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "wasm32-unknown-unknown",
+]
+all-features = true
+
+[advisories]
+# An entry needs an `id` and a `reason` that says why it does not affect Keeper.
+ignore = []
+
+[licenses]
+# Permissive licenses only: Keeper is shipped as a binary under its own license.
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "FSL-1.1-ALv2",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

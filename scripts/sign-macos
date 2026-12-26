@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Signs a keeperd binary with the hardened runtime and the fixed identifier,
+# then checks the result. Does not notarize.
+#
+#   KEEPER_SIGN_IDENTITY="Developer ID Application: ..." scripts/sign-macos <binary>
+#
+# KEEPER_SIGN_IDENTITY  identity name or SHA-1, or "-" for an ad-hoc signature
+# KEEPER_SIGN_KEYCHAIN  keychain file to look in (default: the search list)
+#
+# The certificate stays in a keychain. It never goes into this repository, and
+# this script never reads a key or a password.
+set -euo pipefail
+
+# Never change this. macOS ties keychain items to the identifier and the team,
+# so a keeperd signed under another identifier cannot read its own trading key.
+IDENTIFIER=pro.sigla.keeperd
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+[ "$(uname -s)" = Darwin ] || die "codesign only exists on macOS"
+[ $# -eq 1 ] || die "usage: scripts/sign-macos <binary>"
+binary=$1
+[ -f "$binary" ] || die "no such file: $binary"
+identity=${KEEPER_SIGN_IDENTITY:?set it to a Developer ID Application identity, or to - for ad-hoc}
+
+args=(--force --sign "$identity" --identifier "$IDENTIFIER" --options runtime)
+if [ "$identity" = - ]; then
+  args+=(--timestamp=none)
+else
+  args+=(--timestamp)
+fi
+[ -n "${KEEPER_SIGN_KEYCHAIN:-}" ] && args+=(--keychain "$KEEPER_SIGN_KEYCHAIN")
+
+codesign "${args[@]}" "$binary"
+
+codesign --verify --strict "$binary"
+details=$(codesign -dv --verbose=4 "$binary" 2>&1)
+echo "$details"
+grep -qx "Identifier=$IDENTIFIER" <<<"$details" || die "wrong identifier"
+grep -qE '^CodeDirectory .*flags=0x[0-9a-f]+\(([a-z-]+,)*runtime(,[a-z-]+)*\)' <<<"$details" ||
+  die "hardened runtime is off"
+if [ "$identity" = - ]; then
+  echo "warning: ad-hoc signature; keychain items will not survive a rebuild" >&2
+else
+  grep -q '^Authority=Developer ID Application: ' <<<"$details" ||
+    die "signed, but not with a Developer ID Application certificate"
+fi

@@ -22,6 +22,17 @@ ALv2 Future License](LICENSE.md) (`FSL-1.1-ALv2`).
 
 `LICENSE.md` is the authoritative text. The list above is a summary.
 
+## Building
+
+You need [rustup](https://rustup.rs); it picks up the pinned toolchain.
+
+```bash
+scripts/build-release   # target/release/keeperd
+scripts/check           # every check CI runs
+```
+
+[AGENTS.md](AGENTS.md) describes the layout and the rules of the codebase.
+
 ## Contributing
 
 We do not accept pull requests from outside the team at this time. See

@@ -99,6 +99,7 @@ fn reencode(message_type: &str, bytes: &[u8]) -> Vec<u8> {
         "relay.v1.ClientToRelay" => through::<relay::ClientToRelay>(bytes),
         "relay.v1.RelayToClient" => through::<relay::RelayToClient>(bytes),
         "status.v1.StatusSubscribeRequest" => through::<status::StatusSubscribeRequest>(bytes),
+        "status.v1.StatusSnapshot" => through::<status::StatusSnapshot>(bytes),
         "status.v1.StatusUpdate" => through::<status::StatusUpdate>(bytes),
         other => panic!("no Rust type listed for {other}"),
     }
@@ -213,6 +214,7 @@ fn relay_messages() {
 #[test]
 fn status_messages() {
     check_messages("status");
+    check_messages("status-subscription");
 }
 
 #[test]

@@ -1,12 +1,14 @@
-//! Creates, stores and uses the key that trades on Hyperliquid.
+//! Creates, stores and uses the keys that Keeper keeps: the agent key, which trades
+//! on Hyperliquid, and the [identity key](IdentityKey), by which phones know it.
 //!
 //! [`AgentKeyStore::create`] makes a key and stores it. At every start,
 //! [`AgentKeyStore::open`] checks that the stored key still belongs to the
 //! recorded address and hands out an [`AgentSigner`]. That signs trading
 //! requests and nothing else: no function in this crate returns the bytes of a
-//! key or signs bytes chosen by the caller.
+//! key or signs bytes chosen by the caller. The identity key works the same way,
+//! and signs only the statements that `protocol/README.md` lists.
 //!
-//! On macOS the key is in the login keychain, in an item that only programs with
+//! On macOS a key is in the login keychain, in an item that only programs with
 //! the code signature of its creator can read. Other programs of the same user
 //! can still delete or overwrite the item, which is why `open` checks it. Other
 //! platforms have no storage yet, and [`AgentKeyStore::new`] says so.
@@ -16,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod identity;
 mod leaks;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -25,6 +28,7 @@ mod platform;
 mod platform;
 
 pub use error::KeyError;
+pub use identity::{IdentityKey, PublicKey};
 
 use keeper_hyperliquid::{Address, L1Request, Network, SignedRequest, Signer};
 use zeroize::Zeroizing;
@@ -33,7 +37,7 @@ use zeroize::Zeroizing;
 /// found, so changing it cuts every installation off from its key.
 const SERVICE: &str = "pro.sigla.keeperd";
 
-/// Where agent keys are kept. Each key is stored under its own address.
+/// Where the keys are kept. An agent key is stored under its own address.
 #[derive(Debug)]
 pub struct AgentKeyStore {
     items: platform::Items,
@@ -58,7 +62,7 @@ impl AgentKeyStore {
     /// to record. Keys that already exist stay as they are.
     pub fn create(&self) -> Result<Address, KeyError> {
         let (key, address) = generate()?;
-        self.items.add(address, &key)?;
+        self.items.add(&address.to_string(), &key)?;
         self.read(address)?;
         Ok(address)
     }
@@ -74,12 +78,33 @@ impl AgentKeyStore {
     /// Prepares to look for a stored key in what the program has written. The key
     /// itself stays in here.
     pub fn search(&self, address: Address) -> Result<KeySearch, KeyError> {
-        let stored = self.items.read(address)?;
+        let stored = self.items.read(&address.to_string())?;
         check(&stored, address)?;
-        let key = stored[..].try_into().map_err(|_| KeyError::NotAKey)?;
-        Ok(KeySearch {
-            key: Zeroizing::new(key),
-        })
+        KeySearch::new(&stored)
+    }
+
+    /// Makes a new identity and stores it. The caller has to record its public
+    /// key.
+    pub fn create_identity(&self) -> Result<IdentityKey, KeyError> {
+        let (key, identity) = identity::generate()?;
+        let public_key = identity.public_key();
+        self.items.add(&identity::account(public_key), &key)?;
+        self.open_identity(public_key)
+    }
+
+    /// Opens the identity with the recorded public key. As with
+    /// [`open`](Self::open), never answer an error with a new one: every phone
+    /// that is paired would take this for another Keeper.
+    pub fn open_identity(&self, public_key: PublicKey) -> Result<IdentityKey, KeyError> {
+        let stored = self.items.read(&identity::account(public_key))?;
+        identity::check(&stored, public_key)
+    }
+
+    /// Like [`search`](Self::search), for the identity key.
+    pub fn search_identity(&self, public_key: PublicKey) -> Result<KeySearch, KeyError> {
+        let stored = self.items.read(&identity::account(public_key))?;
+        identity::check(&stored, public_key)?;
+        KeySearch::new(&stored)
     }
 
     /// Deletes every key in the store, recorded or not, and checks that none is
@@ -90,16 +115,23 @@ impl AgentKeyStore {
     }
 
     fn read(&self, address: Address) -> Result<Signer, KeyError> {
-        check(&self.items.read(address)?, address)
+        check(&self.items.read(&address.to_string())?, address)
     }
 }
 
-/// Tells whether some bytes have the agent key in them.
+/// Tells whether some bytes have a certain key in them.
 pub struct KeySearch {
     key: KeyBytes,
 }
 
 impl KeySearch {
+    fn new(key: &[u8]) -> Result<Self, KeyError> {
+        let key = key.try_into().map_err(|_| KeyError::NotAKey)?;
+        Ok(Self {
+            key: Zeroizing::new(key),
+        })
+    }
+
     /// The form in which the key is in `data`, such as `lowercase hex`. `None` if it
     /// is not in there in any of the usual forms.
     #[must_use]

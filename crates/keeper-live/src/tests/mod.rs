@@ -2,7 +2,7 @@
 
 mod venue;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -211,6 +211,28 @@ fn dca_buys_with_an_expiry_and_a_builder_fee() {
         for (_, nonce, expires_after) in &venue.sent {
             assert_eq!(*expires_after, Some(nonce + 30_000));
         }
+    });
+}
+
+/// A Keeper without deployments keeps running, and whoever watches it sees every
+/// purchase of one that is started later.
+#[test]
+fn an_observer_sees_all_that_happens() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        let seen: Rc<RefCell<Vec<Option<u64>>>> = Rc::default();
+        let notes = seen.clone();
+        program.observe(Box::new(move |engine| {
+            let fills = engine.ledger("test").map(|ledger| ledger.fills);
+            notes.borrow_mut().push(fills);
+        }));
+        machine.run(&mut program, 60).await;
+        program.start(dca()).await.unwrap();
+        machine.run(&mut program, 600).await;
+        let mut seen = seen.take();
+        seen.dedup();
+        assert_eq!(seen, [None, Some(0), Some(1), Some(2), Some(3), Some(4)]);
     });
 }
 

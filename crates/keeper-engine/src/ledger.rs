@@ -358,7 +358,11 @@ pub struct Ledger {
     /// Position and time of the latest start.
     started: u64,
     pub(crate) started_at: Timestamp,
+    /// Time of the first one.
+    deployed_at: Timestamp,
     pub(crate) pause: Option<Pause>,
+    /// The id of the last pause. Stays when the deployment goes on.
+    last_pause: Option<StopId>,
     pub(crate) markets: BTreeMap<String, MarketState>,
     pub(crate) orders: BTreeMap<IntentKey, Order>,
     /// Before fees and funding.
@@ -392,7 +396,9 @@ impl Ledger {
             cursor: 0,
             started: 0,
             started_at: 0,
+            deployed_at: 0,
             pause: None,
+            last_pause: None,
             markets: BTreeMap::new(),
             orders: BTreeMap::new(),
             realized_pnl: Decimal::ZERO,
@@ -412,6 +418,27 @@ impl Ledger {
     #[must_use]
     pub const fn pause(&self) -> Option<&Pause> {
         self.pause.as_ref()
+    }
+
+    /// Names the last pause, also after it has ended. `None` if there never was one.
+    #[must_use]
+    pub const fn last_pause(&self) -> Option<StopId> {
+        self.last_pause
+    }
+
+    /// When the deployment was started for the first time.
+    #[must_use]
+    pub const fn deployed_at(&self) -> Timestamp {
+        self.deployed_at
+    }
+
+    /// When it was last started, resumed or paused, or got another reason to be
+    /// paused.
+    #[must_use]
+    pub fn standing_since(&self) -> Timestamp {
+        self.pause
+            .as_ref()
+            .map_or(self.started_at, |pause| pause.changed_at)
     }
 
     /// Whether the equity ever fell to the limit. Such a deployment never runs
@@ -499,8 +526,10 @@ impl Ledger {
         }
         causes.retain(|cause| cause.reason != reason);
         causes.push(PauseCause { reason, message });
+        let id = StopId::random();
+        self.last_pause = Some(id);
         self.pause = Some(Pause {
-            id: StopId::random(),
+            id,
             causes,
             changed_at: now,
             after,
@@ -520,6 +549,7 @@ impl Ledger {
             .is_some_and(|pause| pause.after >= self.started)
         {
             self.pause.clone_from(&other.pause);
+            self.last_pause = other.last_pause;
         }
         self.drawdown_reached |= other.drawdown_reached;
     }
@@ -562,6 +592,9 @@ impl Ledger {
     }
 
     fn start(&mut self, seq: u64, time: Timestamp, start: &Start) {
+        if self.started == 0 {
+            self.deployed_at = time;
+        }
         self.started = seq;
         self.started_at = time;
         self.pause.take_if(|pause| pause.after < seq);

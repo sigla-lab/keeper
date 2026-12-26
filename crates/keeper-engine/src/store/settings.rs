@@ -1,7 +1,7 @@
 //! Single values that belong to the whole installation.
 
 use keeper_events::Timestamp;
-use keeper_hyperliquid::{Address, Network};
+use keeper_hyperliquid::{Address, HexBytes, Network};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned, de::Error};
 
@@ -9,6 +9,7 @@ use super::{Result, Store, from_json, to_json};
 
 const INSTALLATION: &str = "installation";
 const HEARD_UNTIL: &str = "heard-until";
+const LINK_GENERATION: &str = "link-generation";
 
 /// Whom this Keeper trades for. Everything else in the store belongs to that
 /// account, so this is written once and never changed.
@@ -18,11 +19,14 @@ pub struct Installation {
     #[serde(serialize_with = "network_name", deserialize_with = "network")]
     pub network: Network,
     /// The account, not its agent.
-    #[serde(deserialize_with = "address")]
+    #[serde(deserialize_with = "hex_bytes")]
     pub account: Address,
     /// The address of the agent key. The key itself is never in here.
-    #[serde(deserialize_with = "address")]
+    #[serde(deserialize_with = "hex_bytes")]
     pub agent: Address,
+    /// The public half of the identity key, by which phones know this Keeper.
+    #[serde(deserialize_with = "hex_bytes")]
+    pub identity: HexBytes<32>,
 }
 
 #[expect(
@@ -44,7 +48,9 @@ fn network<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Err
     }
 }
 
-fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
+fn hex_bytes<'de, D: Deserializer<'de>, const N: usize>(
+    deserializer: D,
+) -> Result<HexBytes<N>, D::Error> {
     String::deserialize(deserializer)?
         .parse()
         .map_err(D::Error::custom)
@@ -87,6 +93,23 @@ impl Store {
         })
     }
 
+    /// The generation of the link between this Keeper and the user's account at the
+    /// relay, or 0 when there is none.
+    pub fn link_generation(&self) -> Result<u64> {
+        Ok(self.setting(LINK_GENERATION)?.unwrap_or(0))
+    }
+
+    pub fn set_link_generation(&mut self, now: Timestamp, generation: u64) -> Result<()> {
+        let json = to_json(&generation)?;
+        self.commit(now, true, |transaction| {
+            transaction.execute(
+                "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
+                params![LINK_GENERATION, json],
+            )?;
+            Ok(())
+        })
+    }
+
     fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         self.connection
             .prepare_cached("SELECT value FROM settings WHERE name = ?1")?
@@ -99,8 +122,6 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use keeper_hyperliquid::HexBytes;
-
     use super::*;
 
     #[test]
@@ -111,6 +132,7 @@ mod tests {
             network: Network::Testnet,
             account: HexBytes([1; 20]),
             agent: HexBytes([2; 20]),
+            identity: HexBytes([4; 32]),
         };
         assert!(store.set_installation(&first).unwrap());
         let other = Installation {
@@ -119,5 +141,13 @@ mod tests {
         };
         assert!(!store.set_installation(&other).unwrap());
         assert_eq!(store.installation().unwrap(), Some(first));
+    }
+
+    #[test]
+    fn there_is_no_link_at_first() {
+        let mut store = Store::in_memory().unwrap();
+        assert_eq!(store.link_generation().unwrap(), 0);
+        store.set_link_generation(1, 7).unwrap();
+        assert_eq!(store.link_generation().unwrap(), 7);
     }
 }

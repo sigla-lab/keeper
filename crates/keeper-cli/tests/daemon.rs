@@ -32,3 +32,10 @@ fn two_programs_do_not_share_a_ledger() {
     let error = refused(data.path(), "run");
     assert!(error.contains("another keeperd"), "{error}");
 }
+
+#[test]
+fn status_says_that_nothing_runs() {
+    let data = tempfile::tempdir().unwrap();
+    let error = refused(data.path(), "status");
+    assert!(error.contains("no keeperd is running"), "{error}");
+}

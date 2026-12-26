@@ -33,9 +33,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::host::Failure;
 use crate::package::Hash;
 
+mod devices;
 mod settings;
 mod writes;
 
+pub use devices::DeviceKey;
 pub use settings::Installation;
 pub(crate) use writes::{Progress, WriteRecord, WriteState};
 
@@ -47,7 +49,7 @@ pub const MAX_UNSYNCED_MS: u64 = 60_000;
 
 /// Kept in `PRAGMA user_version`. No program that wrote an earlier version was
 /// ever released, so there is no way from there to here.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -127,6 +129,13 @@ CREATE INDEX unreported_writes ON writes (deployment, number) WHERE reported = 0
 CREATE TABLE settings (
   name  TEXT PRIMARY KEY,
   value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- The devices that Keeper lets into the encrypted channel.
+CREATE TABLE devices (
+  -- P-256, an uncompressed point.
+  channel_key BLOB PRIMARY KEY,
+  pinned_at   INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 -- One row, or none if it was never engaged.

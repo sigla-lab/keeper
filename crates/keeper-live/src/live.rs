@@ -61,6 +61,9 @@ const OVERLAP_MS: u64 = 60_000;
 /// Where the lines for the log of the program go.
 pub type Report = Box<dyn FnMut(&str)>;
 
+/// Is shown the engine after everything that may have changed it.
+pub type Observer = Box<dyn FnMut(&Engine)>;
+
 #[derive(Debug)]
 pub enum LiveError {
     Engine(Error),
@@ -157,6 +160,7 @@ pub struct Live<X: Exchange> {
     engine: Engine,
     exchange: Rc<X>,
     report: Report,
+    observer: Option<Observer>,
     wall: Rc<dyn Fn() -> Timestamp>,
     opening_lifetime: u64,
     began: Instant,
@@ -223,6 +227,7 @@ impl<X: Exchange> Live<X> {
             engine,
             exchange: Rc::new(exchange),
             report,
+            observer: None,
             wall,
             opening_lifetime: OPENING_LIFETIME_MS,
             began: now,
@@ -270,6 +275,11 @@ impl<X: Exchange> Live<X> {
     /// that need one to be too late.
     pub const fn set_opening_lifetime(&mut self, milliseconds: u64) {
         self.opening_lifetime = milliseconds;
+    }
+
+    /// Shows the engine to `observer` in every [`Live::step`].
+    pub fn observe(&mut self, observer: Observer) {
+        self.observer = Some(observer);
     }
 
     #[must_use]
@@ -327,6 +337,9 @@ impl<X: Exchange> Live<X> {
     /// [`Live::run`] does over and over.
     pub async fn step(&mut self) -> Result<(), LiveError> {
         self.turn();
+        if let Some(observer) = &mut self.observer {
+            observer(&self.engine);
+        }
         let nap = match self.now() {
             Some(now) => machine::nap(now, self.engine.next_timer()),
             None => machine::nap(0, None),

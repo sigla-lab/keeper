@@ -3,6 +3,7 @@
 mod daemon;
 mod envelope;
 mod replay;
+mod status;
 mod time;
 
 use std::error::Error;
@@ -23,6 +24,7 @@ enum Command {
     Init(daemon::Init),
     Run(daemon::Run),
     Start(daemon::Start),
+    Status(status::Arguments),
     CheckKeyLeaks(daemon::CheckKeyLeaks),
     Replay(replay::Arguments),
 }
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
         Command::Init(arguments) => arguments.run(),
         Command::Run(arguments) => arguments.run(),
         Command::Start(arguments) => arguments.run(),
+        Command::Status(arguments) => arguments.run(),
         Command::CheckKeyLeaks(arguments) => arguments.run(),
         Command::Replay(arguments) => replay::run(&arguments),
     };

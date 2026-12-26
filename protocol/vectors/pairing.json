@@ -1,0 +1,221 @@
+{
+  "description": "One pairing from invite to receipt. Format: see \"Vectors\" in protocol/README.md; the values are defined in protocol/pairing.md.",
+  "keys": {
+    "identity": {
+      "comment": "the Keeper",
+      "algorithm": "ed25519",
+      "private_key": "d218d6577e337c1aa09873bc8296bb34ea36f4718c92c97b1a681b8abb9e14a3",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef"
+    },
+    "device_channel": {
+      "comment": "the phone's channel key",
+      "algorithm": "p256",
+      "private_key": "4889021962c183bacc5c5560fbb88568754b5f56de329c2563b9709776cf483f",
+      "public_key": "0433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c1"
+    },
+    "command": {
+      "comment": "the phone's command key",
+      "algorithm": "p256",
+      "private_key": "4cf7507b26f07d474ec6d38d9cd63f4e21f825cf8d98944e2de2c46db2a434ba",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6"
+    }
+  },
+  "derived": {
+    "comment": "From the messages `invite` and `claims` below.",
+    "keeper_id": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+    "channel_target_id": "sigla-keeper/e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+    "code_text": "SIGLA-KEEPER-PAIR.BAAREIHHKFUNRCDPT4D5BJHWUMJAZGFPBOOSY23FZPOHXOP3KBK73T4454NCA23IKDJMXMHELC6LLXSWJOR7GJFJNUL3RQQJGIUTNW2XN3JRWA47EDQP7KH5VI2A",
+    "invite_secret": "6b6850d2cbb0e458bcb5de564ba3f324a96d17b8c209322936db576ed31b039f",
+    "invite_id": "aa5a0038b704a351bc6652fecb55790f",
+    "invite_proof": "1f50e6d0af97651b795295fc983d31bffa9c66a16d801467806fdf14f4320ffc",
+    "verification_code": "978004",
+    "claims_sha256": "dddd308d4ab2e392a28730b3578f239e51db84fc3c8ccd3b253c794d373a6406"
+  },
+  "messages": [
+    {
+      "name": "invite",
+      "type": "sigla.keeper.pairing.v1.PairingInvite",
+      "json": {
+        "protocolVersion": 1,
+        "identityPublicKey": "51Fo2IhvnwfQpPajEgyYrwudLGtly9x7uftQVf3PnO8=",
+        "secret": "a2hQ0suw5Fi8td5WS6PzJKltF7jCCTIpNttXbtMbA58=",
+        "expiresAtMs": "1798243500000"
+      },
+      "encoded": "08011220e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef1a206b6850d2cbb0e458bcb5de564ba3f324a96d17b8c209322936db576ed31b039f20e0ffa8fdaa34"
+    },
+    {
+      "name": "claims",
+      "type": "sigla.keeper.pairing.v1.PairingClaims",
+      "json": {
+        "protocolVersion": 1,
+        "inviteId": "qloAOLcEo1G8ZlL+y1V5Dw==",
+        "keeperIdentityPublicKey": "51Fo2IhvnwfQpPajEgyYrwudLGtly9x7uftQVf3PnO8=",
+        "deviceChannelPublicKey": "BDPSM8qPgXjBJTlZRnw7YjWo7jSBnPEXOA6QFI47bcCPcVznBZl/xCg5Qon+TlVLbyiCoaJ07XHzyplfeNRZhcE=",
+        "commandPublicKey": "BMOa+NwWqhmIVycE4Mjo+Bm2J3vaVJ69xLWEPCberFnjGWEwFRztIl7TyIVSAuLAQo/Jq8+kd6WavHuMJjFA08Y=",
+        "masterAddress": "srKysrKysrKysrKysrKysrKysrI=",
+        "network": "NETWORK_TESTNET",
+        "deviceLabel": "iPhone"
+      },
+      "encoded": "08011210aa5a0038b704a351bc6652fecb55790f1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef22410433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c12a4104c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c63214b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2380242066950686f6e65"
+    },
+    {
+      "name": "request",
+      "type": "sigla.keeper.pairing.v1.PairingRequest",
+      "json": {
+        "protocolVersion": 1,
+        "claims": "CAESEKpaADi3BKNRvGZS/stVeQ8aIOdRaNiIb58H0KT2oxIMmK8LnSxrZcvce7n7UFX9z5zvIkEEM9Izyo+BeMElOVlGfDtiNajuNIGc8Rc4DpAUjjttwI9xXOcFmX/EKDlCif5OVUtvKIKhonTtcfPKmV941FmFwSpBBMOa+NwWqhmIVycE4Mjo+Bm2J3vaVJ69xLWEPCberFnjGWEwFRztIl7TyIVSAuLAQo/Jq8+kd6WavHuMJjFA08YyFLKysrKysrKysrKysrKysrKysrKyOAJCBmlQaG9uZQ==",
+        "inviteProof": "H1Dm0K+XZRt5UpX8mD0xv/qcZqFtgBRngG/fFPQyD/w=",
+        "commandKeySignature": "LvhaJTwJWimoF80+2yGuM4lABPHKtViLAQG58hrqMsg1uBo2tafLTMdBRncsfGxYrlIiv53TocFe5BP+qEZDYg=="
+      },
+      "encoded": "080112dc0108011210aa5a0038b704a351bc6652fecb55790f1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef22410433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c12a4104c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c63214b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2380242066950686f6e651a201f50e6d0af97651b795295fc983d31bffa9c66a16d801467806fdf14f4320ffc22402ef85a253c095a29a817cd3edb21ae33894004f1cab5588b0101b9f21aea32c835b81a36b5a7cb4cc74146772c7c6c58ae5222bf9dd3a1c15ee413fea8464362"
+    },
+    {
+      "name": "response-pending",
+      "type": "sigla.keeper.pairing.v1.PairingResponse",
+      "json": {
+        "protocolVersion": 1,
+        "pending": {
+          "confirmWithinMs": 120000
+        }
+      },
+      "encoded": "0801120408c0a907"
+    },
+    {
+      "name": "receipt",
+      "type": "sigla.keeper.pairing.v1.PairingReceipt",
+      "json": {
+        "protocolVersion": 1,
+        "claimsSha256": "3d0wjUqy45KihzCzV48jnlHbhPw8jM07JTx5TTc6ZAY=",
+        "pairedAtMs": "1798243260000"
+      },
+      "encoded": "08011220dddd308d4ab2e392a28730b3578f239e51db84fc3c8ccd3b253c794d373a640618e0ac9afdaa34"
+    },
+    {
+      "name": "response-accepted",
+      "type": "sigla.keeper.pairing.v1.PairingResponse",
+      "json": {
+        "protocolVersion": 1,
+        "accepted": {
+          "receipt": {
+            "receipt": "CAESIN3dMI1KsuOSoocws1ePI55R24T8PIzNOyU8eU03OmQGGOCsmv2qNA==",
+            "signature": "qX29yGXcmVkFO2l7bY6SW75ZkjM5jPo972el6Hkf2r+1P6+o/0phOEHSR6rFtUmrVV1oOF1H5H/aESi4lAkHCA=="
+          },
+          "agentAttestation": {
+            "attestation": "CAESFKGhoaGhoaGhoaGhoaGhoaGhoaGhGhSysrKysrKysrKysrKysrKysrKysiACKICIiPnHNDCA2Jb9qjQ4oM/N/ao0",
+            "signature": "WRuw40p4NbpmlY4z3uGuzwVscIheEGPOTi7TsAixtr7ReBdT70ZpRefb2Rw8VL/tmAgtQbsFn9xZzQNU0K5BBQ=="
+          }
+        }
+      },
+      "encoded": "08011afd010a6f0a2b08011220dddd308d4ab2e392a28730b3578f239e51db84fc3c8ccd3b253c794d373a640618e0ac9afdaa341240a97dbdc865dc9959053b697b6d8e925bbe599233398cfa3def67a5e8791fdabfb53fafa8ff4a613841d247aac5b549ab555d68385d47e47fda1128b8940907081289010a4508011214a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a14b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2200228808888f9c7343080d896fdaa3438a0cfcdfdaa341240591bb0e34a7835ba66958e33dee1aecf056c70885e1063ce4e2ed3b008b1b6bed1781753ef466945e7dbd91c3c54bfed98082d41bb059fdc59cd0354d0ae4105"
+    },
+    {
+      "name": "response-invite-used",
+      "type": "sigla.keeper.pairing.v1.PairingResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "PAIRING_REJECTION_REASON_INVITE_USED"
+        }
+      },
+      "encoded": "080122020804"
+    },
+    {
+      "name": "response-unsupported-version",
+      "type": "sigla.keeper.pairing.v1.PairingResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "PAIRING_REJECTION_REASON_UNSUPPORTED_VERSION",
+          "minProtocolVersion": 2,
+          "maxProtocolVersion": 3
+        }
+      },
+      "encoded": "08012206080110021803"
+    },
+    {
+      "name": "response-invite-expired",
+      "type": "sigla.keeper.pairing.v1.PairingResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "PAIRING_REJECTION_REASON_INVITE_EXPIRED"
+        }
+      },
+      "encoded": "080122020803"
+    }
+  ],
+  "signatures": [
+    {
+      "name": "claims-low-s",
+      "comment": "Command key signature with a low S.",
+      "type": "sigla.keeper.pairing.v1.PairingClaims",
+      "context": "sigla-keeper/v1/pairing-claims",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210aa5a0038b704a351bc6652fecb55790f1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef22410433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c12a4104c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c63214b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2380242066950686f6e65",
+      "signature": "2ef85a253c095a29a817cd3edb21ae33894004f1cab5588b0101b9f21aea32c835b81a36b5a7cb4cc74146772c7c6c58ae5222bf9dd3a1c15ee413fea8464362",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "claims-high-s",
+      "comment": "The same signature with S replaced by n - S. Must be accepted.",
+      "type": "sigla.keeper.pairing.v1.PairingClaims",
+      "context": "sigla-keeper/v1/pairing-claims",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210aa5a0038b704a351bc6652fecb55790f1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef22410433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c12a4104c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c63214b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2380242066950686f6e65",
+      "signature": "6a5fdc9a140f083b93985741cc1dc4a3cb95cb345c50eed464837ee923969efd85a90c19f398e3ea0570188abd9fb183f5962c303b9d4d5e588c6d2aabb251ac",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "claims-payload-changed",
+      "comment": "One bit of the payload differs.",
+      "type": "sigla.keeper.pairing.v1.PairingClaims",
+      "context": "sigla-keeper/v1/pairing-claims",
+      "algorithm": "ecdsa-p256",
+      "public_key": "04c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c6",
+      "payload": "08011210aa5a0038b704a351bc6652fecb55790f1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef22410433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c12a4104c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c63214b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2380242066950686f6e64",
+      "signature": "2ef85a253c095a29a817cd3edb21ae33894004f1cab5588b0101b9f21aea32c835b81a36b5a7cb4cc74146772c7c6c58ae5222bf9dd3a1c15ee413fea8464362",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "claims-other-key",
+      "comment": "Checked against the device channel key instead.",
+      "type": "sigla.keeper.pairing.v1.PairingClaims",
+      "context": "sigla-keeper/v1/pairing-claims",
+      "algorithm": "ecdsa-p256",
+      "public_key": "0433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c1",
+      "payload": "08011210aa5a0038b704a351bc6652fecb55790f1a20e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef22410433d233ca8f8178c1253959467c3b6235a8ee34819cf117380e90148e3b6dc08f715ce705997fc428394289fe4e554b6f2882a1a274ed71f3ca995f78d45985c12a4104c39af8dc16aa1988572704e0c8e8f819b6277bda549ebdc4b5843c26deac59e3196130151ced225ed3c8855202e2c0428fc9abcfa477a59abc7b8c263140d3c63214b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2380242066950686f6e65",
+      "signature": "2ef85a253c095a29a817cd3edb21ae33894004f1cab5588b0101b9f21aea32c835b81a36b5a7cb4cc74146772c7c6c58ae5222bf9dd3a1c15ee413fea8464362",
+      "valid": false,
+      "reencodes_differently": false
+    },
+    {
+      "name": "receipt",
+      "comment": "An ordinary receipt.",
+      "type": "sigla.keeper.pairing.v1.PairingReceipt",
+      "context": "sigla-keeper/v1/pairing-receipt",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011220dddd308d4ab2e392a28730b3578f239e51db84fc3c8ccd3b253c794d373a640618e0ac9afdaa34",
+      "signature": "a97dbdc865dc9959053b697b6d8e925bbe599233398cfa3def67a5e8791fdabfb53fafa8ff4a613841d247aac5b549ab555d68385d47e47fda1128b894090708",
+      "valid": true,
+      "reencodes_differently": false
+    },
+    {
+      "name": "receipt-other-context",
+      "comment": "Signed as an agent attestation.",
+      "type": "sigla.keeper.pairing.v1.PairingReceipt",
+      "context": "sigla-keeper/v1/pairing-receipt",
+      "algorithm": "ed25519",
+      "public_key": "e75168d8886f9f07d0a4f6a3120c98af0b9d2c6b65cbdc7bb9fb5055fdcf9cef",
+      "payload": "08011220dddd308d4ab2e392a28730b3578f239e51db84fc3c8ccd3b253c794d373a640618e0ac9afdaa34",
+      "signature": "8a337e66d6adb4ae6dbc65d213c0034826b1cb0559069832c5c8ef1048e3f41228bda4c4f47fbe0cf710349c2d20cd18a31b0e24434de249553f241c10cd810f",
+      "valid": false,
+      "reencodes_differently": false
+    }
+  ]
+}

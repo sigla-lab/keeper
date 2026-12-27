@@ -23,13 +23,13 @@ use keeper_events::{
 };
 
 use crate::cloid::Tag;
-use crate::engine::{Origin, Refusal};
+use crate::engine::{By, Refusal};
 use crate::envelope::Envelope;
 use crate::host::{Failure, HostError, Strategy};
 use crate::ledger::Ledger;
 use crate::manifest::{Declared, InvalidParams, Manifest};
 use crate::package::Hash;
-use crate::store::{Outcome, Record, Status, Store, StoreError};
+use crate::store::{Mandate, Outcome, Record, Status, Store, StoreError};
 
 /// How late a timer may be delivered and still count as on time.
 ///
@@ -201,7 +201,7 @@ impl Deployment {
     /// [`Deployment::poll`] next.
     pub(crate) fn start(
         store: &mut Store,
-        (by, id): (Origin, &str),
+        (by, id): (By, &str),
         strategy: Arc<Strategy>,
         params: &str,
         now: Timestamp,
@@ -334,6 +334,28 @@ impl Deployment {
         now: Timestamp,
         payload: EventPayload,
     ) -> Result<Vec<Step>, Error> {
+        self.take_in(store, now, payload, None)
+    }
+
+    /// Takes in a start that ends a pause. `command` is what asked for it, and is noted
+    /// together with the event.
+    pub(crate) fn resume(
+        &mut self,
+        store: &mut Store,
+        now: Timestamp,
+        start: EventPayload,
+        command: Option<Mandate>,
+    ) -> Result<Vec<Step>, Error> {
+        self.take_in(store, now, start, command)
+    }
+
+    fn take_in(
+        &mut self,
+        store: &mut Store,
+        now: Timestamp,
+        payload: EventPayload,
+        command: Option<Mandate>,
+    ) -> Result<Vec<Step>, Error> {
         let is_market_data = matches!(
             payload,
             EventPayload::CandleClosed(_) | EventPayload::Quote(_)
@@ -342,7 +364,7 @@ impl Deployment {
             this.check(&payload)?;
             this.run_timers(store, now)?;
             if this.status == Status::Running || !is_market_data {
-                this.record(store, now, payload)?;
+                this.record(store, now, payload, command)?;
                 this.settle(store)?;
                 // After a start, the timers that went off during the pause.
                 this.run_timers(store, now)?;
@@ -394,7 +416,7 @@ impl Deployment {
             } else {
                 EventPayload::TimerFired(timer)
             };
-            self.record(store, now, payload)?;
+            self.record(store, now, payload, None)?;
             self.settle(store)?;
         }
         Ok(())
@@ -499,6 +521,7 @@ impl Deployment {
         store: &mut Store,
         now: Timestamp,
         payload: EventPayload,
+        command: Option<Mandate>,
     ) -> Result<(), Error> {
         let event = Event {
             seq: self.last.0 + 1,
@@ -516,7 +539,8 @@ impl Deployment {
             &event,
             identity(&event.payload).as_deref(),
             status,
-        )? {
+            command,
+        )?? {
             return Ok(());
         }
 

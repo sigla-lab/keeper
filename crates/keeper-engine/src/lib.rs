@@ -34,8 +34,9 @@ mod store;
 pub use cloid::{KEEPER, Tag};
 pub use deployment::{Deployment, Error, Step, TIMER_GRACE_MS};
 pub use engine::{
-    Answer, Command, Durability, Engine, KillSwitch, MAX_CLOCK_LEAD_MS, OpenWrites, Origin,
-    Refusal, Request, Tightening, Verdict,
+    Answer, Approved, CLOCK_TOLERANCE_MS, Circumstances, Command, Durability, Engine, Instruction,
+    KillSwitch, Loosening, MAX_CLOCK_LEAD_MS, Obstacle, OpenWrites, Origin, Refusal, Request,
+    Tightening, Verdict,
 };
 pub use envelope::{Envelope, StrategyVersion};
 pub use host::{Failure, FailureKind, HostError, InvalidComponent, Limits, Strategy, StrategyHost};

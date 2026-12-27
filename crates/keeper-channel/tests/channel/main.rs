@@ -105,7 +105,11 @@ async fn a_paired_device_reads_a_deployment_and_follows_it() {
     assert!(last.kill_switch.unwrap().engaged);
     let deployment = &last.deployments[0];
     let reasons: Vec<_> = deployment.pause_reasons().collect();
-    assert_eq!(reasons, [status::PauseReason::Requested]);
+    let expected = [
+        status::PauseReason::Requested,
+        status::PauseReason::KillSwitch,
+    ];
+    assert_eq!(reasons, expected);
     let pause = deployment.pause_id.clone();
     assert_eq!(pause.len(), 16);
 

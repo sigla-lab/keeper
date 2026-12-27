@@ -97,7 +97,11 @@ target/debug/keeperd check-key-leaks --data "$data" keeperd.log
 - `pair` needs a `keeperd` that runs, a terminal and the app. It works once: a
   Keeper that was paired stays paired, also without its phone. `start` cannot run
   at the same time as `run`, and is refused for good once a phone is paired.
-- `pause` and `kill-switch` also work while nothing runs. Nobody can undo them yet.
+- `pause` and `kill-switch` also work while nothing runs. Only a paired phone can undo
+  them, with commands it signs. The kill switch also pauses every deployment, so after
+  the release each one has to be resumed.
+- A phone can start only the strategies that come inside `keeperd`: `dca`, built by
+  `crates/keeper-cli/build.rs`. `start` takes any package.
 - `reset` stops the `keeperd` that runs, tells the relay, and destroys **every** key
   under the service below, also those of other data directories. Afterwards `init` makes
   new ones for the same account. Before that it tries for 30 seconds to cancel what opens

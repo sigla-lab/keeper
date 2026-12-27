@@ -78,6 +78,7 @@ fn describe(out: &mut String, deployment: &DeploymentStatus) -> fmt::Result {
             PauseReason::PositionMismatch => "Hyperliquid has other positions or orders",
             PauseReason::StrategyFailed => "the strategy failed",
             PauseReason::DrawdownLimit => "it lost as much as it may",
+            PauseReason::KillSwitch => "the kill switch was engaged",
             PauseReason::Unspecified => "unknown",
         };
         writeln!(out, "  paused because: {reason}")?;

@@ -299,6 +299,8 @@ pub enum PauseReason {
     StrategyFailed = 3,
     /// The equity fell by max_drawdown_percent. The deployment cannot be resumed.
     DrawdownLimit = 4,
+    /// The kill switch was engaged. Releasing it does not end the pause.
+    KillSwitch = 5,
 }
 impl PauseReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -312,6 +314,7 @@ impl PauseReason {
             Self::PositionMismatch => "PAUSE_REASON_POSITION_MISMATCH",
             Self::StrategyFailed => "PAUSE_REASON_STRATEGY_FAILED",
             Self::DrawdownLimit => "PAUSE_REASON_DRAWDOWN_LIMIT",
+            Self::KillSwitch => "PAUSE_REASON_KILL_SWITCH",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -322,6 +325,7 @@ impl PauseReason {
             "PAUSE_REASON_POSITION_MISMATCH" => Some(Self::PositionMismatch),
             "PAUSE_REASON_STRATEGY_FAILED" => Some(Self::StrategyFailed),
             "PAUSE_REASON_DRAWDOWN_LIMIT" => Some(Self::DrawdownLimit),
+            "PAUSE_REASON_KILL_SWITCH" => Some(Self::KillSwitch),
             _ => None,
         }
     }

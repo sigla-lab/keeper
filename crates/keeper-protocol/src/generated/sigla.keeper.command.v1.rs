@@ -122,9 +122,9 @@ pub struct ResumeDeployment {
     #[prost(bool, tag = "10")]
     pub accept_changed_positions: bool,
 }
-/// "Take back the kill switch." Every deployment that is not paused may open
-/// positions again. Signed under the context
-/// `sigla-keeper/v1/release-kill-switch`.
+/// "Take back the kill switch." Nothing trades because of it: engaging the switch has
+/// paused every deployment, and each stays paused until it is resumed. Signed under the
+/// context `sigla-keeper/v1/release-kill-switch`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReleaseKillSwitch {
     #[prost(uint32, tag = "1")]
@@ -168,7 +168,8 @@ pub struct PauseDeployment {
 }
 /// From now on only writes that reduce risk go through, for every deployment. Keeper
 /// cancels its unfilled orders that would open or add to a position. Positions stay,
-/// and so do the orders that protect them.
+/// and so do the orders that protect them. Every deployment is paused, and stays so after
+/// the release.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EngageKillSwitch {
     /// 16 random bytes, new for every command. Keeper carries out an id once.

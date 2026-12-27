@@ -15,7 +15,7 @@ use keeper_hyperliquid::Cloid;
 
 use crate::engine::Refusal;
 use crate::envelope::Envelope;
-use crate::ledger::{Ledger, MarketState, Order, PauseReason, Stage, Write, rests};
+use crate::ledger::{Ledger, MarketState, Order, Stage, Write, rests};
 
 /// The codes of [`Rejection`]s by the engine. Strategies may depend on them.
 pub mod code {
@@ -70,9 +70,10 @@ pub(crate) fn refuse(code: &str, message: impl Into<String>) -> Rejection {
 /// - *Which stops also cancel opening orders that rest already?* Those in
 ///   [`Standing::withdraws_opening_orders`]: a pause and the kill switch. Positions
 ///   and orders that only reduce them stay in either case.
-/// - *Should deployments stay stopped after the kill switch is released?* Then
-///   [`Standing::PAUSED_BY_KILL_SWITCH`] has to name a reason: every deployment is
-///   then paused when the switch is engaged, and has to be resumed one by one.
+/// - *Do deployments go on when the kill switch is released?* No: engaging it also
+///   pauses every one of them, and each has to be resumed. The
+///   [`Engine`](crate::Engine) does that, also for those that were not loaded at the
+///   time.
 /// - *May a deployment be resumed after it reached its drawdown limit?* That is
 ///   [`Standing::may_resume`]. Closing its positions as well would be new: the
 ///   engine never places an order by itself.
@@ -84,10 +85,6 @@ pub(crate) struct Standing {
 }
 
 impl Standing {
-    /// What the kill switch pauses deployments for. `None`: it does not pause
-    /// them, so those that are not paused go on as soon as it is released.
-    pub const PAUSED_BY_KILL_SWITCH: Option<PauseReason> = None;
-
     pub fn of(ledger: &Ledger, kill_switch: bool) -> Self {
         Self {
             kill_switch,

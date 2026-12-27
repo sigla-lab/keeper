@@ -26,6 +26,12 @@ impl Hash {
     }
 }
 
+impl From<[u8; 32]> for Hash {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&hex::encode(self.0))
@@ -57,6 +63,8 @@ impl TryFrom<String> for Hash {
 /// A strategy package. Nothing here proves who made it.
 pub struct Package {
     pub manifest: Manifest,
+    /// As it was read.
+    pub manifest_text: String,
     /// Hash of the text of the manifest.
     pub manifest_hash: Hash,
     pub component: Vec<u8>,
@@ -87,6 +95,7 @@ impl Package {
         Ok(Self {
             manifest_hash: Hash::of(manifest.as_bytes()),
             manifest: Manifest::read(manifest)?,
+            manifest_text: manifest.to_owned(),
             component_hash: Hash::of(&component),
             component,
         })

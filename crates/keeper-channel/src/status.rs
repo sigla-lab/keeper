@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use keeper_engine::{Engine, Envelope, Ledger, PauseReason, Status};
+use keeper_engine::{Engine, Envelope, Hash, Ledger, PauseReason, Status, StrategyVersion};
 use keeper_events::{Decimal, Timestamp, decimal};
 use keeper_protocol::sigla::keeper::command::v1 as command;
 use keeper_protocol::sigla::keeper::status::v1::{
@@ -40,8 +40,7 @@ impl From<keeper_engine::Error> for StatusError {
 
 /// The whole status at `now`.
 ///
-/// Lists no strategy packages: only those with a proven publisher may be listed
-/// (`protocol/commands.md`), and there is no such proof yet.
+/// Lists the strategies that are [installed](Engine::install).
 pub fn of_engine(engine: &Engine, now: Timestamp) -> Result<StatusSnapshot, StatusError> {
     let mut snapshot = StatusSnapshot {
         taken_at_ms: time(now),
@@ -54,6 +53,14 @@ pub fn of_engine(engine: &Engine, now: Timestamp) -> Result<StatusSnapshot, Stat
                     changed_at_ms: time(state.changed_at),
                 }),
         ),
+        strategy_packages: engine
+            .installed()
+            .iter()
+            .map(|strategy| proto::StrategyPackage {
+                strategy: Some(version_message(&StrategyVersion::of(strategy))),
+                manifest: strategy.manifest_text().to_owned(),
+            })
+            .collect(),
         ..StatusSnapshot::default()
     };
     for id in engine.deployments() {
@@ -130,15 +137,8 @@ fn ledger_summary(id: [u8; 16], ledger: &Ledger) -> LedgerSummary {
 fn envelope_message(envelope: &Envelope) -> command::DeploymentEnvelope {
     // With all digits the user saw: a command to resume repeats them.
     let exact = |value: Decimal| value.to_string();
-    let version = &envelope.strategy;
     command::DeploymentEnvelope {
-        strategy: Some(command::StrategyVersion {
-            publisher: version.publisher.clone(),
-            id: version.id.clone(),
-            version: version.version.clone(),
-            component_sha256: version.component_hash.as_bytes().to_vec(),
-            manifest_sha256: version.manifest_hash.as_bytes().to_vec(),
-        }),
+        strategy: Some(version_message(&envelope.strategy)),
         markets: envelope.markets.clone(),
         allocated_usdc: exact(envelope.allocated_usdc),
         max_leverage: envelope.max_leverage,
@@ -148,12 +148,49 @@ fn envelope_message(envelope: &Envelope) -> command::DeploymentEnvelope {
     }
 }
 
+fn version_message(version: &StrategyVersion) -> command::StrategyVersion {
+    command::StrategyVersion {
+        publisher: version.publisher.clone(),
+        id: version.id.clone(),
+        version: version.version.clone(),
+        component_sha256: version.component_hash.as_bytes().to_vec(),
+        manifest_sha256: version.manifest_hash.as_bytes().to_vec(),
+    }
+}
+
+/// The other way round. `None` if something is missing or not allowed.
+pub fn read_envelope(message: command::DeploymentEnvelope) -> Option<Envelope> {
+    let hash = |bytes: Vec<u8>| <[u8; 32]>::try_from(bytes).ok().map(Hash::from);
+    let version = message.strategy?;
+    if version.publisher.is_empty() || version.id.is_empty() || version.version.is_empty() {
+        return None;
+    }
+    let envelope = Envelope {
+        strategy: StrategyVersion {
+            publisher: version.publisher,
+            id: version.id,
+            version: version.version,
+            component_hash: hash(version.component_sha256)?,
+            manifest_hash: hash(version.manifest_sha256)?,
+        },
+        markets: message.markets,
+        // With all digits, see above.
+        allocated_usdc: decimal::parse(&message.allocated_usdc).ok()?,
+        max_leverage: message.max_leverage,
+        max_open_orders: message.max_open_orders,
+        max_drawdown_percent: decimal::parse(&message.max_drawdown_percent).ok()?,
+        params_hash: hash(message.params_sha256)?,
+    };
+    envelope.is_valid().then_some(envelope)
+}
+
 const fn pause_reason(reason: PauseReason) -> proto::PauseReason {
     match reason {
         PauseReason::Requested => proto::PauseReason::Requested,
         PauseReason::PositionMismatch => proto::PauseReason::PositionMismatch,
         PauseReason::StrategyFailed => proto::PauseReason::StrategyFailed,
         PauseReason::DrawdownLimit => proto::PauseReason::DrawdownLimit,
+        PauseReason::KillSwitch => proto::PauseReason::KillSwitch,
     }
 }
 

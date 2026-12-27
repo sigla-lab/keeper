@@ -11,9 +11,9 @@ examples in [`vectors/command.json`](vectors/command.json).
 |---|---|---|---|
 | `StartDeployment` | Starts a strategy with real orders, inside an envelope | yes | the phone |
 | `ResumeDeployment` | Ends one pause of a deployment | yes | the phone |
-| `ReleaseKillSwitch` | Ends one engagement of the kill switch | yes | the phone |
+| `ReleaseKillSwitch` | Ends one engagement of the kill switch. The deployments stay paused | yes | the phone |
 | `PauseDeployment` | Cancels the deployment's unfilled opening orders and opens nothing more. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
-| `EngageKillSwitch` | Lets only risk-reducing writes through and cancels the unfilled opening orders, for every deployment. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
+| `EngageKillSwitch` | Pauses every deployment, and lets nothing start or resume until it is released. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
 
 - **What loosens is signed, what tightens is not.** Every signature costs a
   biometric check, and stopping must never wait for one. Someone who can only
@@ -26,9 +26,17 @@ examples in [`vectors/command.json`](vectors/command.json).
 - **The command line cannot sign.** Any program of the same user can run it, so once a
   phone is paired it can read the status, tighten, and [reset](pairing.md#reset), and
   nothing else. Before that, it may also start a deployment, which is not a command.
-- **The kill switch and pauses are independent.** Engaging the switch does not
-  pause deployments, and releasing it does not resume paused ones. A deployment
-  that was running all along trades again at once.
+- **Releasing the kill switch lets nothing trade.** Engaging it pauses every deployment
+  that has not ended, with the reason `PAUSE_REASON_KILL_SWITCH`. After the release, the
+  user resumes them one by one, each with a signature of its own. This also holds if
+  Keeper was not running when the switch was engaged, or was restarted since.
+- **The kill switch hides no other reason.** A deployment that was paused already gets one
+  more reason and a new `pause_id`, and keeps the ones it had. If its positions were
+  changed, resuming it still takes `accept_changed_positions`; if it reached its drawdown
+  limit, it still cannot be resumed.
+- **A paused strategy gets no market data**, and timers that go off are reported to it as
+  missed. So while the switch is engaged, the orders that protect a position stay, but the
+  strategy places no new ones.
 - **Both cancel what would open something.** That is every unfilled order of Keeper's
   own that is not reduce-only. Orders the user has placed by hand are not touched. An
   order that was on its way at that moment is cancelled as soon as Hyperliquid has it,
@@ -103,8 +111,8 @@ applies. The parameters are not in the payload. Say that they are unchanged, whi
 
 ### `ReleaseKillSwitch`
 
-Sentence: every deployment that is not paused may open positions again. There is
-nothing else to show.
+Sentence: the kill switch is taken back. Every deployment stays paused until it is
+resumed. There is nothing else to show.
 
 ### `PauseDeployment` and `EngageKillSwitch`
 
@@ -113,8 +121,9 @@ it asks first, it shows
 
 - for a pause: the strategy and markets of the deployment, from the status, and that
   positions stay open;
-- for the kill switch: that it affects every deployment, that opening orders are
-  cancelled and positions stay open, and that only a phone can take it back.
+- for the kill switch: that it pauses every deployment, that opening orders are
+  cancelled and positions stay open, and that only a phone can take it back and then has
+  to resume each deployment.
 
 ## Parameters
 
@@ -182,7 +191,12 @@ A device without a command key, such as a browser, always fails check 2.
   the answer is sent.
 - Some checks wait for Hyperliquid, and other commands may arrive meanwhile. Everything
   that depends on Keeper's own state, check 5 included, is therefore checked again
-  inside that transaction.
+  inside that transaction. So is that the phone is still pinned; if not, the answer is
+  `INVALID_SIGNATURE`.
+- **A command waits at most 30 seconds.** If Keeper could not decide by then, or
+  Hyperliquid did not answer, the answer is `TEMPORARY_FAILURE` and the command is over
+  until the phone sends the same bytes again. Signed commands are decided one after the
+  other, in the order they arrive.
 - **Tightening never waits.** Pause and kill switch take effect in memory first and are
   stored afterwards, ahead of everything else. They do not wait for a start or resume
   that is still being checked. If storing fails, they stay in effect, and the answer has

@@ -1,11 +1,11 @@
 //! How commands get to the engine, which lives in a loop on one thread.
 
-use keeper_engine::{Command, Verdict};
+use keeper_engine::{Instruction, Verdict};
 use tokio::sync::{mpsc, oneshot};
 
-/// A command, and who waits for what becomes of it.
+/// An instruction, and who waits for what becomes of it.
 pub struct Order {
-    pub command: Command,
+    pub instruction: Instruction,
     /// `None` if the engine could not do it.
     pub answer: oneshot::Sender<Option<Verdict>>,
 }
@@ -29,9 +29,18 @@ pub fn remote() -> (Remote, Commands) {
 impl Remote {
     /// Has a command carried out. That happens even if nobody waits for this any
     /// more. `None` if it could not be done: nothing has changed then.
-    pub async fn obey(&self, command: Command) -> Option<Verdict> {
+    ///
+    /// What stops something is done at once. The rest waits for Hyperliquid, but not for
+    /// long.
+    pub async fn obey(&self, instruction: impl Into<Instruction>) -> Option<Verdict> {
         let (answer, verdict) = oneshot::channel();
-        self.0.send(Order { command, answer }).ok()?;
+        let instruction = instruction.into();
+        self.0
+            .send(Order {
+                instruction,
+                answer,
+            })
+            .ok()?;
         verdict.await.ok()?
     }
 }

@@ -153,6 +153,8 @@ enum PauseReason {
   PAUSE_REASON_STRATEGY_FAILED = 3;
   // The equity fell by max_drawdown_percent. The deployment cannot be resumed.
   PAUSE_REASON_DRAWDOWN_LIMIT = 4;
+  // The kill switch was engaged. Releasing it does not end the pause.
+  PAUSE_REASON_KILL_SWITCH = 5;
 }
 
 // --- Ledger ---

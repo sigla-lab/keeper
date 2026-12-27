@@ -3,9 +3,15 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 
-use keeper_engine::{Engine, Installation, Phone, Store};
+use keeper_engine::{
+    Engine, Envelope, Hash, Installation, Limits, Origin, Package, PauseReason, Phone, Store,
+    StrategyHost, StrategyVersion,
+};
+use keeper_events::{MarketClass, MarketInfo};
 use keeper_hyperliquid::{HexBytes, Network};
+use keeper_strategy_build::{Source, component};
 
 fn keeperd(data: &Path, command: &str, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_keeperd"))
@@ -118,6 +124,53 @@ fn the_kill_switch_works_while_nothing_runs() {
     let id = "27a9997721aa170df6f38add8c64ea8c";
     let error = refused_with(data.path(), "pause", &[id]);
     assert!(error.contains("there is no deployment"), "{error}");
+}
+
+/// The command does not load the deployments, and all the same none of them goes on when
+/// a phone releases the switch later.
+#[test]
+fn a_kill_switch_engaged_while_nothing_runs_pauses_the_deployments() {
+    const ID: &str = "27a9997721aa170df6f38add8c64ea8c";
+    const PARAMS: &str = r#"{"market":"BTC","amount_per_purchase":"25","total_amount":"100","interval":60,"max_slippage":"0.5"}"#;
+    let (data, store) = installed();
+    let manifest = include_str!("../../../strategies/dca/manifest.json");
+    let component = component(Source::Package("keeper-strategy-dca")).unwrap();
+    let package = Package::new(manifest, component).unwrap();
+    let host = StrategyHost::new(Limits::LIVE).unwrap();
+    let strategy = Arc::new(host.compile(&package).unwrap());
+    let envelope = Envelope {
+        strategy: StrategyVersion::of(&strategy),
+        markets: vec!["BTC".into()],
+        allocated_usdc: "100".parse().unwrap(),
+        max_leverage: 1,
+        max_open_orders: 1,
+        max_drawdown_percent: "30".parse().unwrap(),
+        params_hash: Hash::of(PARAMS.as_bytes()),
+    };
+    let market = MarketInfo {
+        market: "BTC".into(),
+        class: MarketClass::Perp,
+        size_decimals: 5,
+        max_leverage: Some(40),
+    };
+    let mut engine = Engine::open(store).unwrap();
+    let (origin, markets) = (Origin::CommandLine, vec![market]);
+    let version = strategy.clone();
+    engine
+        .start(origin, ID, 1, version, envelope, PARAMS, markets, vec![])
+        .unwrap();
+    assert!(engine.may_open(ID));
+    drop(engine);
+
+    let output = keeperd(data.path(), "kill-switch", &[]);
+    assert!(output.status.success(), "{output:?}");
+    let store = Store::open(&data.path().join("keeper.db")).unwrap();
+    let mut engine = Engine::open(store).unwrap();
+    engine.load(ID, strategy).unwrap();
+    engine.release_kill_switch(2).unwrap();
+    assert!(!engine.may_open(ID));
+    let pause = engine.ledger(ID).unwrap().pause().unwrap();
+    assert_eq!(pause.causes[0].reason, PauseReason::KillSwitch);
 }
 
 /// Otherwise a Keeper could go on with keys that are about to be destroyed.

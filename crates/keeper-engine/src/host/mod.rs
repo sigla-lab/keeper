@@ -166,6 +166,7 @@ impl StrategyHost {
         };
         Ok(Strategy {
             manifest: package.manifest.clone(),
+            manifest_text: package.manifest_text.clone(),
             manifest_hash: package.manifest_hash,
             component_hash: package.component_hash,
             component: compile().map_err(InvalidComponent)?,
@@ -177,6 +178,7 @@ impl StrategyHost {
 /// A strategy that is ready to run.
 pub struct Strategy {
     pub(crate) manifest: Manifest,
+    manifest_text: String,
     pub(crate) manifest_hash: Hash,
     pub(crate) component_hash: Hash,
     component: StrategyComponentPre<Limiter>,
@@ -187,6 +189,12 @@ impl Strategy {
     #[must_use]
     pub const fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// The manifest as it is in the package.
+    #[must_use]
+    pub fn manifest_text(&self) -> &str {
+        &self.manifest_text
     }
 
     /// Runs `init` alone, to find out whether the strategy accepts the

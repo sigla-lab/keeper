@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use keeper_engine::{Command, CommandId, Durability, Refusal, Tightening, Verdict};
+use keeper_engine::{Command, CommandId, Durability, Instruction, Refusal, Tightening, Verdict};
 use keeper_protocol::PROTOCOL_VERSION;
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::command::v1::{
@@ -15,14 +15,15 @@ use keeper_protocol::sigla::keeper::command::v1::{
 use sigla_channel::{MuxError, MuxStream};
 use tokio::time::timeout;
 
+use crate::approve::{self, Signer};
 use crate::session::{Desk, Peer, REQUEST_TIMEOUT};
 
 /// The metadata of the stream that a command comes on.
 pub const COMMAND_STREAM: &[u8] = b"sigla.keeper.command.v1";
 
-/// Hands a command to the engine. `None` if it could not be carried out: nothing has
+/// Hands an instruction to the engine. `None` if it could not be carried out: nothing has
 /// changed then. It is carried out even if nobody waits for the result any more.
-pub type Obey = Arc<dyn Fn(Command) -> BoxFuture<'static, Option<Verdict>> + Send + Sync>;
+pub type Obey = Arc<dyn Fn(Instruction) -> BoxFuture<'static, Option<Verdict>> + Send + Sync>;
 
 pub async fn serve(stream: &MuxStream, desk: &Desk, peer: &Peer) -> Result<(), MuxError> {
     let Ok(request) = timeout(REQUEST_TIMEOUT, stream.recv()).await else {
@@ -39,22 +40,55 @@ pub async fn serve(stream: &MuxStream, desk: &Desk, peer: &Peer) -> Result<(), M
 }
 
 async fn answer(request: &[u8], desk: &Desk, peer: &Peer) -> Answer {
-    let command = match read(request) {
-        Ok(command) => command,
+    let instruction = read(request).and_then(|command| instruction(command, desk, peer));
+    let instruction = match instruction {
+        Ok(instruction) => instruction,
         Err(rejected) => return Answer::Rejected(rejected),
     };
+    match (desk.obey)(instruction).await {
+        Some(Verdict::Accepted(durability)) => Answer::Accepted(CommandAccepted {
+            durable: durability == Durability::Stored,
+        }),
+        Some(Verdict::Refused(refusal)) => Answer::Rejected(rejected(reason(refusal))),
+        Some(Verdict::NotReady(code)) => Answer::Rejected(CommandRejected {
+            detail: code.to_owned(),
+            ..rejected(Reason::NotReady)
+        }),
+        Some(Verdict::Repeated(earlier)) => Answer::Rejected(CommandRejected {
+            earlier_result: Some(EarlierResult {
+                accepted: earlier.is_ok(),
+                reason: earlier.map_or_else(reason, |()| Reason::Unspecified).into(),
+            }),
+            ..rejected(Reason::DuplicateCommandId)
+        }),
+        None => Answer::Rejected(rejected(Reason::TemporaryFailure)),
+    }
+}
+
+/// Checks 1 to 4.
+fn instruction(
+    command: Requested,
+    desk: &Desk,
+    peer: &Peer,
+) -> Result<Instruction, CommandRejected> {
+    // The command line cannot sign, and neither can a browser.
+    let phone = match peer {
+        Peer::Device(device) => desk.access.command_key(device).map(|command_key| Signer {
+            device: *device,
+            command_key,
+        }),
+        Peer::Local => None,
+    };
+    let keeper = desk.access.identity();
     let command = match command {
-        Requested::StartDeployment(_)
-        | Requested::ResumeDeployment(_)
-        | Requested::ReleaseKillSwitch(_) => {
-            // The command line cannot sign, and neither can a browser. For a phone,
-            // this version cannot check the signature yet.
-            let is_phone = matches!(peer, Peer::Device(device) if desk.access.is_phone(device));
-            return Answer::Rejected(rejected(if is_phone {
-                Reason::TemporaryFailure
-            } else {
-                Reason::InvalidSignature
-            }));
+        Requested::StartDeployment(signed) => {
+            return approve::start(&signed, phone.as_ref(), &keeper).map(Into::into);
+        }
+        Requested::ResumeDeployment(signed) => {
+            return approve::resume(&signed, phone.as_ref(), &keeper).map(Into::into);
+        }
+        Requested::ReleaseKillSwitch(signed) => {
+            return approve::release(&signed, phone.as_ref(), &keeper).map(Into::into);
         }
         Requested::PauseDeployment(pause) => id(&pause.command_id)
             .zip(id(&pause.deployment_id))
@@ -67,29 +101,20 @@ async fn answer(request: &[u8], desk: &Desk, peer: &Peer) -> Answer {
             what: Tightening::EngageKillSwitch,
         }),
     };
-    let Some(command) = command else {
-        return Answer::Rejected(rejected(Reason::Malformed));
-    };
-    match (desk.obey)(command).await {
-        Some(Verdict::Accepted(durability)) => Answer::Accepted(CommandAccepted {
-            durable: durability == Durability::Stored,
-        }),
-        Some(Verdict::Refused(refusal)) => Answer::Rejected(rejected(reason(refusal))),
-        Some(Verdict::Repeated(earlier)) => Answer::Rejected(CommandRejected {
-            earlier_result: Some(EarlierResult {
-                accepted: earlier.is_ok(),
-                reason: earlier.map_or_else(reason, |()| Reason::Unspecified).into(),
-            }),
-            ..rejected(Reason::DuplicateCommandId)
-        }),
-        None => Answer::Rejected(rejected(Reason::TemporaryFailure)),
-    }
+    command
+        .map(Into::into)
+        .ok_or_else(|| rejected(Reason::Malformed))
 }
 
 fn read(request: &[u8]) -> Result<Requested, CommandRejected> {
     let request = CommandRequest::decode(request).map_err(|_| rejected(Reason::Malformed))?;
-    match request.protocol_version {
-        PROTOCOL_VERSION => request.command.ok_or_else(|| rejected(Reason::Malformed)),
+    check_version(request.protocol_version)?;
+    request.command.ok_or_else(|| rejected(Reason::Malformed))
+}
+
+pub fn check_version(version: u32) -> Result<(), CommandRejected> {
+    match version {
+        PROTOCOL_VERSION => Ok(()),
         // It is not set.
         0 => Err(rejected(Reason::Malformed)),
         _ => Err(CommandRejected {
@@ -100,11 +125,11 @@ fn read(request: &[u8]) -> Result<Requested, CommandRejected> {
     }
 }
 
-fn id(bytes: &[u8]) -> Option<CommandId> {
+pub fn id(bytes: &[u8]) -> Option<CommandId> {
     bytes.try_into().ok()
 }
 
-fn rejected(reason: Reason) -> CommandRejected {
+pub fn rejected(reason: Reason) -> CommandRejected {
     CommandRejected {
         reason: reason.into(),
         ..CommandRejected::default()
@@ -114,7 +139,8 @@ fn rejected(reason: Reason) -> CommandRejected {
 const fn reason(refusal: Refusal) -> Reason {
     match refusal {
         // It would take a signature.
-        Refusal::CommandLineNotTrusted => Reason::InvalidSignature,
+        Refusal::CommandLineNotTrusted | Refusal::PhoneNotPinned => Reason::InvalidSignature,
+        Refusal::Expired => Reason::Expired,
         Refusal::Superseded => Reason::Superseded,
         Refusal::KillSwitchEngaged => Reason::KillSwitchEngaged,
         Refusal::DeploymentExists => Reason::DeploymentExists,
@@ -122,7 +148,9 @@ const fn reason(refusal: Refusal) -> Reason {
         Refusal::InvalidEnvelope => Reason::Malformed,
         Refusal::StrategyMismatch => Reason::StrategyMismatch,
         Refusal::ParamsMismatch => Reason::ParamsMismatch,
+        Refusal::EnvelopeMismatch => Reason::EnvelopeMismatch,
         Refusal::MarketInUse => Reason::MarketInUse,
+        Refusal::NotReady => Reason::NotReady,
         Refusal::WrongState => Reason::WrongState,
         Refusal::DrawdownLimit => Reason::DrawdownLimit,
         Refusal::PositionMismatch => Reason::PositionMismatch,

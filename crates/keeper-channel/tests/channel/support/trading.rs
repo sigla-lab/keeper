@@ -6,10 +6,11 @@ use keeper_channel::{StatusFeed, of_engine};
 use keeper_engine::replay::Input;
 use keeper_engine::simulation::{Fees, SimulatedVenue, Simulation};
 use keeper_engine::{
-    Engine, Envelope, Hash, Limits, Origin, Package, Store, Strategy, StrategyHost, StrategyVersion,
+    Circumstances, Engine, Envelope, Hash, Instruction, Limits, Obstacle, Origin, Package, Store,
+    Strategy, StrategyHost, StrategyVersion, Verdict,
 };
 use keeper_events::{
-    Candle, CandleInterval, Decimal, EventPayload, MarketClass, MarketInfo, Timestamp,
+    Candle, CandleInterval, Decimal, EventPayload, MarketClass, MarketInfo, Position, Timestamp,
 };
 use keeper_protocol::sigla::keeper::status::v1::StatusSnapshot;
 use keeper_strategy_build::{Source, component};
@@ -40,6 +41,9 @@ pub struct Trading {
     pub simulation: Simulation,
     pub feed: StatusFeed,
     minutes: u64,
+    /// What the user has bought without Keeper.
+    pub by_hand: Decimal,
+    pub obstacle: Option<Obstacle>,
 }
 
 impl Trading {
@@ -48,7 +52,6 @@ impl Trading {
     }
 
     pub fn on(store: Store) -> Self {
-        let markets = markets();
         let envelope = Envelope {
             strategy: StrategyVersion::of(&DCA),
             markets: vec!["BTC".into()],
@@ -58,27 +61,36 @@ impl Trading {
             max_drawdown_percent: Decimal::from(30),
             params_hash: Hash::of(PARAMS.as_bytes()),
         };
-        let mut engine = Engine::open(store).unwrap();
-        let (strategy, venue) = (
-            DCA.clone(),
-            SimulatedVenue::new(markets.clone(), Fees::default()),
-        );
-        engine
+        let mut trading = Self::idle(store);
+        trading
+            .simulation
+            .engine
             .start(
                 Origin::Phone,
                 ID,
                 START,
-                strategy,
+                DCA.clone(),
                 envelope,
                 PARAMS,
-                markets,
+                markets(),
                 vec![],
             )
             .unwrap();
+        trading.publish();
+        trading
+    }
+
+    /// Without a deployment. A phone can start one.
+    pub fn idle(store: Store) -> Self {
+        let mut engine = Engine::open(store).unwrap();
+        engine.install(DCA.clone());
+        let venue = SimulatedVenue::new(markets(), Fees::default());
         Self {
             feed: StatusFeed::new(of_engine(&engine, START).unwrap()),
             simulation: Simulation::new(engine, venue, START),
             minutes: 0,
+            by_hand: Decimal::ZERO,
+            obstacle: None,
         }
     }
 
@@ -105,6 +117,34 @@ impl Trading {
         };
         self.simulation.input(ID, input).unwrap();
         self.publish();
+    }
+
+    /// What Keeper does with an instruction, with the simulated exchange in the place of
+    /// Hyperliquid.
+    pub fn obey(&mut self, instruction: &Instruction) -> Option<Verdict> {
+        let now = self.simulation.now();
+        let engine = &mut self.simulation.engine;
+        let verdict = match instruction {
+            Instruction::Tighten(command) => engine.obey(now, command).ok(),
+            Instruction::Loosen(command) => {
+                let size = self.simulation.venue.position("BTC") + self.by_hand;
+                let positions = (!size.is_zero()).then(|| Position {
+                    market: "BTC".into(),
+                    size,
+                    entry_price: Decimal::from(50_000),
+                });
+                let circumstances = Circumstances {
+                    markets: markets(),
+                    positions: positions.into_iter().collect(),
+                    obstacle: self.obstacle,
+                };
+                let result = engine.loosen(now, command, circumstances);
+                result.ok().map(|(verdict, _)| verdict)
+            }
+        };
+        self.simulation.exchange().unwrap();
+        self.publish();
+        verdict
     }
 
     pub fn publish(&self) {

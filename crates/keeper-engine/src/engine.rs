@@ -26,6 +26,8 @@
 //! went out. It is then settled as rejected, and the strategy knows that it did
 //! not happen.
 
+mod approved;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -44,7 +46,8 @@ use crate::envelope::Envelope;
 use crate::gate::{self, Standing, code};
 use crate::host::Strategy;
 use crate::ledger::{Ledger, PauseReason, StopId, Write};
-use crate::store::{CommandId, Outcome, Progress, Status, Store, WriteRecord, WriteState};
+use crate::store::{CommandId, Mandate, Outcome, Progress, Status, Store, WriteRecord, WriteState};
+pub use approved::{Approved, CLOCK_TOLERANCE_MS, Circumstances, Loosening, Obstacle};
 
 /// How often a strategy may answer the refusal of an intent with another intent
 /// before the engine takes it for an endless loop.
@@ -69,6 +72,22 @@ pub enum Origin {
     Phone,
 }
 
+/// Who wants it, and the command it comes from, if there is one.
+#[derive(Clone, Copy)]
+pub(crate) struct By<'a> {
+    pub origin: Origin,
+    pub command: Option<Mandate<'a>>,
+}
+
+impl From<Origin> for By<'_> {
+    fn from(origin: Origin) -> Self {
+        Self {
+            origin,
+            command: None,
+        }
+    }
+}
+
 /// Something that only makes the risk smaller. Whoever may give a command at all may
 /// give these.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,13 +104,37 @@ pub struct Command {
     pub what: Tightening,
 }
 
-/// What became of a [`Command`].
+/// Anything that people can tell the engine to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Instruction {
+    /// For [`Engine::obey`].
+    Tighten(Command),
+    /// For [`Engine::loosen`].
+    Loosen(Box<Approved>),
+}
+
+impl From<Command> for Instruction {
+    fn from(command: Command) -> Self {
+        Self::Tighten(command)
+    }
+}
+
+impl From<Approved> for Instruction {
+    fn from(command: Approved) -> Self {
+        Self::Loosen(Box::new(command))
+    }
+}
+
+/// What became of an [`Instruction`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// It is in force.
     Accepted(Durability),
     /// It changed nothing.
     Refused(Refusal),
+    /// It changed nothing, because the account cannot trade. This is a stable name for
+    /// what is missing. Remembered as [`Refusal::NotReady`].
+    NotReady(&'static str),
     /// There was one with this id before, and this is how that ended. Nothing was
     /// done now.
     Repeated(Result<(), Refusal>),
@@ -105,7 +148,12 @@ pub enum Verdict {
 pub enum Refusal {
     /// A phone is paired, so the command line may only tighten.
     CommandLineNotTrusted,
-    /// The deployment was paused before it was started.
+    /// The device that sent the command is not pinned any more.
+    PhoneNotPinned,
+    /// The command came too late, or it is from the future.
+    Expired,
+    /// The kill switch was engaged or the deployment was paused, and whoever gave the
+    /// command did not know. That includes a pause before the start.
     Superseded,
     KillSwitchEngaged,
     DeploymentExists,
@@ -116,8 +164,13 @@ pub enum Refusal {
     StrategyMismatch,
     /// The envelope is for other parameters or other markets.
     ParamsMismatch,
-    /// Another deployment has one of the markets.
+    /// The envelope is not that of the deployment.
+    EnvelopeMismatch,
+    /// Another deployment has one of the markets, or there is something in it that
+    /// Keeper did not make.
     MarketInUse,
+    /// The account cannot trade.
+    NotReady,
     /// There is nothing to resume or to release.
     WrongState,
     DrawdownLimit,
@@ -132,14 +185,21 @@ impl fmt::Display for Refusal {
                 "a phone was paired with this Keeper, so the command line can only stop things; \
                  use the phone"
             }
-            Self::Superseded => "the deployment was paused before it was started",
+            Self::PhoneNotPinned => "the phone was removed",
+            Self::Expired => "the command is too old, or a clock is wrong",
+            Self::Superseded => {
+                "the deployment was paused before it was started, or something was stopped \
+                 after the command was signed"
+            }
             Self::KillSwitchEngaged => "the kill switch is engaged",
             Self::DeploymentExists => "the deployment exists already",
             Self::UnknownDeployment => "there is no such deployment",
             Self::InvalidEnvelope => "the envelope has a value that is not allowed",
             Self::StrategyMismatch => "the envelope is for another version of the strategy",
             Self::ParamsMismatch => "the envelope is for other parameters",
-            Self::MarketInUse => "another deployment has one of the markets",
+            Self::EnvelopeMismatch => "the envelope is not that of the deployment",
+            Self::MarketInUse => "something else is going on in one of the markets",
+            Self::NotReady => "the account cannot trade yet",
             Self::WrongState => "there is nothing to resume or release",
             Self::DrawdownLimit => "the deployment reached its drawdown limit",
             Self::PositionMismatch => "the positions are not those of the ledger",
@@ -236,6 +296,7 @@ pub struct Engine {
     is_clock_trusted: bool,
     /// Deployments that must never start, as far as that could not be stored.
     barred: BTreeSet<String>,
+    installed: Vec<Arc<Strategy>>,
 }
 
 impl Engine {
@@ -250,7 +311,20 @@ impl Engine {
             in_flight: BTreeSet::new(),
             is_clock_trusted: true,
             barred: BTreeSet::new(),
+            installed: Vec::new(),
         })
+    }
+
+    /// Offers a strategy to phones: they can see it, and start it by its hashes. It is
+    /// for the caller to make sure that it really is by the publisher it names.
+    pub fn install(&mut self, strategy: Arc<Strategy>) {
+        self.installed.push(strategy);
+    }
+
+    /// The strategies that phones can start.
+    #[must_use]
+    pub fn installed(&self) -> &[Arc<Strategy>] {
+        &self.installed
     }
 
     /// Says whether the time the engine is told can be relied on. Until it can,
@@ -308,6 +382,9 @@ impl Engine {
                 stale: false,
             },
         );
+        // The kill switch may have been engaged without this deployment, or the program
+        // ended before the pause was stored.
+        self.pause_for_kill_switch(id);
         Ok(())
     }
 
@@ -333,35 +410,36 @@ impl Engine {
         markets: Vec<MarketInfo>,
         positions: Vec<Position>,
     ) -> Result<Vec<Step>, Error> {
+        let by = By::from(by);
+        self.start_by(by, id, now, strategy, envelope, params, markets, positions)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the same as in `start`")]
+    fn start_by(
+        &mut self,
+        by: By,
+        id: &str,
+        now: Timestamp,
+        strategy: Arc<Strategy>,
+        envelope: Envelope,
+        params: &str,
+        markets: Vec<MarketInfo>,
+        positions: Vec<Position>,
+    ) -> Result<Vec<Step>, Error> {
         if self.is_stopped() {
             return Err(Refusal::KillSwitchEngaged.into());
         }
         // Both are looked at once more when the deployment is written.
-        if by == Origin::CommandLine && self.store.paired_at()?.is_some() {
+        if by.origin == Origin::CommandLine && self.store.paired_at()?.is_some() {
             return Err(Refusal::CommandLineNotTrusted.into());
         }
-        if self.barred.contains(id) || self.store.is_barred(id)? {
-            return Err(Refusal::Superseded.into());
-        }
+        self.check_free(id)?;
         bounds::check_positions(&positions).map_err(Error::ImplausibleNumber)?;
         envelope.check(&strategy, params)?;
-        for other in self.store.ledgers()? {
-            if other == id {
-                return Err(Refusal::DeploymentExists.into());
-            }
-            let taken = self.store.ledger(&other)?;
-            if taken.is_some_and(|(_, taken, _)| {
-                taken
-                    .markets
-                    .iter()
-                    .any(|market| envelope.markets.contains(market))
-            }) && self.status(&other)? != Some(Status::Ended)
-            {
-                return Err(Refusal::MarketInUse.into());
-            }
-        }
+        self.check_markets_free(&envelope)?;
 
-        let ledger = Ledger::new(envelope.allocated_usdc);
+        let mut ledger = Ledger::new(envelope.allocated_usdc);
+        ledger.engagement = self.kill_switch.map(|state| state.engagement);
         let start = Start {
             cause: StartCause::Deployed,
             markets,
@@ -390,6 +468,34 @@ impl Engine {
         self.work(id, now, |store, deployment| {
             deployment.poll(store, now).map(drop)
         })
+    }
+
+    /// Whether a deployment with this id can be started.
+    fn check_free(&self, id: &str) -> Result<(), Error> {
+        if self.barred.contains(id) || self.store.is_barred(id)? {
+            return Err(Refusal::Superseded.into());
+        }
+        if self.store.ledgers()?.iter().any(|other| other == id) {
+            return Err(Refusal::DeploymentExists.into());
+        }
+        Ok(())
+    }
+
+    /// Whether no other deployment trades in these markets.
+    fn check_markets_free(&self, envelope: &Envelope) -> Result<(), Error> {
+        for other in self.store.ledgers()? {
+            let taken = self.store.ledger(&other)?;
+            if taken.is_some_and(|(_, taken, _)| {
+                taken
+                    .markets
+                    .iter()
+                    .any(|market| envelope.markets.contains(market))
+            }) && self.status(&other)? != Some(Status::Ended)
+            {
+                return Err(Refusal::MarketInUse.into());
+            }
+        }
+        Ok(())
     }
 
     // ---- What happens ----
@@ -834,6 +940,27 @@ impl Engine {
         positions: Vec<Position>,
         accept_changed_positions: bool,
     ) -> Result<Vec<Step>, Error> {
+        let circumstances = Circumstances {
+            markets,
+            positions,
+            obstacle: None,
+        };
+        self.resume_by(None, id, now, circumstances, accept_changed_positions)
+    }
+
+    fn resume_by(
+        &mut self,
+        command: Option<Mandate>,
+        id: &str,
+        now: Timestamp,
+        circumstances: Circumstances,
+        accept_changed_positions: bool,
+    ) -> Result<Vec<Step>, Error> {
+        let Circumstances {
+            markets,
+            positions,
+            obstacle,
+        } = circumstances;
         bounds::check_positions(&positions).map_err(Error::ImplausibleNumber)?;
         self.refresh(id)?;
         // Whatever is left from before the resumption belongs to the pause.
@@ -857,8 +984,15 @@ impl Engine {
         if mismatch && !accept_changed_positions {
             return Err(Refusal::PositionMismatch.into());
         }
+        if let Some(obstacle) = obstacle {
+            return Err(obstacle.refusal().into());
+        }
 
-        let lost_timers = account.ledger.lost_timers.clone();
+        // Once the start is in the log, nothing may be left that only memory knows of: a
+        // restart would find the pause of the kill switch missing.
+        let ledger = account.ledger.clone();
+        self.advance(id, now, ledger, &Progress::default())?;
+        let lost_timers = self.account(id)?.ledger.lost_timers.clone();
         let start = EventPayload::Start(Start {
             cause: StartCause::Resumed,
             markets,
@@ -868,13 +1002,13 @@ impl Engine {
             for timer in &lost_timers {
                 deployment.restore_timer(store, timer)?;
             }
-            deployment.handle(store, now, start).map(drop)
+            deployment.resume(store, now, start, command).map(drop)
         })
     }
 
     /// From now on only writes that reduce risk go out, and the opening orders at
-    /// Hyperliquid are cancelled by the next requests. Engaging it again counts as
-    /// another engagement.
+    /// Hyperliquid are cancelled by the next requests. Every deployment is paused, and
+    /// stays so after the release. Engaging it again counts as another engagement.
     ///
     /// It is in force when this returns, even if it could not be stored.
     pub fn engage_kill_switch(&mut self, now: Timestamp) -> Durability {
@@ -888,20 +1022,48 @@ impl Engine {
             changed_at: now,
         };
         self.kill_switch = Some(state);
-        let mut result = durability(&self.store.set_kill_switch(&state, command));
+        // Once this is stored, so is every pause that follows from it: whoever loads a
+        // deployment finds out that it is missing.
+        let result = durability(&self.store.set_kill_switch(&state, command));
         let ids: Vec<_> = self.accounts.keys().cloned().collect();
-        if let Some(reason) = Standing::PAUSED_BY_KILL_SWITCH {
-            for id in &ids {
-                if !matches!(
-                    self.pause(id, now, reason, "the kill switch was engaged"),
-                    Ok(Durability::Stored)
-                ) {
-                    result = Durability::InMemoryOnly;
-                }
-            }
+        for id in &ids {
+            self.pause_for_kill_switch(id);
         }
         self.withdraw_all();
         result
+    }
+
+    /// Adds the pause that belongs to the latest engagement of the kill switch, if it is
+    /// missing, whether or not the switch was released since. It is in force when this
+    /// returns. If it cannot be stored, it is found missing again after a restart.
+    fn pause_for_kill_switch(&mut self, id: &str) {
+        let Some(state) = self.kill_switch else {
+            return;
+        };
+        // After an error, the deployment does not know for sure.
+        let end = self.store.last(id).ok().flatten();
+        let Some(account) = self.accounts.get_mut(id) else {
+            return;
+        };
+        if account.deployment.status() == Status::Ended
+            || account.ledger.engagement == Some(state.engagement)
+        {
+            return;
+        }
+        let after = end.map_or_else(|| account.deployment.end_of_log(), |(seq, _)| seq);
+        account.ledger.engagement = Some(state.engagement);
+        account.ledger.add_pause(
+            after,
+            state.changed_at,
+            PauseReason::KillSwitch,
+            "the kill switch was engaged".to_owned(),
+        );
+        // Nobody may know what time it is, so this is that of the log.
+        let time = account.deployment.last_time();
+        drop(self.refresh(id).and_then(|()| {
+            let ledger = self.account(id)?.ledger.clone();
+            self.advance(id, time, ledger, &Progress::default())
+        }));
     }
 
     /// Stops everything the way the kill switch does, for as long as this engine is
@@ -912,9 +1074,13 @@ impl Engine {
         self.withdraw_all();
     }
 
-    /// Takes the kill switch back. Deployments that are not paused may open
-    /// positions again.
+    /// Takes the kill switch back. That lets nothing trade: every deployment stays paused
+    /// until it is resumed.
     pub fn release_kill_switch(&mut self, now: Timestamp) -> Result<(), Error> {
+        self.release(None, now)
+    }
+
+    fn release(&mut self, command: Option<Mandate>, now: Timestamp) -> Result<(), Error> {
         let state = self
             .kill_switch
             .filter(|state| state.engaged)
@@ -924,7 +1090,7 @@ impl Engine {
             changed_at: now,
             ..state
         };
-        self.store.set_kill_switch(&state, None)?;
+        self.store.release_kill_switch(&state, command)??;
         self.kill_switch = Some(state);
         Ok(())
     }

@@ -139,12 +139,7 @@ impl Invite {
             .try_into()
             .map_err(|_| invalid())?;
         let input = signing_input(context::PAIRING_CLAIMS, &request.claims);
-        // It takes a high S as well as a low one, and refuses a key that is not an
-        // uncompressed point on the curve.
-        let is_signed = command_key[0] == 0x04
-            && UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &command_key)
-                .verify(&input, &request.command_key_signature)
-                .is_ok();
+        let is_signed = is_signed(&command_key, &input, &request.command_key_signature);
         let account: [u8; 20] = claims.master_address.try_into().map_err(|_| invalid())?;
         if claims.device_label.len() > MAX_LABEL
             || claims.invite_id != self.id
@@ -190,6 +185,15 @@ impl Invite {
     fn hmac(&self, context: &str, message: &[u8]) -> hmac::Tag {
         hmac::sign(&self.key(), &signing_input(context, message))
     }
+}
+
+/// Whether the holder of a command key has signed exactly these bytes. Takes a high S as
+/// well as a low one, and refuses a key that is not an uncompressed point on the curve.
+pub fn is_signed(command_key: &[u8; 65], input: &[u8], signature: &[u8]) -> bool {
+    command_key[0] == 0x04
+        && UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, command_key)
+            .verify(input, signature)
+            .is_ok()
 }
 
 pub fn network_of(keeper: &Installation) -> identity::Network {

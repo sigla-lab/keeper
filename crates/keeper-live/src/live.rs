@@ -13,7 +13,8 @@ use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use keeper_engine::{
-    Answer, Durability, Engine, Error, Ledger, Origin, Outcome, PauseReason, Request, Step, StopId,
+    Answer, Approved, Circumstances, Command, Durability, Engine, Error, Instruction, Ledger,
+    Loosening, Obstacle, OpenWrites, Origin, Outcome, PauseReason, Request, Step, StopId,
     Tightening, Verdict, Write, clock as machine,
 };
 use keeper_events::{
@@ -23,6 +24,7 @@ use keeper_events::{
 use keeper_hyperliquid::{Builder, Cloid, Status};
 use keeper_hyperliquid_client::{CandleConfig, Event, FeedConfig, ReadError, SendError};
 use tokio::select;
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
 
 use crate::action::{self, OPENING_LIFETIME_MS};
@@ -32,12 +34,15 @@ use crate::exchange::{Events, Exchange};
 use crate::outcome;
 use crate::reconcile::{Snapshot, differences};
 use crate::remote::{Commands, Order};
-use crate::start::{Approval, Facts, NewDeployment, NotReady};
+use crate::start::{Approval, NewDeployment, NotReady, Readings};
 
 const CHECK_CLOCK_EVERY: Duration = Duration::from_secs(60);
 const RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 const READ_FEE_EVERY: Duration = Duration::from_secs(5 * 60);
 const NOTE_PROGRESS_EVERY: Duration = Duration::from_secs(60);
+/// How long a command may wait for Hyperliquid. Whoever gave it has moved on by then,
+/// and must not be surprised by a trade.
+const DECIDE_WITHIN: Duration = Duration::from_secs(30);
 const TELL_PRICES_EVERY: Duration = Duration::from_secs(1);
 /// Before a question that failed is asked again.
 const RETRY: Duration = Duration::from_secs(3);
@@ -119,6 +124,20 @@ enum Done {
     Compared(Result<Snapshot, ReadError>),
     ApprovedFee(Result<u32, ReadError>),
     Approval(Result<Approval, ReadError>),
+    /// For the wish with this number.
+    Readings(u64, Box<Result<Readings, ReadError>>),
+}
+
+/// A command that can lead to a trade and is not decided yet.
+struct Wish {
+    number: u64,
+    command: Box<Approved>,
+    answer: oneshot::Sender<Option<Verdict>>,
+    until: Instant,
+    is_reading: bool,
+    readings: Option<Readings>,
+    /// The fills of the deployment when reading began.
+    fills: Option<u64>,
 }
 
 /// Something for the engine.
@@ -166,6 +185,9 @@ pub struct Live<X: Exchange> {
     engine: Engine,
     exchange: Rc<X>,
     commands: Commands,
+    /// Decided one after the other, in the order they came.
+    wishes: VecDeque<Wish>,
+    last_wish: u64,
     /// Deployments that may open something right now. Whatever still waits for its
     /// turn to be sent looks at this.
     may_open: Rc<RefCell<BTreeSet<String>>>,
@@ -247,7 +269,16 @@ impl<X: Exchange> Live<X> {
                 select! {
                     biased;
                     Some(order) = commands.0.recv() => {
-                        let line = carry_out(&mut engine, None, wall(), order);
+                        let line = match order.instruction {
+                            Instruction::Tighten(command) => {
+                                carry_out(&mut engine, None, wall(), &command, order.answer)
+                            }
+                            Instruction::Loosen(command) => {
+                                let _ = order.answer.send(None);
+                                let what = describe_wish(&command);
+                                format!("{what} was not carried out: Hyperliquid cannot be reached yet")
+                            }
+                        };
                         report.borrow_mut()(&line);
                     }
                     markets = &mut markets => break markets,
@@ -260,6 +291,8 @@ impl<X: Exchange> Live<X> {
             engine,
             exchange: Rc::new(exchange),
             commands,
+            wishes: VecDeque::new(),
+            last_wish: 0,
             may_open: Rc::default(),
             report,
             observer: None,
@@ -340,14 +373,10 @@ impl<X: Exchange> Live<X> {
             return Err(NotReady::ClockIsWrong(self.clock.ahead()).into());
         }
         let exchange = self.exchange.clone();
-        let approval = self.meanwhile(Approval::read(&*exchange)).await??;
-        self.check_approval(&approval)??;
-        let facts = self.meanwhile(Facts::read(&*exchange)).await??;
-        let markets = facts.check(&new)?;
-        if let Some(builder) = builder::address(self.exchange.network()) {
-            let fee = self.meanwhile(exchange.max_builder_fee(builder)).await??;
-            self.approved_fee = Some(fee);
-        }
+        let readings = self.meanwhile(Readings::read(&*exchange)).await??;
+        self.check_approval(&readings.approval)??;
+        let markets = readings.facts.check(&new)?;
+        self.approved_fee = readings.approved_fee.or(self.approved_fee);
         let now = loop {
             match self.now() {
                 Some(now) => break now,
@@ -417,10 +446,214 @@ impl<X: Exchange> Live<X> {
     }
 
     fn obey(&mut self, order: Order) {
-        let (known, wall) = (self.now(), (self.wall)());
-        let line = carry_out(&mut self.engine, known, wall, order);
-        self.note_stops();
-        self.log(&line);
+        match order.instruction {
+            Instruction::Tighten(command) => {
+                let (known, wall) = (self.now(), (self.wall)());
+                let line = carry_out(&mut self.engine, known, wall, &command, order.answer);
+                self.note_stops();
+                self.log(&line);
+            }
+            Instruction::Loosen(command) => {
+                self.last_wish += 1;
+                self.wishes.push_back(Wish {
+                    number: self.last_wish,
+                    command,
+                    answer: order.answer,
+                    until: Instant::now() + DECIDE_WITHIN,
+                    is_reading: false,
+                    readings: None,
+                    fills: None,
+                });
+            }
+        }
+    }
+
+    // ---- What can lead to a trade ----
+
+    /// Goes on with the commands that are not decided yet, as far as that is possible
+    /// without waiting. `now` is `None` while nobody knows what time it is.
+    fn decide(&mut self, now: Option<Timestamp>) {
+        while let Some(mut wish) = self.wishes.pop_front() {
+            let what = describe_wish(&wish.command);
+            let verdict = if Instant::now() >= wish.until {
+                self.log(&format!("{what} was given up: it took too long"));
+                None
+            } else {
+                match now.map(|now| self.try_to_decide(now, &mut wish)) {
+                    None | Some(Ok(None)) => return self.wishes.push_front(wish),
+                    Some(Ok(Some(verdict))) => {
+                        self.log(&describe_verdict(&what, &verdict));
+                        Some(verdict)
+                    }
+                    Some(Err(error)) => {
+                        self.log(&format!("{what} failed: {error}"));
+                        None
+                    }
+                }
+            };
+            // Whoever asked may be gone.
+            let _ = wish.answer.send(verdict);
+        }
+    }
+
+    /// `None` if it has to wait.
+    fn try_to_decide(
+        &mut self,
+        now: Timestamp,
+        wish: &mut Wish,
+    ) -> Result<Option<Verdict>, LiveError> {
+        // What can be said at once does not wait for Hyperliquid.
+        if let Some(verdict) = self.engine.examine(now, &wish.command)? {
+            return Ok(Some(verdict));
+        }
+        let is_quiet = match &wish.command.what {
+            Loosening::ReleaseKillSwitch => {
+                return self.loosen(now, &wish.command, Circumstances::default());
+            }
+            Loosening::Start { .. } => true,
+            // While something is on its way, the positions may differ by it.
+            Loosening::Resume { deployment, .. } => self.is_quiet_about(deployment)?,
+        };
+        if !is_quiet || !self.comparison.is_done_once {
+            // Whatever was read is too old by then.
+            wish.readings = None;
+            return Ok(None);
+        }
+        let fills = match &wish.command.what {
+            Loosening::Resume { deployment, .. } => {
+                self.engine.ledger(deployment).map(|ledger| ledger.fills)
+            }
+            _ => None,
+        };
+        // Positions from before a fill would be taken for a change by the user.
+        let readings = wish.readings.take().filter(|_| wish.fills == fills);
+        if let Some(readings) = readings {
+            let circumstances = self.circumstances(&wish.command, &readings)?;
+            return self.loosen(now, &wish.command, circumstances);
+        }
+        if !wish.is_reading {
+            (wish.is_reading, wish.fills) = (true, fills);
+            let (exchange, number) = (self.exchange.clone(), wish.number);
+            let read = async move {
+                let readings = Readings::read(&*exchange).await;
+                Done::Readings(number, Box::new(readings))
+            };
+            self.work.push(read.boxed_local());
+        }
+        Ok(None)
+    }
+
+    fn is_quiet_about(&self, id: &str) -> Result<bool, Error> {
+        Ok(self.engine.open_writes(id)? == OpenWrites::default()
+            && self.events.iter().all(|news| news.deployment != id)
+            && self.unsorted.is_empty()
+            && self.answers.is_empty())
+    }
+
+    /// Judges what was read, for a start or a resumption.
+    fn circumstances(
+        &mut self,
+        command: &Approved,
+        readings: &Readings,
+    ) -> Result<Circumstances, LiveError> {
+        self.approved_fee = readings.approved_fee.or(self.approved_fee);
+        let facts = &readings.facts;
+        let found = match &command.what {
+            Loosening::ReleaseKillSwitch => return Ok(Circumstances::default()),
+            Loosening::Start { envelope, .. } => {
+                if let Err(reason) = facts.check_all_unused(&envelope.markets) {
+                    self.log(&format!("{}: {reason}", describe_wish(command)));
+                    return Ok(Circumstances {
+                        obstacle: Some(Obstacle::MarketInUse),
+                        ..Circumstances::default()
+                    });
+                }
+                self.check_account(readings)?.and_then(|()| {
+                    let new = self.new_deployment(command);
+                    new.map_or(Ok(Vec::new()), |new| facts.check(&new))
+                })
+            }
+            Loosening::Resume { envelope, .. } => self
+                .check_account(readings)?
+                .and_then(|()| facts.infos(&envelope.markets)),
+        };
+        let (markets, obstacle) = match found {
+            Ok(markets) => (markets, None),
+            Err(reason) => {
+                self.log(&format!("{}: {reason}", describe_wish(command)));
+                (Vec::new(), Some(Obstacle::NotReady(reason.code())))
+            }
+        };
+        let positions = match &command.what {
+            Loosening::Resume { envelope, .. } => facts.positions(&envelope.markets),
+            _ => Vec::new(),
+        };
+        Ok(Circumstances {
+            markets,
+            positions,
+            obstacle,
+        })
+    }
+
+    /// Whether the account can trade at all.
+    fn check_account(&mut self, readings: &Readings) -> Result<Result<(), NotReady>, Error> {
+        let approval = self.check_approval(&readings.approval)?;
+        Ok(approval.and_then(|()| {
+            if self.clock.is_right() {
+                Ok(())
+            } else {
+                Err(NotReady::ClockIsWrong(self.clock.ahead()))
+            }
+        }))
+    }
+
+    /// `None` if it is no start, or not one of a strategy that is installed.
+    fn new_deployment(&self, command: &Approved) -> Option<NewDeployment> {
+        let Loosening::Start {
+            deployment,
+            envelope,
+            params,
+        } = &command.what
+        else {
+            return None;
+        };
+        Some(NewDeployment {
+            id: deployment.clone(),
+            strategy: self.engine.installed_version(&envelope.strategy)?,
+            envelope: envelope.clone(),
+            params: params.clone(),
+        })
+    }
+
+    fn loosen(
+        &mut self,
+        now: Timestamp,
+        command: &Approved,
+        circumstances: Circumstances,
+    ) -> Result<Option<Verdict>, LiveError> {
+        let is_first = self.engine.deployments().next().is_none();
+        if is_first && matches!(command.what, Loosening::Start { .. }) {
+            self.engine.set_heard_until(now, now)?;
+        }
+        let (verdict, steps) = self.engine.loosen(now, command, circumstances)?;
+        if matches!(verdict, Verdict::Accepted(_)) {
+            match &command.what {
+                Loosening::ReleaseKillSwitch => {}
+                Loosening::Start { deployment, .. } => {
+                    self.report_steps(deployment, &steps);
+                    // It is started, so what goes wrong here is tried again.
+                    if let Err(error) = self.listen() {
+                        self.is_feed_doubtful = true;
+                        self.trouble(&error.to_string());
+                    }
+                }
+                Loosening::Resume { deployment, .. } => {
+                    self.comparison.suspicions.remove(deployment);
+                    self.report_steps(deployment, &steps);
+                }
+            }
+        }
+        Ok(Some(verdict))
     }
 
     /// Lets everything know that waits for its turn to be sent.
@@ -735,6 +968,24 @@ impl<X: Exchange> Live<X> {
                 Err(error) => self.trouble(&error.to_string()),
             },
             Done::Approval(Err(_)) => {}
+            Done::Readings(number, result) => {
+                // Only the first one is ever read for, and it may be another by now.
+                let first = self.wishes.front_mut();
+                let Some(wish) = first.filter(|wish| wish.number == number) else {
+                    return;
+                };
+                wish.is_reading = false;
+                match *result {
+                    Ok(readings) => wish.readings = Some(readings),
+                    Err(error) => {
+                        let line = format!("{}: {error}", describe_wish(&wish.command));
+                        if let Some(wish) = self.wishes.pop_front() {
+                            let _ = wish.answer.send(None);
+                        }
+                        self.log(&line);
+                    }
+                }
+            }
         }
     }
 
@@ -752,6 +1003,7 @@ impl<X: Exchange> Live<X> {
                 self.is_live = false;
                 self.is_feed_doubtful = true;
             }
+            self.decide(None);
             return;
         };
         if self.is_feed_doubtful {
@@ -769,6 +1021,7 @@ impl<X: Exchange> Live<X> {
         self.tell_events(now);
         self.tell_prices(now);
         self.read_fee();
+        self.decide(Some(now));
         let is_compared = self.comparison.is_done_once;
         if is_compared {
             match self.engine.poll(now) {
@@ -1218,27 +1471,42 @@ fn carry_out(
     engine: &mut Engine,
     known: Option<Timestamp>,
     wall: Timestamp,
-    order: Order,
+    command: &Command,
+    answer: oneshot::Sender<Option<Verdict>>,
 ) -> String {
-    let Order { command, answer } = order;
     let what = match &command.what {
         Tightening::EngageKillSwitch => "the kill switch".to_owned(),
         Tightening::Pause(id) => format!("a pause of {id}"),
     };
-    let now = known.unwrap_or_else(|| engine.time_for(&command, wall));
-    let verdict = engine.obey(now, &command);
+    let now = known.unwrap_or_else(|| engine.time_for(command, wall));
+    let verdict = engine.obey(now, command);
     let line = match &verdict {
-        Ok(Verdict::Accepted(Durability::Stored)) => format!("{what} is in force"),
-        Ok(Verdict::Accepted(Durability::InMemoryOnly)) => {
-            format!("{what} is in force, but could NOT be stored: a restart would undo it")
-        }
-        Ok(Verdict::Refused(refusal)) => format!("{what} was refused: {refusal}"),
-        Ok(Verdict::Repeated(_)) => format!("{what} was asked for again; nothing was done"),
+        Ok(verdict) => describe_verdict(&what, verdict),
         Err(error) => format!("{what} failed: {error}"),
     };
     // Whoever asked may be gone.
     let _ = answer.send(verdict.ok());
     line
+}
+
+fn describe_wish(command: &Approved) -> String {
+    match &command.what {
+        Loosening::ReleaseKillSwitch => "the release of the kill switch".into(),
+        Loosening::Start { deployment, .. } => format!("the start of {deployment}"),
+        Loosening::Resume { deployment, .. } => format!("the resumption of {deployment}"),
+    }
+}
+
+fn describe_verdict(what: &str, verdict: &Verdict) -> String {
+    match verdict {
+        Verdict::Accepted(Durability::Stored) => format!("{what} is in force"),
+        Verdict::Accepted(Durability::InMemoryOnly) => {
+            format!("{what} is in force, but could NOT be stored: a restart would undo it")
+        }
+        Verdict::Refused(refusal) => format!("{what} was refused: {refusal}"),
+        Verdict::NotReady(code) => format!("{what} was refused: not ready [{code}]"),
+        Verdict::Repeated(_) => format!("{what} was asked for again; nothing was done"),
+    }
 }
 
 /// Whether the deployment is paused because Hyperliquid has something else.

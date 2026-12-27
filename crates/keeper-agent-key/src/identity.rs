@@ -2,7 +2,11 @@ use ed25519_dalek::{Signer, SigningKey};
 use keeper_hyperliquid::HexBytes;
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::{
-    identity::v1::{ChannelKeyCertificate, SignedChannelKeyCertificate},
+    identity::v1::{
+        AgentAttestation, ChannelKeyCertificate, SignedAgentAttestation,
+        SignedChannelKeyCertificate,
+    },
+    pairing::v1::{PairingReceipt, SignedPairingReceipt},
     relay::v1::{SignedTicketClaims, TicketClaims},
 };
 use keeper_protocol::{context, signing_input};
@@ -49,6 +53,26 @@ impl IdentityKey {
         SignedChannelKeyCertificate {
             signature: self.sign(context::CHANNEL_KEY, &certificate),
             certificate,
+        }
+    }
+
+    /// Vouches for the address of the agent key.
+    #[must_use]
+    pub fn attest_agent(&self, attestation: &AgentAttestation) -> SignedAgentAttestation {
+        let attestation = attestation.encode_to_vec();
+        SignedAgentAttestation {
+            signature: self.sign(context::AGENT_ATTESTATION, &attestation),
+            attestation,
+        }
+    }
+
+    /// Tells a phone that it is pinned.
+    #[must_use]
+    pub fn sign_pairing_receipt(&self, receipt: &PairingReceipt) -> SignedPairingReceipt {
+        let receipt = receipt.encode_to_vec();
+        SignedPairingReceipt {
+            signature: self.sign(context::PAIRING_RECEIPT, &receipt),
+            receipt,
         }
     }
 
@@ -101,6 +125,8 @@ mod tests {
             serde_json::from_str(include_str!("../../../protocol/vectors/identity.json")).unwrap();
         let relay: Value =
             serde_json::from_str(include_str!("../../../protocol/vectors/relay.json")).unwrap();
+        let pairing: Value =
+            serde_json::from_str(include_str!("../../../protocol/vectors/pairing.json")).unwrap();
         let bytes = |value: &Value| hex::decode(value.as_str().unwrap()).unwrap();
         let keys = &file["keys"]["identity"];
         let public_key = HexBytes(bytes(&keys["public_key"]).try_into().unwrap());
@@ -120,6 +146,16 @@ mod tests {
         let claims = TicketClaims::decode(&*payload).unwrap();
         let signed = identity.sign_ticket_claims(&claims);
         assert_eq!((signed.claims, signed.signature), (payload, signature));
+
+        let (payload, signature) = vector(&file, "attestation");
+        let attestation = AgentAttestation::decode(&*payload).unwrap();
+        let signed = identity.attest_agent(&attestation);
+        assert_eq!((signed.attestation, signed.signature), (payload, signature));
+
+        let (payload, signature) = vector(&pairing, "receipt");
+        let receipt = PairingReceipt::decode(&*payload).unwrap();
+        let signed = identity.sign_pairing_receipt(&receipt);
+        assert_eq!((signed.receipt, signed.signature), (payload, signature));
     }
 
     #[test]

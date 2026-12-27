@@ -128,4 +128,6 @@ enum PairingRejectionReason {
   PAIRING_REJECTION_REASON_TEMPORARY_FAILURE = 8;
   // This phone is pinned already, by a request with other claims.
   PAIRING_REJECTION_REASON_ALREADY_PAIRED = 9;
+  // Keeper was set up for another Hyperliquid account.
+  PAIRING_REJECTION_REASON_ACCOUNT_MISMATCH = 10;
 }

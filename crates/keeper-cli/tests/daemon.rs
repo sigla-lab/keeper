@@ -33,6 +33,14 @@ fn two_programs_do_not_share_a_ledger() {
     assert!(error.contains("another keeperd"), "{error}");
 }
 
+/// The code must not get into a file, so this needs a terminal.
+#[test]
+fn a_pairing_code_is_shown_on_a_terminal_only() {
+    let data = tempfile::tempdir().unwrap();
+    let error = refused(data.path(), "pair");
+    assert!(error.contains("run it in a terminal"), "{error}");
+}
+
 #[test]
 fn status_says_that_nothing_runs() {
     let data = tempfile::tempdir().unwrap();

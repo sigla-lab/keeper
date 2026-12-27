@@ -1,0 +1,63 @@
+{
+  "description": "One pairing as the command line sees it. Format: see \"Vectors\" in protocol/README.md. The code is the one in pairing.json.",
+  "keys": {},
+  "messages": [
+    {
+      "name": "open",
+      "type": "sigla.keeper.local.v1.PairingCommand",
+      "json": {
+        "protocolVersion": 1,
+        "open": {}
+      },
+      "encoded": "08011200"
+    },
+    {
+      "name": "answer",
+      "type": "sigla.keeper.local.v1.PairingCommand",
+      "json": {
+        "protocolVersion": 1,
+        "answer": {
+          "confirmed": true
+        }
+      },
+      "encoded": "08011a020801"
+    },
+    {
+      "name": "opened",
+      "type": "sigla.keeper.local.v1.PairingEvent",
+      "json": {
+        "protocolVersion": 1,
+        "opened": {
+          "codeText": "SIGLA-KEEPER-PAIR.BAAREIHHKFUNRCDPT4D5BJHWUMJAZGFPBOOSY23FZPOHXOP3KBK73T4454NCA23IKDJMXMHELC6LLXSWJOR7GJFJNUL3RQQJGIUTNW2XN3JRWA47EDQP7KH5VI2A",
+          "claimWithinMs": 300000
+        }
+      },
+      "encoded": "08011295010a8e015349474c412d4b45455045522d504149522e42414152454948484b46554e5243445054344435424a4857554d4a415a474650424f4f53593233465a504f48584f50334b424b373354343435344e43413233494b444a4d584d48454c43364c4c5853574a4f5237474a464a4e554c335251514a474955544e5732584e334a525741343745445150374b48355649324110e0a712"
+    },
+    {
+      "name": "claimed",
+      "type": "sigla.keeper.local.v1.PairingEvent",
+      "json": {
+        "protocolVersion": 1,
+        "claimed": {
+          "deviceLabel": "iPhone",
+          "verificationCode": "978004",
+          "confirmWithinMs": 120000
+        }
+      },
+      "encoded": "08011a140a066950686f6e65120639373830303418c0a907"
+    },
+    {
+      "name": "ended",
+      "type": "sigla.keeper.local.v1.PairingEvent",
+      "json": {
+        "protocolVersion": 1,
+        "ended": {
+          "outcome": "PAIRING_OUTCOME_PAIRED"
+        }
+      },
+      "encoded": "080122020801"
+    }
+  ],
+  "signatures": []
+}

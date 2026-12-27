@@ -1,5 +1,8 @@
 use crate::{
-    account::{AccountState, FundsMode, Leverage, Market, OpenOrder, OrderState, Role, SpotState},
+    account::{
+        AccountState, FundsMode, Leverage, Market, NamedAgent, OpenOrder, OrderState, Role,
+        SpotState,
+    },
     event::{Fill, OrderUpdate, TwapFill, WireCandle, decimal},
     limiter::{Limiter, Priority, Reservation},
     transport::{PostError, Transport},
@@ -267,6 +270,13 @@ impl Client {
         self.0.ask(60, &InfoRequest::UserRole { user }).await
     }
 
+    /// The agents of `user` that have a name. The documentation does not mention this
+    /// question; Hyperliquid's own SDK asks it:
+    /// <https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py>.
+    pub async fn named_agents(&self, user: Address) -> Result<Vec<NamedAgent>, ReadError> {
+        self.0.ask(HEAVY, &InfoRequest::ExtraAgents { user }).await
+    }
+
     /// All perpetuals, delisted ones as well.
     pub async fn markets(&self) -> Result<Vec<Market>, ReadError> {
         self.0.markets().await
@@ -353,6 +363,9 @@ enum InfoRequest<'a> {
         builder: Address,
     },
     UserRole {
+        user: Address,
+    },
+    ExtraAgents {
         user: Address,
     },
     CandleSnapshot {

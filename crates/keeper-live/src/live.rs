@@ -19,7 +19,7 @@ use keeper_events::{
     Timestamp,
 };
 use keeper_hyperliquid::{Builder, Cloid, Status};
-use keeper_hyperliquid_client::{CandleConfig, Event, FeedConfig, ReadError, Role, SendError};
+use keeper_hyperliquid_client::{CandleConfig, Event, FeedConfig, ReadError, SendError};
 use tokio::select;
 use tokio::time::{Instant, sleep};
 
@@ -29,7 +29,7 @@ use crate::clock::{Clock, Reading};
 use crate::exchange::{Events, Exchange};
 use crate::outcome;
 use crate::reconcile::{Snapshot, differences};
-use crate::start::{Facts, NewDeployment, NotReady};
+use crate::start::{Approval, Facts, NewDeployment, NotReady};
 
 const CHECK_CLOCK_EVERY: Duration = Duration::from_secs(60);
 const RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -78,7 +78,10 @@ impl fmt::Display for LiveError {
         match self {
             Self::Engine(error) => error.fmt(f),
             Self::Read(error) => write!(f, "Hyperliquid did not answer: {error}"),
-            Self::NotReady(reason) => write!(f, "the deployment was not started: {reason}"),
+            Self::NotReady(reason) => {
+                let code = reason.code();
+                write!(f, "the deployment was not started: {reason} [{code}]")
+            }
             Self::FeedEnded => f.write_str("the connection to Hyperliquid ended for good"),
         }
     }
@@ -112,7 +115,7 @@ enum Done {
     NoClock(ReadError),
     Compared(Result<Snapshot, ReadError>),
     ApprovedFee(Result<u32, ReadError>),
-    AgentRole(Result<Role, ReadError>),
+    Approval(Result<Approval, ReadError>),
 }
 
 /// Something for the engine.
@@ -267,7 +270,7 @@ impl<X: Exchange> Live<X> {
                 .map(|market| (market.name, market.asset)),
         );
         live.listen()?;
-        live.read_role();
+        live.read_approval();
         Ok(live)
     }
 
@@ -303,9 +306,10 @@ impl<X: Exchange> Live<X> {
         if !self.clock.is_right() {
             return Err(NotReady::ClockIsWrong(self.clock.ahead()).into());
         }
+        let approval = Approval::read(&*self.exchange).await?;
+        self.check_approval(&approval)??;
         let facts = Facts::read(&*self.exchange).await?;
-        let (account, agent) = (self.exchange.account(), self.exchange.agent());
-        let markets = facts.check(&new, account, agent)?;
+        let markets = facts.check(&new)?;
         if let Some(builder) = builder::address(self.exchange.network()) {
             self.approved_fee = Some(self.exchange.max_builder_fee(builder).await?);
         }
@@ -660,14 +664,13 @@ impl<X: Exchange> Live<X> {
                     }
                 }
             }
-            Done::AgentRole(role) => {
-                let user = self.exchange.account();
-                if role.is_ok_and(|role| role != Role::Agent { user }) {
-                    // It may be approved again, so go on.
-                    let reason = NotReady::AgentNotApproved(self.exchange.agent());
-                    self.log(&format!("nothing can be sent: {reason}"));
-                }
-            }
+            Done::Approval(Ok(approval)) => match self.check_approval(&approval) {
+                Ok(Ok(())) => {}
+                // It may be approved yet, so go on.
+                Ok(Err(reason)) => self.log(&format!("nothing can be sent: {reason}")),
+                Err(error) => self.trouble(&error.to_string()),
+            },
+            Done::Approval(Err(_)) => {}
         }
     }
 
@@ -749,13 +752,31 @@ impl<X: Exchange> Live<X> {
 
     /// Whether the account still has the agent. Only for the user to know: without
     /// it, Hyperliquid refuses everything anyway.
-    fn read_role(&self) {
+    fn read_approval(&self) {
         if self.engine.deployments().next().is_none() {
             return;
         }
         let exchange = self.exchange.clone();
         self.work
-            .push(async move { Done::AgentRole(exchange.agent_role().await) }.boxed_local());
+            .push(async move { Done::Approval(Approval::read(&*exchange).await) }.boxed_local());
+    }
+
+    /// Also remembers until when the agent is approved.
+    fn check_approval(&mut self, approval: &Approval) -> Result<Result<(), NotReady>, Error> {
+        let now = self.now().unwrap_or_else(|| (self.wall)());
+        let (account, agent) = (self.exchange.account(), self.exchange.agent());
+        let seen = self.engine.agent_valid_until()?;
+        match approval.check(account, agent, now, seen) {
+            Ok(until) => {
+                if let Some(until) = until
+                    && seen != Some(until)
+                {
+                    self.engine.set_agent_valid_until(now, until)?;
+                }
+                Ok(Ok(()))
+            }
+            Err(reason) => Ok(Err(reason)),
+        }
     }
 
     fn tell_answers(&mut self, now: Timestamp) {

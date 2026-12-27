@@ -442,7 +442,7 @@ fn somebody_elses_order_in_the_market_pauses_the_deployment() {
 #[test]
 fn a_deployment_starts_only_if_everything_is_ready() {
     type Case = (fn(&mut venue::Venue), fn(&NotReady) -> bool);
-    let cases: [Case; 8] = [
+    let cases: [Case; 6] = [
         (
             |venue| venue.position = Decimal::ONE,
             |reason| matches!(reason, NotReady::MarketInUse { by, .. } if by.contains("position")),
@@ -480,15 +480,6 @@ fn a_deployment_starts_only_if_everything_is_ready() {
             |venue| venue.mode = FundsMode::Other("portfolioMargin".into()),
             |reason| matches!(reason, NotReady::UnknownFundsMode(_)),
         ),
-        (
-            |venue| venue.role = Role::Other("missing".into()),
-            |reason| *reason == NotReady::AgentNotApproved(AGENT),
-        ),
-        (
-            // Another account's agent.
-            |venue| venue.role = Role::Agent { user: AGENT },
-            |reason| *reason == NotReady::AgentNotApproved(AGENT),
-        ),
     ];
     for (index, (change, expected)) in cases.into_iter().enumerate() {
         on_a_made_up_clock(async move {
@@ -502,6 +493,97 @@ fn a_deployment_starts_only_if_everything_is_ready() {
             assert!(expected(&reason), "case {index}: {reason}");
             assert_eq!(program.engine().deployments().count(), 0);
             assert!(machine.venue.0.borrow().sent.is_empty());
+        });
+    }
+}
+
+/// Boots a program, changes what Hyperliquid says about the agent, and tries to
+/// start a deployment.
+async fn refusal(machine: &Machine, change: impl FnOnce(&mut venue::Venue)) -> NotReady {
+    machine.venue.by_hand(change);
+    let mut program = machine.boot().await;
+    let result = program.start(dca()).await;
+    let Err(LiveError::NotReady(reason)) = &result else {
+        panic!("it started");
+    };
+    assert_eq!(program.engine().deployments().count(), 0);
+    assert!(machine.venue.0.borrow().sent.is_empty());
+    let text = result.as_ref().unwrap_err().to_string();
+    assert!(text.ends_with(&format!("[{}]", reason.code())), "{text}");
+    reason.clone()
+}
+
+#[test]
+fn nothing_starts_without_an_approved_agent() {
+    // Unknown, and the agent of another account.
+    for role in [Role::Other("missing".into()), Role::Agent { user: AGENT }] {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            let reason = refusal(&machine, |venue| {
+                venue.agents[0].address = venue::ACCOUNT;
+                venue.role = role;
+            })
+            .await;
+            assert_eq!(reason, NotReady::AgentNotApproved(AGENT));
+            assert_eq!(reason.code(), "agent-not-approved");
+        });
+    }
+}
+
+#[test]
+fn nothing_starts_with_an_expired_agent() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let reason = refusal(&machine, |venue| {
+            venue.agents[0].valid_until = Some(T0);
+        })
+        .await;
+        let expected = NotReady::AgentExpired {
+            agent: AGENT,
+            since: T0,
+        };
+        assert_eq!(reason, expected);
+        assert_eq!(reason.code(), "agent-expired");
+    });
+    // Hyperliquid has forgotten it, but Keeper has seen it.
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let until = T0 + 60_000;
+        machine.venue.by_hand(|venue| {
+            (venue.agents[0].valid_until, venue.perp) = (Some(until), "0".parse().unwrap())
+        });
+        let mut program = machine.boot().await;
+        let result = program.start(dca()).await;
+        let expected = |reason: &NotReady| matches!(reason, NotReady::NotEnoughFunds { .. });
+        assert!(matches!(result, Err(LiveError::NotReady(reason)) if expected(&reason)));
+        drop(program);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        let reason = refusal(&machine, |venue| {
+            venue.agents.clear();
+            venue.role = Role::Other("missing".into());
+        })
+        .await;
+        assert_eq!(reason.code(), "agent-expired");
+    });
+}
+
+#[test]
+fn nothing_starts_with_an_agent_of_another_name() {
+    for name in [Some("sigla-keeper"), None] {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            let reason = refusal(&machine, |venue| match name {
+                Some(name) => venue.agents[0].name = name.into(),
+                // Hyperliquid lists only those that have one.
+                None => venue.agents.clear(),
+            })
+            .await;
+            let expected = NotReady::AgentNameWrong {
+                agent: AGENT,
+                name: name.map(str::to_owned),
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(reason.code(), "agent-name-wrong");
         });
     }
 }

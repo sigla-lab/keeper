@@ -12,7 +12,13 @@ include!("generated/mod.rs");
 
 pub use prost;
 
-// These two hold a secret, so they are generated without a derived `Debug`.
+// These hold a secret, so they are generated without a derived `Debug`.
+impl fmt::Debug for sigla::keeper::local::v1::InviteOpened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InviteOpened").finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for sigla::keeper::pairing::v1::PairingInvite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingInvite").finish_non_exhaustive()

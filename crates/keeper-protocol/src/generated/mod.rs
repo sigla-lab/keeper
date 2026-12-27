@@ -11,6 +11,11 @@ pub mod sigla {
                 include!("sigla.keeper.identity.v1.rs");
             }
         }
+        pub mod local {
+            pub mod v1 {
+                include!("sigla.keeper.local.v1.rs");
+            }
+        }
         pub mod pairing {
             pub mod v1 {
                 include!("sigla.keeper.pairing.v1.rs");

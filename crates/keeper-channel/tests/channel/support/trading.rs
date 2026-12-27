@@ -20,7 +20,7 @@ pub const START: Timestamp = 1_798_329_600_000;
 pub const PARAMS: &str = r#"{"market":"BTC","amount_per_purchase":"25","total_amount":"100","interval":60,"max_slippage":"0.5"}"#;
 
 static DCA: LazyLock<Arc<Strategy>> = LazyLock::new(|| {
-    let manifest = include_str!("../../../../strategies/dca/manifest.json");
+    let manifest = include_str!("../../../../../strategies/dca/manifest.json");
     let component = component(Source::Package("keeper-strategy-dca")).unwrap();
     let package = Package::new(manifest, component).unwrap();
     let host = StrategyHost::new(Limits::LIVE).unwrap();

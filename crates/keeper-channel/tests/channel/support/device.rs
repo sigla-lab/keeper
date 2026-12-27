@@ -27,7 +27,7 @@ use super::relay::{ACCOUNT, now};
 
 pub struct Device {
     scalar: [u8; 32],
-    keeper_id: String,
+    pub keeper_id: String,
     pub status: Option<StatusSnapshot>,
     pub cursor: Option<StatusCursor>,
     /// Certificates that Keeper sent in place of one with an earlier key.
@@ -38,6 +38,8 @@ pub struct Device {
 pub enum ConnectError {
     /// The relay did not let it through.
     Refused,
+    /// The channel key is not that of this Keeper.
+    WrongCertificate,
     Channel(MuxError),
 }
 
@@ -112,7 +114,10 @@ impl Device {
                 other => panic!("unexpected: {other:?}"),
             }
         };
-        let public_key = self.check(&replacement.unwrap_or(certificate));
+        let certificate = replacement.unwrap_or(certificate);
+        let public_key = self
+            .check(&certificate)
+            .ok_or(ConnectError::WrongCertificate)?;
 
         let (channel, mut carrier) = memory_carrier_pair(65_536);
         tokio::spawn(async move {
@@ -159,18 +164,18 @@ impl Device {
     }
 
     /// Step 3.2 of `protocol/pairing.md`. Gives the channel key.
-    fn check(&self, signed: &SignedChannelKeyCertificate) -> [u8; 65] {
+    fn check(&self, signed: &SignedChannelKeyCertificate) -> Option<[u8; 65]> {
         let identity: [u8; 32] = hex::decode(&self.keeper_id).unwrap().try_into().unwrap();
         let identity = VerifyingKey::from_bytes(&identity).unwrap();
         let signature = Signature::from_slice(&signed.signature).unwrap();
         let input = signing_input(context::CHANNEL_KEY, &signed.certificate);
-        identity.verify_strict(&input, &signature).unwrap();
+        identity.verify_strict(&input, &signature).ok()?;
         let certificate = ChannelKeyCertificate::decode(&*signed.certificate).unwrap();
         assert_eq!(certificate.protocol_version, PROTOCOL_VERSION);
         let (from, until) = (certificate.issued_at_ms, certificate.expires_at_ms);
         assert!(from <= now() + 300_000 && now() < until);
         assert!(until - from <= 7 * 24 * 60 * 60 * 1_000);
-        certificate.channel_public_key.try_into().unwrap()
+        certificate.channel_public_key.try_into().ok()
     }
 
     /// Goes on from where it was.

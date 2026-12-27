@@ -25,6 +25,7 @@ and the frames that carry it.
 | `sigla.keeper.relay.v1` | Ticket, link and its generation, heartbeat, frames |
 | `sigla.keeper.command.v1` | Deployment envelope, commands and their answers |
 | `sigla.keeper.status.v1` | Status snapshot, deltas and the subscription cursor |
+| `sigla.keeper.local.v1` | What only the command line on Keeper's own machine can ask |
 
 ## Rules
 

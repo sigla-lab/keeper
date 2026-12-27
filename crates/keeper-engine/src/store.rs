@@ -25,9 +25,12 @@
 
 use std::fmt;
 use std::path::Path;
+use std::time::Duration;
 
 use keeper_events::{Event, EventPayload, Intent, Timer, TimerId, Timestamp};
-use rusqlite::{Connection, OptionalExtension, Transaction, named_params, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, named_params, params,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::host::Failure;
@@ -37,7 +40,7 @@ mod devices;
 mod settings;
 mod writes;
 
-pub use devices::DeviceKey;
+pub use devices::{DeviceKey, Phone};
 pub use settings::Installation;
 pub(crate) use writes::{Progress, WriteRecord, WriteState};
 
@@ -47,9 +50,13 @@ pub(crate) use writes::{Progress, WriteRecord, WriteState};
 /// SIG-351. To be reviewed when that run is finished.
 pub const MAX_UNSYNCED_MS: u64 = 60_000;
 
+/// How long to wait while another [`Store`] writes to the same file. A sync of the
+/// disk was seen to take 10 seconds.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
 /// Kept in `PRAGMA user_version`. No program that wrote an earlier version was
 /// ever released, so there is no way from there to here.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -134,8 +141,15 @@ CREATE TABLE settings (
 -- The devices that Keeper lets into the encrypted channel.
 CREATE TABLE devices (
   -- P-256, an uncompressed point.
-  channel_key BLOB PRIMARY KEY,
-  pinned_at   INTEGER NOT NULL
+  channel_key   BLOB PRIMARY KEY,
+  pinned_at     INTEGER NOT NULL,
+  -- The rest is about phones that were paired, and NULL for other devices.
+  -- P-256, an uncompressed point. Signs commands.
+  command_key   BLOB,
+  -- What the phone said about itself when it was paired.
+  claims_sha256 BLOB,
+  -- The answer to that: a serialized SignedPairingReceipt.
+  receipt       BLOB
 ) STRICT, WITHOUT ROWID;
 
 -- One row, or none if it was never engaged.
@@ -216,6 +230,7 @@ pub struct LogEntry {
     pub outcome: Option<Outcome>,
 }
 
+/// Several of them may be open on one file, also in one program.
 pub struct Store {
     connection: Connection,
     /// Event time of the latest commit that was synced.
@@ -239,6 +254,7 @@ impl Store {
     }
 
     fn new(mut connection: Connection) -> Result<Self> {
+        connection.busy_timeout(LONGEST_WAIT)?;
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -282,7 +298,11 @@ impl Store {
         self.connection
             .pragma_update(None, "synchronous", if sync { "FULL" } else { "NORMAL" })?;
         let before = self.connection.total_changes();
-        let transaction = self.connection.transaction()?;
+        // It waits for other writers now. One that begins with a look and writes
+        // later would fail if somebody else wrote in between.
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = write(&transaction)?;
         #[cfg(test)]
         if self.disk_full {

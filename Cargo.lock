@@ -1341,10 +1341,13 @@ dependencies = [
 name = "keeper-channel"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -1355,10 +1358,13 @@ dependencies = [
  "keeper-hyperliquid",
  "keeper-protocol",
  "keeper-strategy-build",
+ "p256",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sigla-channel",
  "tempfile",
  "tokio",
@@ -1383,6 +1389,8 @@ dependencies = [
  "keeper-live",
  "keeper-protocol",
  "keeper-strategy-build",
+ "qrcodegen",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2022,6 +2030,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quote"

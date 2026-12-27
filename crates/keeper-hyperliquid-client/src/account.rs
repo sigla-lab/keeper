@@ -196,6 +196,24 @@ impl<'de> Deserialize<'de> for Role {
     }
 }
 
+/// An agent that an account has approved under a name.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamedAgent {
+    pub name: String,
+    #[serde(deserialize_with = "address")]
+    pub address: Address,
+    /// Hyperliquid goes on listing it for a while after that.
+    #[serde(default)]
+    pub valid_until: Option<Timestamp>,
+}
+
+fn address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(D::Error::custom)
+}
+
 /// A perpetual.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,6 +273,22 @@ mod tests {
             let role: Role = read(&format!(r#"{{"role":"{other}"}}"#));
             assert_eq!(role, Role::Other(other.into()));
         }
+    }
+
+    #[test]
+    fn named_agents_say_until_when() {
+        let agents: Vec<NamedAgent> = read(
+            r#"[{"name":"sigla-keeperd","address":"0x2ec2d5da253bd2ad74b06df41ab2782e9442f14b","validUntil":1798371099607}]"#,
+        );
+        let address = "0x2ec2d5da253bd2ad74b06df41ab2782e9442f14b"
+            .parse()
+            .unwrap();
+        let expected = NamedAgent {
+            name: "sigla-keeperd".into(),
+            address,
+            valid_until: Some(1_798_371_099_607),
+        };
+        assert_eq!(agents, [expected]);
     }
 
     #[test]

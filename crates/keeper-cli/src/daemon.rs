@@ -22,16 +22,13 @@ use keeper_engine::{
 };
 use keeper_hyperliquid::{Address, Network};
 use keeper_hyperliquid_client::{Client, Config};
-use keeper_live::{Hyperliquid, Live, NewDeployment, Observer, builder};
+use keeper_live::{AGENT_NAME, Hyperliquid, Live, NewDeployment, Observer, builder};
 
 use crate::envelope::{named, read, read_envelope};
 use crate::time;
 
 /// The only network this version trades on.
 const NETWORK: Network = Network::Testnet;
-/// The name the account approves the agent under. Approving another agent with the
-/// same name replaces the first, so an account has one Keeper at a time.
-const AGENT_NAME: &str = "sigla-keeperd";
 /// Where phones find this Keeper. It is not trusted with anything.
 const RELAY: &str = "https://relay.testnet.sigla.pro";
 
@@ -157,6 +154,7 @@ impl Init {
         println!("identity {identity}");
         println!("agent {agent}");
         println!("The account has to approve the agent, under the name {AGENT_NAME}.");
+        println!("The app can do that once it is paired: `keeperd run`, and then `keeperd pair`.");
         if let Some(builder) = builder::address(NETWORK) {
             println!("Keeper's fee goes to {builder}, if the account approves that as well.");
         }
@@ -236,7 +234,8 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
     let keys = AgentKeyStore::new()?;
     let signer = keys.open(agent, network)?;
     let identity = keys.open_identity(identity)?;
-    let (devices, link_generation) = (store.devices()?, store.link_generation()?);
+    // The devices are written from another thread than everything else.
+    let devices = data.store()?;
 
     let host = StrategyHost::new(Limits::LIVE)?;
     let mut engine = Engine::open(store)?;
@@ -251,14 +250,7 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
         .transpose()?;
 
     let feed = StatusFeed::new(of_engine(&engine, clock::now())?);
-    let service = Service::new(
-        RELAY,
-        identity,
-        devices,
-        link_generation,
-        feed.clone(),
-        Box::new(say),
-    )?;
+    let service = Service::new(RELAY, identity, devices, feed.clone(), Box::new(say))?;
     let client = Client::new(&Config::new(network))?;
     let exchange = Hyperliquid::new(client, account, signer);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -269,7 +261,7 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
         // Neither waits for Hyperliquid, and trading does not wait for them.
         let socket = data.socket();
         let listening = Socket::bind(&socket).map_err(|error| named(&socket, &error))?;
-        tokio::spawn(listening.serve(feed.clone()));
+        tokio::spawn(listening.serve(feed.clone(), service.access()));
         tokio::spawn(service.run());
 
         let mut live = Live::new(engine, exchange, Box::new(say)).await?;

@@ -211,6 +211,15 @@ impl Engine {
         Ok(self.store.set_heard_until(now, time)?)
     }
 
+    /// See [`Store::agent_valid_until`].
+    pub fn agent_valid_until(&self) -> Result<Option<Timestamp>, Error> {
+        Ok(self.store.agent_valid_until()?)
+    }
+
+    pub fn set_agent_valid_until(&mut self, now: Timestamp, time: Timestamp) -> Result<(), Error> {
+        Ok(self.store.set_agent_valid_until(now, time)?)
+    }
+
     /// Deployments that were started and are not loaded yet.
     pub fn not_loaded(&self) -> Result<Vec<(String, Envelope)>, Error> {
         let mut found = Vec::new();

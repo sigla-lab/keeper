@@ -5,13 +5,18 @@ use std::sync::Arc;
 
 use keeper_engine::manifest::{Channel, FeeTier};
 use keeper_engine::{Envelope, Strategy};
-use keeper_events::{Decimal, IntentKind, MarketClass, MarketInfo};
+use keeper_events::{Decimal, IntentKind, MarketClass, MarketInfo, Timestamp};
 use keeper_hyperliquid::Address;
-use keeper_hyperliquid_client::{FundsMode, Market, ReadError, Role};
+use keeper_hyperliquid_client::{FundsMode, Market, NamedAgent, ReadError, Role};
 
 use crate::builder;
 use crate::exchange::Exchange;
 use crate::reconcile::Snapshot;
+
+/// The name the account has to approve the agent under. Approving another agent with
+/// the same name replaces the first, so an account has one Keeper at a time. See
+/// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/nonces-and-api-wallets>.
+pub const AGENT_NAME: &str = "sigla-keeperd";
 
 /// A deployment that does not exist yet.
 pub struct NewDeployment {
@@ -28,6 +33,16 @@ pub enum NotReady {
     /// By so many milliseconds; negative if it is behind.
     ClockIsWrong(i64),
     AgentNotApproved(Address),
+    /// It was approved until then.
+    AgentExpired {
+        agent: Address,
+        since: Timestamp,
+    },
+    /// It is approved, but under another name, or without one.
+    AgentNameWrong {
+        agent: Address,
+        name: Option<String>,
+    },
     NoSuchMarket(String),
     /// There is a position or an order that Keeper did not make.
     MarketInUse {
@@ -50,6 +65,25 @@ pub enum NotReady {
     NotSupported(&'static str),
 }
 
+impl NotReady {
+    /// A stable name for programs, as in `CommandRejected.detail` of the protocol.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::ClockIsWrong(_) => "clock-is-wrong",
+            Self::AgentNotApproved(_) => "agent-not-approved",
+            Self::AgentExpired { .. } => "agent-expired",
+            Self::AgentNameWrong { .. } => "agent-name-wrong",
+            Self::NoSuchMarket(_) => "no-such-market",
+            Self::MarketInUse { .. } => "market-in-use",
+            Self::FundsOnSpotSide { .. } => "funds-on-spot-side",
+            Self::NotEnoughFunds { .. } => "not-enough-funds",
+            Self::UnknownFundsMode(_) => "unknown-funds-mode",
+            Self::NotSupported(_) => "not-supported",
+        }
+    }
+}
+
 impl fmt::Display for NotReady {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -62,10 +96,22 @@ impl fmt::Display for NotReady {
                      set it right first"
                 )
             }
-            Self::AgentNotApproved(agent) => write!(
+            Self::AgentNotApproved(agent) => {
+                write!(f, "the account has not approved the agent {agent}")
+            }
+            Self::AgentExpired { agent, .. } => write!(
                 f,
-                "the account has not approved the agent {agent}, or the approval has expired"
+                "the approval of the agent {agent} has expired. Hyperliquid does not take \
+                 the same agent twice, so Keeper needs a new one"
             ),
+            Self::AgentNameWrong { agent, name } => {
+                write!(f, "the account has approved the agent {agent} ")?;
+                match name {
+                    Some(name) => write!(f, "under the name {name:?}")?,
+                    None => f.write_str("without a name")?,
+                }
+                write!(f, " and not as {AGENT_NAME}")
+            }
             Self::NoSuchMarket(market) => write!(f, "there is no market {market} to trade"),
             Self::MarketInUse { market, by } => write!(
                 f,
@@ -93,11 +139,61 @@ impl fmt::Display for NotReady {
     }
 }
 
+/// What Hyperliquid says about the agent.
+#[derive(Debug)]
+pub struct Approval {
+    listed: Option<NamedAgent>,
+    /// Asked only if it is not listed.
+    role: Option<Role>,
+}
+
+impl Approval {
+    pub async fn read(exchange: &impl Exchange) -> Result<Self, ReadError> {
+        let agent = exchange.agent();
+        let mut agents = exchange.named_agents().await?.into_iter();
+        let listed = agents.find(|listed| listed.address == agent);
+        let role = match listed {
+            Some(_) => None,
+            None => Some(exchange.agent_role().await?),
+        };
+        Ok(Self { listed, role })
+    }
+
+    /// Whether the agent can trade for the account, and if so, until when.
+    /// `seen_until` is what this has said before: some time after an approval has
+    /// expired, Hyperliquid knows nothing about it any more.
+    pub fn check(
+        &self,
+        account: Address,
+        agent: Address,
+        now: Timestamp,
+        seen_until: Option<Timestamp>,
+    ) -> Result<Option<Timestamp>, NotReady> {
+        let expired = |until: Option<Timestamp>| until.filter(|until| *until <= now);
+        let Some(listed) = &self.listed else {
+            return Err(if self.role == Some(Role::Agent { user: account }) {
+                NotReady::AgentNameWrong { agent, name: None }
+            } else if let Some(since) = expired(seen_until) {
+                NotReady::AgentExpired { agent, since }
+            } else {
+                NotReady::AgentNotApproved(agent)
+            });
+        };
+        if listed.name != AGENT_NAME {
+            let name = Some(listed.name.clone());
+            return Err(NotReady::AgentNameWrong { agent, name });
+        }
+        match expired(listed.valid_until) {
+            Some(since) => Err(NotReady::AgentExpired { agent, since }),
+            None => Ok(listed.valid_until),
+        }
+    }
+}
+
 /// What the start of a deployment needs from Hyperliquid.
 pub struct Facts {
     snapshot: Snapshot,
     markets: Vec<Market>,
-    role: Role,
     mode: FundsMode,
     spot_usdc: Decimal,
 }
@@ -106,7 +202,6 @@ impl Facts {
     pub async fn read(exchange: &impl Exchange) -> Result<Self, ReadError> {
         Ok(Self {
             markets: exchange.markets().await?,
-            role: exchange.agent_role().await?,
             mode: exchange.funds_mode().await?,
             spot_usdc: exchange.spot_usdc().await?,
             // Last, because it is what changes most.
@@ -115,16 +210,8 @@ impl Facts {
     }
 
     /// Whether `new` can start, and the markets it gets.
-    pub fn check(
-        &self,
-        new: &NewDeployment,
-        account: Address,
-        agent: Address,
-    ) -> Result<Vec<MarketInfo>, NotReady> {
+    pub fn check(&self, new: &NewDeployment) -> Result<Vec<MarketInfo>, NotReady> {
         supported(new)?;
-        if self.role != (Role::Agent { user: account }) {
-            return Err(NotReady::AgentNotApproved(agent));
-        }
         let mut infos = Vec::new();
         for name in &new.envelope.markets {
             let market = self

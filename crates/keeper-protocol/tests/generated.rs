@@ -41,6 +41,7 @@ fn generated_code_is_up_to_date() {
         .include_file("mod.rs")
         // Hold a secret; src/lib.rs implements `Debug` without it.
         .skip_debug([
+            ".sigla.keeper.local.v1.InviteOpened",
             ".sigla.keeper.pairing.v1.PairingInvite",
             ".sigla.keeper.relay.v1.TicketIssued",
         ])

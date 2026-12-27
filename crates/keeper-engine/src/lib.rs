@@ -43,5 +43,5 @@ pub use ledger::{
 };
 pub use package::{Hash, Package, PackageError};
 pub use store::{
-    DeviceKey, Installation, LogEntry, MAX_UNSYNCED_MS, Outcome, Status, Store, StoreError,
+    DeviceKey, Installation, LogEntry, MAX_UNSYNCED_MS, Outcome, Phone, Status, Store, StoreError,
 };

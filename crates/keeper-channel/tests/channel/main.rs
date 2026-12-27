@@ -1,5 +1,6 @@
 //! Keeper as a device sees it, through a relay on this machine.
 
+mod pairing;
 mod support;
 
 use std::os::unix::fs::PermissionsExt;
@@ -249,7 +250,7 @@ async fn a_device_with_an_earlier_channel_key_gets_the_current_certificate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_a_link_no_device_gets_through() {
+async fn a_link_that_was_revoked_is_not_used_again() {
     let feed = StatusFeed::new(StatusSnapshot::default());
     let (relay, keeper, mut phone) = stage(&feed).await;
     assert_eq!(relay.keepers_link(), Some(LINK));
@@ -260,8 +261,6 @@ async fn without_a_link_no_device_gets_through() {
     })
     .await;
     assert!(keeper.has_said("ended the link"));
-    let refused = phone.connect(&relay.url).await;
-    assert!(matches!(refused, Err(ConnectError::Refused)));
 
     // One that was revoked while Keeper was off.
     drop(keeper);
@@ -271,6 +270,10 @@ async fn without_a_link_no_device_gets_through() {
     })
     .await;
     assert!(keeper.has_said("ended the link"));
+    // Nobody is pinned who could make another, so the relay lets nobody through.
+    let mut phone = Device::new(PHONE, &keeper.id);
+    let refused = phone.connect(&relay.url).await;
+    assert!(matches!(refused, Err(ConnectError::Refused)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -360,12 +363,13 @@ async fn the_command_line_reads_the_same_status() {
     assert!(matches!(nobody, Err(LocalError::NotRunning(_))));
 
     let mut trading = Trading::start();
+    let (_relay, keeper, _) = stage(&trading.feed).await;
     // What a run that was killed leaves behind.
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     let socket = Socket::bind(&path).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    let serving = tokio::spawn(socket.serve(trading.feed.clone()));
+    let serving = tokio::spawn(socket.serve(trading.feed.clone(), keeper.access.clone()));
     for _ in 0..2 {
         trading.minute();
         let status = local::read_status(&path).await.unwrap();
@@ -381,7 +385,7 @@ async fn the_command_line_reads_the_same_status() {
 /// device that all other tests rely on.
 #[test]
 fn the_device_does_what_the_vectors_say() {
-    let file = include_str!("../../../protocol/vectors/status-subscription.json");
+    let file = include_str!("../../../../protocol/vectors/status-subscription.json");
     let file: serde_json::Value = serde_json::from_str(file).unwrap();
     let bytes = |name: &serde_json::Value| {
         let mut messages = file["messages"].as_array().unwrap().iter();

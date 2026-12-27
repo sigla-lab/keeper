@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+// What only the command line on Keeper's own machine can ask, through a socket
+// that only the user who runs Keeper can open. It never passes through the relay,
+// and no device can open these streams.
+package sigla.keeper.local.v1;
+
+// Command line to Keeper, on a stream opened with the metadata
+// `sigla.keeper.local.pairing.v1`: one `open`, then one `answer` once a phone has
+// claimed the code. Closing the stream withdraws the code.
+message PairingCommand {
+  uint32 protocol_version = 1;
+  oneof command {
+    OpenInvite open = 2;
+    AnswerPairing answer = 3;
+  }
+}
+
+// Asks for a new pairing code. It replaces the one that is on another screen.
+message OpenInvite {}
+
+// What the user said when asked whether both numbers are the same.
+message AnswerPairing {
+  bool confirmed = 1;
+}
+
+// Keeper to command line, on the same stream: `opened`, `claimed`, `ended`. Any of
+// the first two may be missing.
+message PairingEvent {
+  uint32 protocol_version = 1;
+  oneof event {
+    InviteOpened opened = 2;
+    PairingClaimed claimed = 3;
+    PairingEnded ended = 4;
+  }
+}
+
+// Show this to the user and to nobody else. It contains the invite secret.
+message InviteOpened {
+  // The "code text" of protocol/pairing.md.
+  string code_text = 1;
+  // How long a phone can claim it, counted from now.
+  uint32 claim_within_ms = 2;
+}
+
+// A phone has claimed the code. The user has to compare the number.
+message PairingClaimed {
+  // What the phone calls itself. Printable ASCII only.
+  string device_label = 1;
+  // Six digits.
+  string verification_code = 2;
+  // How long Keeper waits for the answer, counted from now.
+  uint32 confirm_within_ms = 3;
+}
+
+message PairingEnded {
+  PairingOutcome outcome = 1;
+}
+
+enum PairingOutcome {
+  PAIRING_OUTCOME_UNSPECIFIED = 0;
+  // The phone is pinned.
+  PAIRING_OUTCOME_PAIRED = 1;
+  // No phone claimed the code in time, or the one that did has not come back.
+  PAIRING_OUTCOME_EXPIRED = 2;
+  // The user said no, or did not answer in time.
+  PAIRING_OUTCOME_DECLINED = 3;
+  // Another code was opened after this one.
+  PAIRING_OUTCOME_REPLACED = 4;
+  // This Keeper has been paired before. Only a reset makes a new pairing possible.
+  PAIRING_OUTCOME_ALREADY_PAIRED = 5;
+  // The program that runs is of another version than the command line.
+  PAIRING_OUTCOME_UNSUPPORTED_VERSION = 6;
+  // Keeper could not make a code. Its log says why.
+  PAIRING_OUTCOME_FAILED = 7;
+}

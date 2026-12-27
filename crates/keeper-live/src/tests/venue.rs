@@ -12,13 +12,14 @@ use keeper_hyperliquid::{
     Action, Address, Cloid, ExchangeError, HexBytes, Network, OrderType, Status, Tif,
 };
 use keeper_hyperliquid_client::{
-    AccountState, Event, FeedConfig, Fill, FundsMode, Leverage, Market, OpenOrder, OrderState,
-    OrderUpdate, Position, ReadError, Role, SendError, ServerTime,
+    AccountState, Event, FeedConfig, Fill, FundsMode, Leverage, Market, NamedAgent, OpenOrder,
+    OrderState, OrderUpdate, Position, ReadError, Role, SendError, ServerTime,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep};
 
 use crate::exchange::{Events, Exchange};
+use crate::start::AGENT_NAME;
 
 pub const T0: Timestamp = 1_800_000_000_000;
 pub const ACCOUNT: Address = HexBytes([0xaa; 20]);
@@ -52,6 +53,7 @@ pub struct Venue {
     pub spot: Decimal,
     pub mode: FundsMode,
     pub role: Role,
+    pub agents: Vec<NamedAgent>,
     pub approved_fee: u32,
     pub orders: Vec<Order>,
     /// Every action that arrived, whatever came of it.
@@ -89,6 +91,11 @@ impl Fake {
             spot: Decimal::ZERO,
             mode: FundsMode::Separate,
             role: Role::Agent { user: ACCOUNT },
+            agents: vec![NamedAgent {
+                name: AGENT_NAME.into(),
+                address: AGENT,
+                valid_until: Some(T0 + 86_400_000),
+            }],
             approved_fee: 50,
             orders: Vec::new(),
             arrived: Vec::new(),
@@ -441,6 +448,10 @@ impl Exchange for Fake {
 
     async fn agent_role(&self) -> Result<Role, ReadError> {
         self.read(|venue| venue.role.clone())
+    }
+
+    async fn named_agents(&self) -> Result<Vec<NamedAgent>, ReadError> {
+        self.read(|venue| venue.agents.clone())
     }
 
     async fn markets(&self) -> Result<Vec<Market>, ReadError> {

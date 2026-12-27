@@ -67,9 +67,10 @@ over `context ‖ 0x00 ‖ message`. Signatures use the same shape; see
 - **P** makes sure biometrics are enrolled and creates both keys if they do not
   exist. Without enrolled biometrics it cannot hold a command key, so it stops
   here and says so.
-- **K** refuses to start pairing if any phone is already pinned. The local command
-  line is trusted only until then. Afterwards the way back is a reset, which
-  destroys the agent key, **the identity key**, the channel key and all pins.
+- **K** refuses to start pairing if it was ever paired, even if the phone has been
+  removed since. The local command line is trusted only until then. Afterwards the
+  way back is a reset, which destroys the agent key, **the identity key**, the
+  channel key and all pins.
 
 ### 1. K opens an invite
 
@@ -81,8 +82,12 @@ over `context ‖ 0x00 ‖ message`. Signatures use the same shape; see
    monotonic clock.
 3. K connects to R (ticket signed by the identity key, link generation 0), sends
    its channel key certificate in `KeeperHello`, and sends `OpenPairing` for ten
-   minutes. It sends `ClosePairing` as soon as the invite ends.
-4. K shows the QR code. If it cannot be scanned, the code text can be copied to
+   minutes, again after every reconnect. It sends `ClosePairing` as soon as the
+   invite has ended and the last answer is out: the relay forwards nothing to an
+   unlinked phone after that.
+4. K ends the invite when the command line that shows it goes away: nobody could
+   confirm any more.
+5. K shows the QR code. If it cannot be scanned, the code text can be copied to
    the phone by hand or clipboard.
 
 ### 2. P scans
@@ -163,12 +168,16 @@ In this order, stopping at the first failure:
 | 4 | Invite id and K's identity key are this invite's | `INVALID_CLAIMS` |
 | 5 | `device_channel_public_key` equals the key the channel authenticated | `INVALID_CLAIMS` |
 | 6 | The command key signature is valid over the received claims bytes | `INVALID_CLAIMS` |
-| 7 | The network is K's | `NETWORK_MISMATCH` |
+| 7 | The network and the account are the ones K was set up for | `NETWORK_MISMATCH`, `ACCOUNT_MISMATCH` |
 | 8 | The invite is not claimed by other claims bytes | `INVITE_USED` |
 | 9 | The invite is claimed by exactly these claims bytes, or its five minutes are not over | `INVITE_EXPIRED` |
 
 Nothing is parsed before check 2 except the outer `PairingRequest`. A failed proof
 does not use up the invite: a stranger could otherwise cancel every attempt.
+
+A device that was pinned after its channel had opened is treated as pinned; see
+[If the answer gets lost](#if-the-answer-gets-lost). It must not get a rejection,
+because it would then forget a Keeper that has pinned it.
 
 The first request to pass all checks **claims** the invite. From now on no other
 claims are accepted for it, whatever happens next. The same request may arrive
@@ -202,8 +211,9 @@ the old one, and does not start the confirmation over.
    same request comes back.
 2. K writes in one transaction: the device channel key, the command key, the
    master address and network, SHA-256 of the claims, the receipt, the link
-   generation, and the paired state. **This is the moment K pins P.** The secret
-   is erased.
+   generation, and the paired state. **This is the moment K pins P.** The
+   secret is erased, at the latest seconds later with the last `Untrusted` session.
+   While K writes, nobody can say whether P is pinned, so K rejects nothing.
 3. K sends `ClosePairing` to R, and to P `PairingAccepted` with the signed receipt
    and a signed attestation of its agent address.
 
@@ -244,9 +254,9 @@ If P loses the pending record after K pinned it, K has to be reset.
 
 Pins and link are independent. When the relay ends the link, K's stored generation
 is refused. K then connects with generation 0, sends `OpenPairing` without an
-invite, so that unknown devices are rejected, and sends `EstablishLink` for the
-first pinned phone that connects. A reset sends `RevokeLink` first if the relay
-can be reached.
+invite, so that unknown devices are rejected, repeats it before it runs out, and
+sends `EstablishLink` for the first pinned phone that connects. A reset sends
+`RevokeLink` first if the relay can be reached.
 
 ## The four cases
 

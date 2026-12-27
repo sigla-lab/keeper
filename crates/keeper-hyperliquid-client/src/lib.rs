@@ -41,7 +41,7 @@ mod stand_in;
 mod transport;
 
 pub use account::{
-    AccountState, FundsMode, Leverage, Market, OpenOrder, OrderState, Position, Role,
+    AccountState, FundsMode, Leverage, Market, NamedAgent, OpenOrder, OrderState, Position, Role,
 };
 pub use client::{Client, Config, ReadError, SendError, ServerTime, Turn};
 pub use event::{Event, Fill, History, OrderUpdate};

@@ -22,9 +22,9 @@ use keeper_protocol::sigla::keeper::identity::v1::SignedChannelKeyCertificate;
 use keeper_protocol::sigla::keeper::relay::v1::{
     CarrierClosed, CarrierOpened, ClientFrame, ClientRefusalReason, ClientRefused, ClientToRelay,
     IssueTicketRequest, IssueTicketResponse, KeeperFrame, KeeperStatus, KeeperToRelay,
-    KeeperWelcome, LinkRevoked, RelayHeartbeat, RelayToClient, RelayToKeeper, TicketClaims,
-    TicketIssued, TicketRefusalReason, TicketRefused, client_to_relay, issue_ticket_response,
-    keeper_to_relay, relay_to_client, relay_to_keeper,
+    KeeperWelcome, LinkEstablished, LinkRefusalReason, LinkRefused, LinkRevoked, RelayHeartbeat,
+    RelayToClient, RelayToKeeper, TicketClaims, TicketIssued, TicketRefusalReason, TicketRefused,
+    client_to_relay, issue_ticket_response, keeper_to_relay, relay_to_client, relay_to_keeper,
 };
 use keeper_protocol::{PROTOCOL_VERSION, context, signing_input};
 use tokio::net::TcpListener;
@@ -44,6 +44,14 @@ pub enum Tamper {
     ToDevice,
 }
 
+/// What the relay does when Keeper wants a link.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Linking {
+    #[default]
+    Works,
+    Refused,
+}
+
 /// To one end: a message, or the code to hang up with.
 enum Down {
     Message(Vec<u8>),
@@ -56,7 +64,17 @@ struct KeeperLine {
     line: Line,
     number: u64,
     generation: u64,
+    /// Whether clients get in without a link.
+    is_window_open: bool,
     certificate: Option<SignedChannelKeyCertificate>,
+}
+
+struct Client {
+    line: Line,
+    /// 0 before the first frame.
+    carrier: u64,
+    /// The link it came in with, or 0 if the window was open.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -64,11 +82,15 @@ struct State {
     connections: u64,
     keeper_id: String,
     keeper: Option<KeeperLine>,
-    /// By the number of the connection. The carrier is 0 before the first frame.
-    clients: BTreeMap<u64, (Line, u64)>,
+    /// By the number of the connection.
+    clients: BTreeMap<u64, Client>,
     last_carrier: u64,
     /// The link to `ACCOUNT`, or 0.
     link: u64,
+    last_link: u64,
+    linking: Linking,
+    /// Windows that Keeper has opened and closed.
+    windows: Vec<bool>,
     nonces: BTreeSet<Vec<u8>>,
     /// The secret of the one that is valid, and its link.
     ticket: Option<(String, u64)>,
@@ -92,6 +114,7 @@ impl Relay {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(State {
             link,
+            last_link: link,
             ..State::default()
         }));
         let shared = state.clone();
@@ -140,6 +163,19 @@ impl Relay {
         self.state().closed_by_keeper.len()
     }
 
+    pub fn link(&self) -> u64 {
+        self.state().link
+    }
+
+    pub fn set_linking(&self, linking: Linking) {
+        self.state().linking = linking;
+    }
+
+    pub fn is_window_open(&self) -> bool {
+        let state = self.state();
+        state.keeper.as_ref().is_some_and(|k| k.is_window_open)
+    }
+
     pub fn tamper(&self, tamper: Option<Tamper>) {
         self.state().tamper = tamper;
     }
@@ -163,10 +199,10 @@ impl Relay {
 
     pub fn cut_clients(&self) {
         let mut state = self.state();
-        for (_, (line, carrier)) in std::mem::take(&mut state.clients) {
-            let _ = line.send(Down::Close(1012));
+        for client in std::mem::take(&mut state.clients).into_values() {
+            let _ = client.line.send(Down::Close(1012));
             state.to_keeper(relay_to_keeper::Message::CarrierClosed(CarrierClosed {
-                carrier_id: carrier,
+                carrier_id: client.carrier,
             }));
         }
     }
@@ -199,8 +235,8 @@ impl State {
     }
 
     fn drop_clients(&mut self) {
-        for (line, _) in std::mem::take(&mut self.clients).into_values() {
-            let _ = line.send(Down::Close(4410));
+        for client in std::mem::take(&mut self.clients).into_values() {
+            let _ = client.line.send(Down::Close(4410));
         }
     }
 
@@ -243,26 +279,77 @@ impl State {
                 if self.tamper == Some(Tamper::ToDevice) {
                     *frame.payload.last_mut().unwrap() ^= 1;
                 }
+                let is_window_open = keeper.is_window_open;
                 let mut clients = self.clients.values();
-                if let Some((line, _)) = clients.find(|(_, id)| *id == frame.carrier_id) {
+                if let Some(client) = clients.find(|c| c.carrier == frame.carrier_id)
+                    // The real one looks at every frame.
+                    && (is_window_open || client.generation != 0)
+                {
                     let payload = frame.payload;
                     let message = relay_to_client::Message::Frame(ClientFrame { payload });
-                    let _ = line.send(Down::Message(for_client(message)));
+                    let _ = client.line.send(Down::Message(for_client(message)));
                 }
                 true
             }
             keeper_to_relay::Message::CloseCarrier(close) => {
                 self.closed_by_keeper.push(close.carrier_id);
                 let mut clients = self.clients.iter();
-                let found = clients.find(|(_, (_, id))| *id == close.carrier_id);
+                let found = clients.find(|(_, client)| client.carrier == close.carrier_id);
                 if let Some(number) = found.map(|(number, _)| *number) {
-                    let (line, _) = self.clients.remove(&number).unwrap();
-                    let _ = line.send(Down::Close(1000));
+                    let client = self.clients.remove(&number).unwrap();
+                    let _ = client.line.send(Down::Close(1000));
                 }
+                true
+            }
+            keeper_to_relay::Message::OpenPairing(open) => {
+                assert!((1..=600_000).contains(&open.open_for_ms));
+                keeper.is_window_open = true;
+                self.windows.push(true);
+                true
+            }
+            keeper_to_relay::Message::ClosePairing(_) => {
+                keeper.is_window_open = false;
+                self.windows.push(false);
+                self.clients.retain(|_, client| {
+                    if client.generation == 0 {
+                        let _ = client.line.send(Down::Close(4401));
+                    }
+                    client.generation != 0
+                });
+                true
+            }
+            keeper_to_relay::Message::EstablishLink(establish) => {
+                self.establish_link(establish.carrier_id);
                 true
             }
             other => panic!("Keeper has no reason to send {other:?}"),
         }
+    }
+
+    fn establish_link(&mut self, carrier_id: u64) {
+        let is_there = self.clients.values().any(|c| c.carrier == carrier_id);
+        if !is_there {
+            let closed = CarrierClosed { carrier_id };
+            return self.to_keeper(relay_to_keeper::Message::CarrierClosed(closed));
+        }
+        if self.linking == Linking::Refused {
+            return self.to_keeper(relay_to_keeper::Message::LinkRefused(LinkRefused {
+                carrier_id,
+                reason: LinkRefusalReason::Unavailable.into(),
+            }));
+        }
+        assert_eq!(self.link, 0, "Keeper has a link already");
+        self.last_link += 1;
+        let generation = self.last_link;
+        self.link = generation;
+        self.keeper.as_mut().unwrap().generation = generation;
+        for client in self.clients.values_mut() {
+            client.generation = generation;
+        }
+        self.to_keeper(relay_to_keeper::Message::LinkEstablished(LinkEstablished {
+            carrier_id,
+            generation,
+        }));
     }
 
     fn hear_client(&mut self, number: u64, bytes: &[u8]) {
@@ -271,15 +358,15 @@ impl State {
         let Some(client_to_relay::Message::Frame(mut frame)) = envelope.message else {
             return;
         };
-        let Some((_, carrier)) = self.clients.get_mut(&number) else {
+        let Some(client) = self.clients.get_mut(&number) else {
             return;
         };
-        let is_new = *carrier == 0;
+        let is_new = client.carrier == 0;
         if is_new {
             self.last_carrier += 1;
-            *carrier = self.last_carrier;
+            client.carrier = self.last_carrier;
         }
-        let carrier_id = *carrier;
+        let carrier_id = client.carrier;
         if is_new {
             let opened = CarrierOpened { carrier_id };
             self.to_keeper(relay_to_keeper::Message::CarrierOpened(opened));
@@ -374,6 +461,7 @@ async fn answer(
                 line,
                 number,
                 generation,
+                is_window_open: false,
                 certificate: None,
             };
             if let Some(previous) = state.keeper.replace(keeper) {
@@ -386,7 +474,9 @@ async fn answer(
                 return status(StatusCode::UNAUTHORIZED);
             }
             let generation = state.keeper.as_ref().map(|keeper| keeper.generation);
-            if state.link == 0 || generation.is_some_and(|generation| generation != state.link) {
+            let is_linked = state.link != 0 && generation.is_none_or(|g| g == state.link);
+            let is_window_open = state.keeper.as_ref().is_some_and(|k| k.is_window_open);
+            if !is_linked && !is_window_open {
                 let refused = relay_to_client::Message::Refused(ClientRefused {
                     reason: ClientRefusalReason::NotLinked.into(),
                     ..ClientRefused::default()
@@ -396,7 +486,12 @@ async fn answer(
             } else {
                 let status = for_client(state.status());
                 line.send(Down::Message(status)).unwrap();
-                state.clients.insert(number, (line, 0));
+                let client = Client {
+                    line,
+                    carrier: 0,
+                    generation: if is_linked { state.link } else { 0 },
+                };
+                state.clients.insert(number, client);
             }
         }
     }
@@ -457,9 +552,10 @@ async fn run(
                             if state.keeper.take_if(|keeper| keeper.number == number).is_some() {
                                 state.drop_clients();
                             }
-                        } else if let Some((_, carrier_id)) = state.clients.remove(&number)
-                            && carrier_id != 0
+                        } else if let Some(client) = state.clients.remove(&number)
+                            && client.carrier != 0
                         {
+                            let carrier_id = client.carrier;
                             let closed = CarrierClosed { carrier_id };
                             state.to_keeper(relay_to_keeper::Message::CarrierClosed(closed));
                         }

@@ -163,6 +163,8 @@ pub enum PairingRejectionReason {
     TemporaryFailure = 8,
     /// This phone is pinned already, by a request with other claims.
     AlreadyPaired = 9,
+    /// Keeper was set up for another Hyperliquid account.
+    AccountMismatch = 10,
 }
 impl PairingRejectionReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -181,6 +183,7 @@ impl PairingRejectionReason {
             Self::Declined => "PAIRING_REJECTION_REASON_DECLINED",
             Self::TemporaryFailure => "PAIRING_REJECTION_REASON_TEMPORARY_FAILURE",
             Self::AlreadyPaired => "PAIRING_REJECTION_REASON_ALREADY_PAIRED",
+            Self::AccountMismatch => "PAIRING_REJECTION_REASON_ACCOUNT_MISMATCH",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -198,6 +201,7 @@ impl PairingRejectionReason {
             "PAIRING_REJECTION_REASON_DECLINED" => Some(Self::Declined),
             "PAIRING_REJECTION_REASON_TEMPORARY_FAILURE" => Some(Self::TemporaryFailure),
             "PAIRING_REJECTION_REASON_ALREADY_PAIRED" => Some(Self::AlreadyPaired),
+            "PAIRING_REJECTION_REASON_ACCOUNT_MISMATCH" => Some(Self::AccountMismatch),
             _ => None,
         }
     }

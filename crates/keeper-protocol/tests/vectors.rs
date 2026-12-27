@@ -8,8 +8,8 @@ use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use hmac::{Hmac, KeyInit, Mac};
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::{
-    command::v1 as command, identity::v1 as identity, pairing::v1 as pairing, relay::v1 as relay,
-    status::v1 as status,
+    command::v1 as command, identity::v1 as identity, local::v1 as local, pairing::v1 as pairing,
+    relay::v1 as relay, status::v1 as status,
 };
 use keeper_protocol::{PROTOCOL_VERSION, context, signing_input};
 use prost_reflect::{DescriptorPool, DynamicMessage, SerializeOptions};
@@ -63,7 +63,7 @@ fn hex(text: &str) -> Vec<u8> {
 
 fn pool() -> DescriptorPool {
     let root = protocol_dir().join("proto");
-    let files = ["command", "identity", "pairing", "relay", "status"]
+    let files = ["command", "identity", "local", "pairing", "relay", "status"]
         .map(|area| root.join(format!("sigla/keeper/{area}/v1/{area}.proto")));
     DescriptorPool::from_file_descriptor_set(protox::compile(files, [root]).unwrap()).unwrap()
 }
@@ -86,6 +86,8 @@ fn reencode(message_type: &str, bytes: &[u8]) -> Vec<u8> {
         "identity.v1.SignedChannelKeyCertificate" => {
             through::<identity::SignedChannelKeyCertificate>(bytes)
         }
+        "local.v1.PairingCommand" => through::<local::PairingCommand>(bytes),
+        "local.v1.PairingEvent" => through::<local::PairingEvent>(bytes),
         "pairing.v1.PairingInvite" => through::<pairing::PairingInvite>(bytes),
         "pairing.v1.PairingClaims" => through::<pairing::PairingClaims>(bytes),
         "pairing.v1.PairingRequest" => through::<pairing::PairingRequest>(bytes),
@@ -199,6 +201,11 @@ fn command_messages() {
 #[test]
 fn identity_messages() {
     check_messages("identity");
+}
+
+#[test]
+fn local_messages() {
+    check_messages("local");
 }
 
 #[test]

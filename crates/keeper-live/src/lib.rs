@@ -28,4 +28,4 @@ pub use action::OPENING_LIFETIME_MS;
 pub use clock::MAX_SKEW_MS;
 pub use exchange::{Events, Exchange, Hyperliquid};
 pub use live::{Live, LiveError, Observer, Report};
-pub use start::{NewDeployment, NotReady};
+pub use start::{AGENT_NAME, NewDeployment, NotReady};

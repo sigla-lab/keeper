@@ -142,6 +142,17 @@
         }
       },
       "encoded": "080122020803"
+    },
+    {
+      "name": "response-account-mismatch",
+      "type": "sigla.keeper.pairing.v1.PairingResponse",
+      "json": {
+        "protocolVersion": 1,
+        "rejected": {
+          "reason": "PAIRING_REJECTION_REASON_ACCOUNT_MISMATCH"
+        }
+      },
+      "encoded": "08012202080a"
     }
   ],
   "signatures": [

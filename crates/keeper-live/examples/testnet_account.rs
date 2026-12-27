@@ -25,6 +25,7 @@ use keeper_hyperliquid::{
     WireDecimal,
 };
 use keeper_hyperliquid_client::{Client, Config, Event, FeedConfig, Market, SendError};
+use keeper_live::AGENT_NAME;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::{
     error::Error,
@@ -36,8 +37,6 @@ use std::{
 use tokio::time::sleep;
 
 const NETWORK: Network = Network::Testnet;
-/// The name of Keeper's agent.
-const AGENT_NAME: &str = "sigla-keeperd";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 

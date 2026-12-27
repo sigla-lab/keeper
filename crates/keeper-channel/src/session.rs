@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use keeper_engine::DeviceKey;
 use keeper_protocol::PROTOCOL_VERSION;
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::status::v1::{
@@ -12,14 +13,17 @@ use tokio::select;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::access::Access;
 use crate::feed::StatusFeed;
+use crate::local::{self, LOCAL_PAIRING_STREAM};
+use crate::pairing::{self, PAIRING_STREAM};
 
 /// The metadata of a stream that follows the status.
 pub const STATUS_STREAM: &[u8] = b"sigla.keeper.status.v1";
 
 /// Longer than any request there is.
 const MAX_REQUEST: usize = 1_024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn options() -> SessionOptions {
     SessionOptions {
@@ -28,22 +32,46 @@ pub fn options() -> SessionOptions {
     }
 }
 
-/// Serves a device until its session ends, and tells why it did. Whether it may be
-/// here has been decided before.
-pub async fn serve(session: &MuxSession, feed: &StatusFeed) -> MuxError {
+/// Who is at the other end. That has been decided before.
+#[derive(Clone)]
+pub enum Peer {
+    /// A device that is pinned.
+    Device(DeviceKey),
+    /// The command line of this machine.
+    Local,
+}
+
+/// Serves somebody until the session ends, and tells why it did.
+pub async fn serve(
+    session: &MuxSession,
+    peer: &Peer,
+    feed: &StatusFeed,
+    access: &Access,
+) -> MuxError {
     // Dropped with this, and then they stop.
     let mut streams = JoinSet::new();
     loop {
         select! {
             stream = session.accept_stream() => match stream {
-                Some(stream) if stream.options().metadata == STATUS_STREAM => {
-                    let feed = feed.clone();
+                Some(stream) => {
+                    let (peer, feed, access) = (peer.clone(), feed.clone(), access.clone());
                     streams.spawn(async move {
-                        // It fails when the device is gone.
-                        let _ = follow_status(&stream, &feed).await;
+                        // It fails when the other end is gone.
+                        let _ = match (&*stream.options().metadata, peer) {
+                            (STATUS_STREAM, _) => follow_status(&stream, &feed).await,
+                            (PAIRING_STREAM, Peer::Device(device)) => {
+                                pairing::serve_again(&stream, &access, &device).await
+                            }
+                            (LOCAL_PAIRING_STREAM, Peer::Local) => {
+                                local::serve_pairing(&stream, &access).await
+                            }
+                            _ => {
+                                stream.reset();
+                                Ok(())
+                            }
+                        };
                     });
                 }
-                Some(unknown) => unknown.reset(),
                 None => return session.closed().await,
             },
             Some(_) = streams.join_next() => {}

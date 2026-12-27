@@ -2,7 +2,7 @@
 
 use keeper_events::Timestamp;
 use keeper_hyperliquid::{Address, HexBytes, Network};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned, de::Error};
 
 use super::{Result, Store, from_json, to_json};
@@ -10,6 +10,8 @@ use super::{Result, Store, from_json, to_json};
 const INSTALLATION: &str = "installation";
 const HEARD_UNTIL: &str = "heard-until";
 const LINK_GENERATION: &str = "link-generation";
+pub(super) const PAIRED_AT: &str = "paired-at";
+const AGENT_VALID_UNTIL: &str = "agent-valid-until";
 
 /// Whom this Keeper trades for. Everything else in the store belongs to that
 /// account, so this is written once and never changed.
@@ -85,11 +87,7 @@ impl Store {
     pub(crate) fn set_heard_until(&mut self, now: Timestamp, time: Timestamp) -> Result<()> {
         let json = to_json(&time)?;
         self.commit(now, false, |transaction| {
-            transaction.execute(
-                "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
-                params![HEARD_UNTIL, json],
-            )?;
-            Ok(())
+            put(transaction, HEARD_UNTIL, &json)
         })
     }
 
@@ -100,13 +98,28 @@ impl Store {
     }
 
     pub fn set_link_generation(&mut self, now: Timestamp, generation: u64) -> Result<()> {
-        let json = to_json(&generation)?;
         self.commit(now, true, |transaction| {
-            transaction.execute(
-                "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
-                params![LINK_GENERATION, json],
-            )?;
-            Ok(())
+            put_link_generation(transaction, generation)
+        })
+    }
+
+    /// When the first phone was paired. Removing that phone does not change this:
+    /// from here on, the command line of this machine may no longer loosen anything,
+    /// and there is no second first phone.
+    pub fn paired_at(&self) -> Result<Option<Timestamp>> {
+        self.setting(PAIRED_AT)
+    }
+
+    /// Until when the account has approved the agent, by what Hyperliquid said last.
+    /// It forgets an approval some time after it has expired.
+    pub fn agent_valid_until(&self) -> Result<Option<Timestamp>> {
+        self.setting(AGENT_VALID_UNTIL)
+    }
+
+    pub(crate) fn set_agent_valid_until(&mut self, now: Timestamp, time: Timestamp) -> Result<()> {
+        let json = to_json(&time)?;
+        self.commit(now, false, |transaction| {
+            put(transaction, AGENT_VALID_UNTIL, &json)
         })
     }
 
@@ -118,6 +131,18 @@ impl Store {
             .map(|json| from_json(&json))
             .transpose()
     }
+}
+
+pub(super) fn put_link_generation(transaction: &Transaction, generation: u64) -> Result<()> {
+    put(transaction, LINK_GENERATION, &to_json(&generation)?)
+}
+
+pub(super) fn put(transaction: &Transaction, name: &str, json: &str) -> Result<()> {
+    transaction.execute(
+        "INSERT OR REPLACE INTO settings VALUES (?1, ?2)",
+        params![name, json],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

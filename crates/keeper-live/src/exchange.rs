@@ -5,8 +5,8 @@ use keeper_agent_key::AgentSigner;
 use keeper_events::Timestamp;
 use keeper_hyperliquid::{Action, Address, Cloid, L1Request, Network, OidOrCloid, Status};
 use keeper_hyperliquid_client::{
-    AccountState, Client, Event, Feed, FeedConfig, FundsMode, Leverage, Market, OpenOrder,
-    OrderState, ReadError, Role, SendError, ServerTime,
+    AccountState, Client, Event, Feed, FeedConfig, FundsMode, Leverage, Market, NamedAgent,
+    OpenOrder, OrderState, ReadError, Role, SendError, ServerTime,
 };
 
 type Read<T> = Result<T, ReadError>;
@@ -41,6 +41,8 @@ pub trait Exchange: 'static {
     async fn max_builder_fee(&self, builder: Address) -> Read<u32>;
     /// What Hyperliquid takes the agent for.
     async fn agent_role(&self) -> Read<Role>;
+    /// The agents that the account has approved under a name.
+    async fn named_agents(&self) -> Read<Vec<NamedAgent>>;
     async fn markets(&self) -> Read<Vec<Market>>;
     /// The account it is about.
     fn account(&self) -> Address;
@@ -149,6 +151,10 @@ impl Exchange for Hyperliquid {
 
     async fn agent_role(&self) -> Read<Role> {
         self.client.role(self.agent.address()).await
+    }
+
+    async fn named_agents(&self) -> Read<Vec<NamedAgent>> {
+        self.client.named_agents(self.account).await
     }
 
     async fn markets(&self) -> Read<Vec<Market>> {

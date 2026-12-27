@@ -2,6 +2,7 @@
 
 mod daemon;
 mod envelope;
+mod pair;
 mod replay;
 mod status;
 mod time;
@@ -24,6 +25,7 @@ enum Command {
     Init(daemon::Init),
     Run(daemon::Run),
     Start(daemon::Start),
+    Pair(pair::Arguments),
     Status(status::Arguments),
     CheckKeyLeaks(daemon::CheckKeyLeaks),
     Replay(replay::Arguments),
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         Command::Init(arguments) => arguments.run(),
         Command::Run(arguments) => arguments.run(),
         Command::Start(arguments) => arguments.run(),
+        Command::Pair(arguments) => arguments.run(),
         Command::Status(arguments) => arguments.run(),
         Command::CheckKeyLeaks(arguments) => arguments.run(),
         Command::Replay(arguments) => replay::run(&arguments),

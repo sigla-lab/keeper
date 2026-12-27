@@ -18,7 +18,7 @@ use keeper_hyperliquid_client::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep};
 
-use crate::exchange::{Events, Exchange};
+use crate::exchange::{Events, Exchange, STOPPED};
 use crate::start::AGENT_NAME;
 
 pub const T0: Timestamp = 1_800_000_000_000;
@@ -62,6 +62,12 @@ pub struct Venue {
     pub sent: Vec<(Action, u64, Option<Timestamp>)>,
     /// One per action other than `noop`, in the order they are sent.
     pub faults: VecDeque<Option<Fault>>,
+    /// It refuses to cancel orders at this price.
+    pub stubborn: Option<Decimal>,
+    /// How long an action waits for its turn.
+    pub queue: Duration,
+    /// How long it takes to read who the agent is.
+    pub answers_after: Duration,
     nonces: BTreeSet<u64>,
     /// Fills and order updates, to be told again to whoever connects.
     history: Vec<(Timestamp, Event)>,
@@ -101,6 +107,9 @@ impl Fake {
             arrived: Vec::new(),
             sent: Vec::new(),
             faults: VecDeque::new(),
+            stubborn: None,
+            queue: Duration::ZERO,
+            answers_after: Duration::ZERO,
             nonces: BTreeSet::new(),
             history: Vec::new(),
             listener: None,
@@ -313,6 +322,10 @@ impl Venue {
     }
 
     fn cancel(&mut self, cloid: Cloid) -> Status {
+        let price = self.find(cloid).map(|order| order.state.limit_price);
+        if price.is_some() && price == self.stubborn {
+            return Status::Error("Too many requests".into());
+        }
         let time = self.now();
         let open = self.orders.iter_mut().find(|order| {
             order.state.update.cloid == Some(cloid)
@@ -353,7 +366,13 @@ impl Exchange for Fake {
         action: Action,
         nonce: u64,
         expires_after: Option<Timestamp>,
+        is_wanted: impl Fn() -> bool,
     ) -> Result<Vec<Status>, SendError> {
+        let queue = self.0.borrow().queue;
+        sleep(queue).await;
+        if !is_wanted() {
+            return Err(SendError::NotSent(STOPPED.into()));
+        }
         let fault = {
             let mut venue = self.0.borrow_mut();
             venue.sent.push((action.clone(), nonce, expires_after));
@@ -451,6 +470,8 @@ impl Exchange for Fake {
     }
 
     async fn named_agents(&self) -> Result<Vec<NamedAgent>, ReadError> {
+        let wait = self.0.borrow().answers_after;
+        sleep(wait).await;
         self.read(|venue| venue.agents.clone())
     }
 

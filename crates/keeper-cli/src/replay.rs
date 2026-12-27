@@ -7,8 +7,8 @@ use std::sync::Arc;
 use keeper_engine::replay::{Input, Replay};
 use keeper_engine::simulation::{Fees, SimulatedVenue, Simulation};
 use keeper_engine::{
-    Deployment, Engine, Envelope, Failure, Hash, Ledger, Limits, Outcome, Package, Step, Store,
-    Strategy, StrategyHost,
+    Deployment, Engine, Envelope, Failure, Hash, Ledger, Limits, Origin, Outcome, Package, Step,
+    Store, Strategy, StrategyHost,
 };
 use keeper_events::{EventPayload, Intent, StartCause, Timestamp};
 use serde::Serialize;
@@ -129,6 +129,7 @@ impl Runner for Simulated {
         let venue = SimulatedVenue::new(start.markets.clone(), Fees::default());
         let mut engine = Engine::open(Store::in_memory()?)?;
         let mut steps = engine.start(
+            Origin::CommandLine,
             ID,
             time,
             self.strategy.clone(),

@@ -13,9 +13,9 @@ use keeper_protocol::PROTOCOL_VERSION;
 use keeper_protocol::prost::Message as _;
 use keeper_protocol::sigla::keeper::relay::v1::{
     ClosePairing, EstablishLink, IssueTicketRequest, IssueTicketResponse, KeeperHeartbeat,
-    KeeperHello, KeeperToRelay, OpenPairing, RelayToKeeper, TicketClaims, TicketRefusalReason,
-    TicketRefused, issue_ticket_response, keeper_to_relay::Message as ToRelay,
-    relay_to_keeper::Message as FromRelay,
+    KeeperHello, KeeperToRelay, KeeperWelcome, OpenPairing, RelayToKeeper, RevokeLink,
+    TicketClaims, TicketRefusalReason, TicketRefused, issue_ticket_response,
+    keeper_to_relay::Message as ToRelay, relay_to_keeper::Message as FromRelay,
 };
 use sigla_channel::{
     CarrierParts, HandshakeError, MuxError, MuxSession, PeerAdmission, ResponderConfig,
@@ -25,13 +25,14 @@ use tokio::select;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
 
 use crate::access::Access;
 use crate::carrier::{self, Carrier};
+use crate::commands::Obey;
 use crate::credentials::{Credentials, keeper_id};
 use crate::feed::StatusFeed;
-use crate::session::{self, Peer};
+use crate::session::{self, Desk, Peer};
 use crate::transport::{Lost, Socket, Transport};
 use crate::{Report, pairing};
 
@@ -54,6 +55,8 @@ const RENEWAL_CHECK: Duration = Duration::from_secs(60);
 const WINDOW: Duration = Duration::from_secs(10 * 60);
 /// How long the relay has to make a link.
 const LINK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a reset tries to end the link before it goes on without that.
+const REVOKE_WITHIN: Duration = Duration::from_secs(20);
 
 /// As many clients as the relay lets in.
 const MAX_CARRIERS: usize = 32;
@@ -62,12 +65,16 @@ const MAX_OUTGOING: usize = 256;
 
 /// Lets devices reach this Keeper.
 pub struct Service {
+    line: Line,
+    desk: Desk,
+    log: Arc<Log>,
+}
+
+/// What it takes to connect to the relay as this Keeper.
+struct Line {
     transport: Transport,
     identity: Arc<IdentityKey>,
     credentials: Arc<Credentials>,
-    access: Access,
-    feed: StatusFeed,
-    log: Arc<Log>,
 }
 
 /// Why a connection to the relay ended.
@@ -85,33 +92,32 @@ impl From<Lost> for End {
 
 impl Service {
     /// `store` says which devices are let in, and keeps those that are paired. It may
-    /// be another one on the same file as that of the engine.
+    /// be another one on the same file as that of the engine. `obey` hands commands to
+    /// that.
     pub fn new(
         relay_url: &str,
-        identity: IdentityKey,
+        identity: Arc<IdentityKey>,
         store: Store,
         feed: StatusFeed,
+        obey: Obey,
         report: Report,
     ) -> io::Result<Self> {
-        let credentials = Credentials::new(&identity, clock::now()).map_err(io::Error::other)?;
-        let identity = Arc::new(identity);
+        let log = Arc::new(Log::new(report));
         Ok(Self {
-            transport: Transport::new(relay_url)?,
-            access: Access::new(identity.clone(), store)?,
-            identity,
-            credentials: Arc::new(credentials),
-            feed,
-            log: Arc::new(Log {
-                report,
-                last: Mutex::default(),
-            }),
+            line: Line::new(relay_url, identity.clone())?,
+            desk: Desk {
+                feed,
+                access: Access::new(identity, store, log.clone())?,
+                obey,
+            },
+            log,
         })
     }
 
-    /// Decides who is let in, also while this runs.
+    /// What devices can do here, for the [socket](crate::local::Socket) as well.
     #[must_use]
-    pub fn access(&self) -> Access {
-        self.access.clone()
+    pub fn desk(&self) -> Desk {
+        self.desk.clone()
     }
 
     /// Connects to the relay, over and over. Never fails: Keeper trades without it.
@@ -120,12 +126,12 @@ impl Service {
         loop {
             let began = Instant::now();
             match self.connect().await {
-                End::LinkRevoked if self.access.link_generation() != 0 => {
+                End::LinkRevoked if self.desk.access.link_generation() != 0 => {
                     let line = "the relay ended the link to the account; the next paired phone that \
                                 connects makes a new one";
                     self.log.line(line);
                     // From now on as a Keeper that has none.
-                    self.access.forget_link();
+                    self.desk.access.forget_link();
                     continue;
                 }
                 End::LinkRevoked => self.log.line("the relay speaks of a link there never was"),
@@ -140,21 +146,131 @@ impl Service {
     }
 
     async fn connect(&self) -> End {
-        let connected = async {
-            self.renew_credentials()?;
-            let generation = self.access.link_generation();
-            let ticket = self.ticket(generation).await?;
-            let mut socket = self.transport.websocket(CONNECT_PATH, &ticket).await?;
-            self.hello(&mut socket).await?;
-            Ok((socket, generation))
-        };
-        match connected.await {
-            Ok((socket, generation)) => match self.serve(socket, generation).await {
+        let generation = self.desk.access.link_generation();
+        match self.line.connect(generation).await {
+            Ok(socket) => match self.serve(socket, generation).await {
                 Ok(never) => match never {},
                 Err(end) => end,
             },
             Err(end) => end,
         }
+    }
+
+    /// Serves devices until the connection ends. `generation` is the link that the
+    /// relay takes the connection for.
+    async fn serve(&self, mut socket: Socket, mut generation: u64) -> Result<Infallible, End> {
+        let welcome = welcome(&mut socket).await?;
+        let keeper = keeper_id(&self.line.identity);
+        self.log
+            .line(&format!("connected to the relay as {keeper}"));
+
+        let every = Duration::from_millis(welcome.heartbeat_interval_ms.into())
+            .clamp(SHORTEST_HEARTBEAT, LONGEST_HEARTBEAT);
+        let mut heartbeat = interval(every);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut renewal = interval(RENEWAL_CHECK);
+        let mut heard = Instant::now();
+        let mut devices = Devices::new(self);
+        let mut changes = self.desk.access.changes();
+        // When to open the window again, while it is open.
+        let mut reopen: Option<Instant> = None;
+        loop {
+            // A link that was made on the connection before this one, and written down
+            // only now. The relay lets nobody through until both agree.
+            let stored = self.desk.access.link_generation();
+            if stored != 0 && stored != generation {
+                return Err(Lost("the link has changed, connecting again".into()).into());
+            }
+            let now = Instant::now();
+            match (self.desk.access.needs_window(), reopen) {
+                (true, Some(at)) if now < at => {}
+                (true, _) => {
+                    let open_for_ms = u32::try_from(WINDOW.as_millis()).unwrap_or(u32::MAX);
+                    send(
+                        &mut socket,
+                        ToRelay::OpenPairing(OpenPairing { open_for_ms }),
+                    )
+                    .await?;
+                    reopen = Some(now + WINDOW / 2);
+                }
+                (false, Some(_)) => {
+                    send(&mut socket, ToRelay::ClosePairing(ClosePairing {})).await?;
+                    reopen = None;
+                }
+                (false, None) => {}
+            }
+            select! {
+                () = changes.next() => {}
+                () = sleep_until(reopen.unwrap_or(now)), if reopen.is_some() => {}
+                message = receive(&mut socket) => {
+                    heard = Instant::now();
+                    match message? {
+                        Some(FromRelay::LinkRevoked(revoked))
+                            if revoked.generation == self.desk.access.link_generation() =>
+                        {
+                            return Err(End::LinkRevoked);
+                        }
+                        Some(message) => {
+                            if let FromRelay::LinkEstablished(link) = &message {
+                                generation = link.generation;
+                            }
+                            if let Some(answer) = devices.hear(message)? {
+                                send(&mut socket, answer).await?;
+                            }
+                        }
+                        // Something newer that may be ignored.
+                        None => {}
+                    }
+                }
+                Some(message) = devices.outgoing.recv() => {
+                    if devices.may_send(&message) {
+                        send(&mut socket, message).await?;
+                    }
+                }
+                Some((carrier_id, answer)) = devices.links.recv() => {
+                    // One that is gone gets no link.
+                    if devices.carriers.contains_key(&carrier_id) {
+                        devices.linking.insert(carrier_id, answer);
+                        let establish = ToRelay::EstablishLink(EstablishLink { carrier_id });
+                        send(&mut socket, establish).await?;
+                    }
+                }
+                Some(_) = devices.sessions.join_next() => {}
+                _ = heartbeat.tick() => {
+                    let has_live_deployment = self.desk.feed.is_trading();
+                    let beat = ToRelay::Heartbeat(KeeperHeartbeat { has_live_deployment });
+                    send(&mut socket, beat).await?;
+                }
+                _ = renewal.tick() => {
+                    if self.line.renew_credentials()? {
+                        self.line.hello(&mut socket).await?;
+                    }
+                }
+                () = sleep_until(heard + every * SILENT_HEARTBEATS) => {
+                    return Err(Lost("the relay went silent".into()).into());
+                }
+            }
+        }
+    }
+}
+
+impl Line {
+    fn new(relay_url: &str, identity: Arc<IdentityKey>) -> io::Result<Self> {
+        let credentials = Credentials::new(&identity, clock::now()).map_err(io::Error::other)?;
+        Ok(Self {
+            transport: Transport::new(relay_url)?,
+            identity,
+            credentials: Arc::new(credentials),
+        })
+    }
+
+    /// The relay answers with a welcome.
+    async fn connect(&self, link_generation: u64) -> Result<Socket, End> {
+        self.renew_credentials()?;
+        let ticket = self.ticket(link_generation).await?;
+        let mut socket = self.transport.websocket(CONNECT_PATH, &ticket).await?;
+        self.hello(&mut socket).await?;
+        Ok(socket)
     }
 
     fn renew_credentials(&self) -> Result<bool, Lost> {
@@ -201,106 +317,42 @@ impl Service {
         send(socket, hello).await
     }
 
-    /// Serves devices until the connection ends. `generation` is the link that the
-    /// relay takes the connection for.
-    async fn serve(&self, mut socket: Socket, mut generation: u64) -> Result<Infallible, End> {
-        let welcome = timeout(WELCOME_TIMEOUT, receive(&mut socket)).await;
-        let welcome = match welcome.map_err(|_| Lost("the relay says nothing".into()))?? {
-            Some(FromRelay::Welcome(welcome)) => welcome,
-            _ => return Err(Lost("the relay did not begin with a welcome".into()).into()),
+    /// Has the relay end a link for good. It says so only after it is stored.
+    async fn revoke(&self, generation: u64) -> Result<(), Lost> {
+        let mut socket = match self.connect(generation).await {
+            Ok(socket) => socket,
+            // It has ended before.
+            Err(End::LinkRevoked) => return Ok(()),
+            Err(End::Lost(lost)) => return Err(lost),
         };
-        let keeper = keeper_id(&self.identity);
-        self.log
-            .line(&format!("connected to the relay as {keeper}"));
-
-        let every = Duration::from_millis(welcome.heartbeat_interval_ms.into())
-            .clamp(SHORTEST_HEARTBEAT, LONGEST_HEARTBEAT);
-        let mut heartbeat = interval(every);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut renewal = interval(RENEWAL_CHECK);
-        let mut heard = Instant::now();
-        let mut devices = Devices::new(self);
-        let mut changes = self.access.changes();
-        // When to open the window again, while it is open.
-        let mut reopen: Option<Instant> = None;
+        welcome(&mut socket).await?;
+        send(&mut socket, ToRelay::RevokeLink(RevokeLink { generation })).await?;
         loop {
-            // A link that was made on the connection before this one, and written down
-            // only now. The relay lets nobody through until both agree.
-            let stored = self.access.link_generation();
-            if stored != 0 && stored != generation {
-                return Err(Lost("the link has changed, connecting again".into()).into());
-            }
-            let now = Instant::now();
-            match (self.access.needs_window(), reopen) {
-                (true, Some(at)) if now < at => {}
-                (true, _) => {
-                    let open_for_ms = u32::try_from(WINDOW.as_millis()).unwrap_or(u32::MAX);
-                    send(
-                        &mut socket,
-                        ToRelay::OpenPairing(OpenPairing { open_for_ms }),
-                    )
-                    .await?;
-                    reopen = Some(now + WINDOW / 2);
-                }
-                (false, Some(_)) => {
-                    send(&mut socket, ToRelay::ClosePairing(ClosePairing {})).await?;
-                    reopen = None;
-                }
-                (false, None) => {}
-            }
-            select! {
-                () = changes.next() => {}
-                () = sleep_until(reopen.unwrap_or(now)), if reopen.is_some() => {}
-                message = receive(&mut socket) => {
-                    heard = Instant::now();
-                    match message? {
-                        Some(FromRelay::LinkRevoked(revoked))
-                            if revoked.generation == self.access.link_generation() =>
-                        {
-                            return Err(End::LinkRevoked);
-                        }
-                        Some(message) => {
-                            if let FromRelay::LinkEstablished(link) = &message {
-                                generation = link.generation;
-                            }
-                            if let Some(answer) = devices.hear(message)? {
-                                send(&mut socket, answer).await?;
-                            }
-                        }
-                        // Something newer that may be ignored.
-                        None => {}
-                    }
-                }
-                Some(message) = devices.outgoing.recv() => {
-                    if devices.may_send(&message) {
-                        send(&mut socket, message).await?;
-                    }
-                }
-                Some((carrier_id, answer)) = devices.links.recv() => {
-                    // One that is gone gets no link.
-                    if devices.carriers.contains_key(&carrier_id) {
-                        devices.linking.insert(carrier_id, answer);
-                        let establish = ToRelay::EstablishLink(EstablishLink { carrier_id });
-                        send(&mut socket, establish).await?;
-                    }
-                }
-                Some(_) = devices.sessions.join_next() => {}
-                _ = heartbeat.tick() => {
-                    let has_live_deployment = self.feed.is_trading();
-                    let beat = ToRelay::Heartbeat(KeeperHeartbeat { has_live_deployment });
-                    send(&mut socket, beat).await?;
-                }
-                _ = renewal.tick() => {
-                    if self.renew_credentials()? {
-                        self.hello(&mut socket).await?;
-                    }
-                }
-                () = sleep_until(heard + every * SILENT_HEARTBEATS) => {
-                    return Err(Lost("the relay went silent".into()).into());
-                }
+            if let Some(FromRelay::LinkRevoked(revoked)) = receive(&mut socket).await?
+                && revoked.generation == generation
+            {
+                return Ok(());
             }
         }
     }
+}
+
+/// Ends the link of a Keeper whose [`Service`] does not run. Tries for a while.
+pub async fn revoke_link(
+    relay_url: &str,
+    identity: Arc<IdentityKey>,
+    generation: u64,
+) -> Result<(), String> {
+    let line = Line::new(relay_url, identity).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + REVOKE_WITHIN;
+    let mut last = Lost("it does not answer".into());
+    let revoked = timeout_at(deadline, async {
+        while let Err(lost) = line.revoke(generation).await {
+            last = lost;
+            sleep(SHORTEST_WAIT).await;
+        }
+    });
+    revoked.await.map_err(|_| last.0)
 }
 
 /// The devices on one connection to the relay. When it ends, so do they.
@@ -404,16 +456,18 @@ impl<'a> Devices<'a> {
         let (carrier, parts) = opened.map_err(|error| Lost::new("cannot open a carrier", error))?;
         self.carriers.insert(id, carrier);
         let service = self.service;
-        let config = responder(service.credentials.clone(), service.access.clone());
+        let config = responder(
+            service.line.credentials.clone(),
+            service.desk.access.clone(),
+        );
         let link = Link {
             carrier_id: id,
             want_link: self.want_link.clone(),
         };
-        let access = service.access.clone();
-        let (feed, log) = (service.feed.clone(), service.log.clone());
+        let (desk, log) = (service.desk.clone(), service.log.clone());
         let to_relay = self.to_relay.clone();
         self.sessions.spawn(async move {
-            let end = attend(parts, config, &link, &feed, &access, &log).await;
+            let end = attend(parts, config, &link, &desk, &log).await;
             log.line(&format!("device connection {id} ended: {end}"));
             // After everything that the session has sent.
             let _ = to_relay.send(carrier::close(id)).await;
@@ -443,10 +497,10 @@ async fn attend(
     carrier: CarrierParts,
     config: ResponderConfig,
     link: &Link,
-    feed: &StatusFeed,
-    access: &Access,
+    desk: &Desk,
     log: &Log,
 ) -> String {
+    let access = &desk.access;
     let accepted = MuxSession::accept_responder(carrier, config, session::options()).await;
     let session = match accepted {
         Ok(session) => session,
@@ -483,9 +537,17 @@ async fn attend(
     };
     let peer = Peer::Device(key);
     select! {
-        error = session::serve(&session, &peer, feed, access) => error.to_string(),
+        error = session::serve(&session, &peer, desk, None) => error.to_string(),
         () = access.removed(&key) => "the device was removed".into(),
         never = link_again => match never {},
+    }
+}
+
+async fn welcome(socket: &mut Socket) -> Result<KeeperWelcome, Lost> {
+    let first = timeout(WELCOME_TIMEOUT, receive(socket)).await;
+    match first.map_err(|_| Lost("the relay says nothing".into()))?? {
+        Some(FromRelay::Welcome(welcome)) => Ok(welcome),
+        _ => Err(Lost("the relay did not begin with a welcome".into())),
     }
 }
 
@@ -548,6 +610,13 @@ pub struct Log {
 }
 
 impl Log {
+    pub fn new(report: Report) -> Self {
+        Self {
+            report,
+            last: Mutex::default(),
+        }
+    }
+
     pub fn line(&self, line: &str) {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if *last != line {

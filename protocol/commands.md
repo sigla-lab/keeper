@@ -12,22 +12,28 @@ examples in [`vectors/command.json`](vectors/command.json).
 | `StartDeployment` | Starts a strategy with real orders, inside an envelope | yes | the phone |
 | `ResumeDeployment` | Ends one pause of a deployment | yes | the phone |
 | `ReleaseKillSwitch` | Ends one engagement of the kill switch | yes | the phone |
-| `PauseDeployment` | Cancels the deployment's unfilled opening orders and opens nothing more. Positions and the orders that protect them stay | no | any pinned device |
-| `EngageKillSwitch` | Lets only risk-reducing writes through, for every deployment | no | any pinned device |
+| `PauseDeployment` | Cancels the deployment's unfilled opening orders and opens nothing more. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
+| `EngageKillSwitch` | Lets only risk-reducing writes through and cancels the unfilled opening orders, for every deployment. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
 
 - **What loosens is signed, what tightens is not.** Every signature costs a
   biometric check, and stopping must never wait for one. Someone who can only
   tighten can stop trading but not cause a trade.
 - **A command travels inside the encrypted channel**, one per stream: one
   `CommandRequest`, one `CommandResponse`. The stream is opened with the metadata
-  `sigla.keeper.command.v1`. Nothing received outside a pinned device's channel is
-  a command in the sense of this file.
+  `sigla.keeper.command.v1`. The command line on Keeper's own machine sends the same
+  messages through a socket that only the user who runs Keeper can open. Nothing
+  received in any other way is a command in the sense of this file.
+- **The command line cannot sign.** Any program of the same user can run it, so once a
+  phone is paired it can read the status, tighten, and [reset](pairing.md#reset), and
+  nothing else. Before that, it may also start a deployment, which is not a command.
 - **The kill switch and pauses are independent.** Engaging the switch does not
   pause deployments, and releasing it does not resume paused ones. A deployment
   that was running all along trades again at once.
-- **The kill switch blocks new writes.** This protocol does not promise that it
-  cancels opening orders already resting at Hyperliquid, so an app must not claim
-  that. Pausing does cancel them.
+- **Both cancel what would open something.** That is every unfilled order of Keeper's
+  own that is not reduce-only. Orders the user has placed by hand are not touched. An
+  order that was on its way at that moment is cancelled as soon as Hyperliquid has it,
+  but one that fills at once has filled. Cancelling takes Hyperliquid's answer, so the
+  command is accepted before that is done; the status shows what is still open.
 
 ## What the phone shows
 
@@ -107,8 +113,8 @@ it asks first, it shows
 
 - for a pause: the strategy and markets of the deployment, from the status, and that
   positions stay open;
-- for the kill switch: that it affects every deployment, that positions stay open, and
-  that only a phone can take it back.
+- for the kill switch: that it affects every deployment, that opening orders are
+  cancelled and positions stay open, and that only a phone can take it back.
 
 ## Parameters
 

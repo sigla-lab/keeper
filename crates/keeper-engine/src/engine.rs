@@ -44,7 +44,7 @@ use crate::envelope::Envelope;
 use crate::gate::{self, Standing, code};
 use crate::host::Strategy;
 use crate::ledger::{Ledger, PauseReason, StopId, Write};
-use crate::store::{Outcome, Progress, Status, Store, WriteRecord, WriteState};
+use crate::store::{CommandId, Outcome, Progress, Status, Store, WriteRecord, WriteState};
 
 /// How often a strategy may answer the refusal of an intent with another intent
 /// before the engine takes it for an endless loop.
@@ -59,10 +59,54 @@ const MAX_ROUNDS: u32 = 16;
 /// goes off.
 pub const MAX_CLOCK_LEAD_MS: u64 = 5_000;
 
-/// Why the engine does not do what it was asked to. The names are those of
-/// `CommandRejectionReason` in `protocol/proto/sigla/keeper/command/v1`.
+/// Who wants something that can lead to a trade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Somebody on this machine. Trusted only until a phone is paired: any program
+    /// of the same user can run the command line.
+    CommandLine,
+    /// A phone that is paired, with its signature. Checking that is for the caller.
+    Phone,
+}
+
+/// Something that only makes the risk smaller. Whoever may give a command at all may
+/// give these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tightening {
+    /// The id of the deployment. If there is none yet, there never will be.
+    Pause(String),
+    EngageKillSwitch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    /// The same command may arrive more than once, and is carried out once.
+    pub id: CommandId,
+    pub what: Tightening,
+}
+
+/// What became of a [`Command`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It is in force.
+    Accepted(Durability),
+    /// It changed nothing.
+    Refused(Refusal),
+    /// There was one with this id before, and this is how that ended. Nothing was
+    /// done now.
+    Repeated(Result<(), Refusal>),
+}
+
+/// Why the engine does not do what it was asked to. The names are those of
+/// `CommandRejectionReason` in `protocol/proto/sigla/keeper/command/v1`, except for
+/// what no device can be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Refusal {
+    /// A phone is paired, so the command line may only tighten.
+    CommandLineNotTrusted,
+    /// The deployment was paused before it was started.
+    Superseded,
     KillSwitchEngaged,
     DeploymentExists,
     UnknownDeployment,
@@ -84,6 +128,11 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::CommandLineNotTrusted => {
+                "a phone was paired with this Keeper, so the command line can only stop things; \
+                 use the phone"
+            }
+            Self::Superseded => "the deployment was paused before it was started",
             Self::KillSwitchEngaged => "the kill switch is engaged",
             Self::DeploymentExists => "the deployment exists already",
             Self::UnknownDeployment => "there is no such deployment",
@@ -179,10 +228,14 @@ struct Account {
 pub struct Engine {
     store: Store,
     kill_switch: Option<KillSwitch>,
+    /// See [`Engine::halt`].
+    is_halted: bool,
     accounts: BTreeMap<String, Account>,
     /// Requests that were handed out and not answered yet.
     in_flight: BTreeSet<Cloid>,
     is_clock_trusted: bool,
+    /// Deployments that must never start, as far as that could not be stored.
+    barred: BTreeSet<String>,
 }
 
 impl Engine {
@@ -192,9 +245,11 @@ impl Engine {
         Ok(Self {
             kill_switch: store.kill_switch()?,
             store,
+            is_halted: false,
             accounts: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             is_clock_trusted: true,
+            barred: BTreeSet::new(),
         })
     }
 
@@ -261,12 +316,15 @@ impl Engine {
     /// `params` has to be complete. `markets` and `positions` are what Hyperliquid
     /// reports now; that nothing else is going on in these markets is for the
     /// caller to check.
+    ///
+    /// `by` decides whether it may be started at all.
     #[expect(
         clippy::too_many_arguments,
         reason = "all of it makes up the deployment"
     )]
     pub fn start(
         &mut self,
+        by: Origin,
         id: &str,
         now: Timestamp,
         strategy: Arc<Strategy>,
@@ -275,8 +333,15 @@ impl Engine {
         markets: Vec<MarketInfo>,
         positions: Vec<Position>,
     ) -> Result<Vec<Step>, Error> {
-        if self.is_kill_switch_engaged() {
+        if self.is_stopped() {
             return Err(Refusal::KillSwitchEngaged.into());
+        }
+        // Both are looked at once more when the deployment is written.
+        if by == Origin::CommandLine && self.store.paired_at()?.is_some() {
+            return Err(Refusal::CommandLineNotTrusted.into());
+        }
+        if self.barred.contains(id) || self.store.is_barred(id)? {
+            return Err(Refusal::Superseded.into());
         }
         bounds::check_positions(&positions).map_err(Error::ImplausibleNumber)?;
         envelope.check(&strategy, params)?;
@@ -304,7 +369,7 @@ impl Engine {
         };
         let (deployment, tag) = Deployment::start(
             &mut self.store,
-            id,
+            (by, id),
             strategy,
             params,
             now,
@@ -491,7 +556,7 @@ impl Engine {
 
             for (id, mut write, mut record) in pending {
                 self.refresh(&id)?;
-                let kill_switch = self.is_kill_switch_engaged();
+                let kill_switch = self.is_stopped();
                 let account = self.account(&id)?;
                 let mut ledger = account.ledger.clone();
                 ledger.update_write(&mut write);
@@ -648,6 +713,61 @@ impl Engine {
 
     // ---- Stopping and going on ----
 
+    /// Carries out a command, unless that was done before.
+    ///
+    /// What it asks for is in force when this returns, even if it could not be
+    /// stored. After an error, it is not.
+    ///
+    /// `now` must not be later than it is, or the log of a deployment gets stuck in
+    /// the future. If nobody knows, see [`Engine::time_for`].
+    pub fn obey(&mut self, now: Timestamp, command: &Command) -> Result<Verdict, Error> {
+        let id = &command.id;
+        // If that cannot be read, stopping twice does less harm than not at all.
+        if let Ok(Some(earlier)) = self.store.command(id) {
+            return Ok(Verdict::Repeated(earlier));
+        }
+        let deployment = match &command.what {
+            Tightening::EngageKillSwitch => {
+                return Ok(Verdict::Accepted(self.engage(now, Some(id))));
+            }
+            Tightening::Pause(deployment) => deployment,
+        };
+        if !self.accounts.contains_key(deployment) {
+            if matches!(self.store.ledger(deployment), Ok(Some(_))) {
+                // It was started, and not loaded. Barring it would not stop it.
+                return Err(Refusal::UnknownDeployment.into());
+            }
+            let stored = self.store.bar_deployment(now, deployment, id);
+            if stored.is_err() {
+                self.barred.insert(deployment.clone());
+            }
+            return Ok(Verdict::Accepted(durability(&stored)));
+        }
+        let reason = PauseReason::Requested;
+        match self.pause_by(deployment, now, reason, "someone asked for it", Some(id)) {
+            Ok(durability) => Ok(Verdict::Accepted(durability)),
+            Err(Error::NotAllowed(refusal)) => {
+                // If this is lost, a repeat is refused all the same.
+                drop(self.store.refuse_command(now, id, refusal));
+                Ok(Verdict::Refused(refusal))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The time to carry out a command at when the clock of the machine, which says
+    /// `wall`, may be wrong. A command cannot wait until somebody knows.
+    #[must_use]
+    pub fn time_for(&self, command: &Command, wall: Timestamp) -> Timestamp {
+        match &command.what {
+            // It gets into no log.
+            Tightening::EngageKillSwitch => wall,
+            Tightening::Pause(id) => self
+                .deployment(id)
+                .map_or(wall, |deployment| deployment.last_time()),
+        }
+    }
+
     /// Pauses a deployment: nothing opens a position any more, and the opening
     /// orders at Hyperliquid are cancelled by the next requests. Pausing a paused
     /// deployment counts as another pause.
@@ -659,6 +779,17 @@ impl Engine {
         now: Timestamp,
         reason: PauseReason,
         message: &str,
+    ) -> Result<Durability, Error> {
+        self.pause_by(id, now, reason, message, None)
+    }
+
+    fn pause_by(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        reason: PauseReason,
+        message: &str,
+        command: Option<&CommandId>,
     ) -> Result<Durability, Error> {
         // After an error, the deployment does not know for sure.
         let end = self.store.last(id).ok().flatten();
@@ -677,6 +808,7 @@ impl Engine {
         let stored = self.refresh(id).and_then(|()| {
             let ledger = self.account(id)?.ledger.clone();
             let step = Progress {
+                command: command.copied(),
                 sync: true,
                 ..Progress::default()
             };
@@ -706,7 +838,7 @@ impl Engine {
         self.refresh(id)?;
         // Whatever is left from before the resumption belongs to the pause.
         self.absorb(id, now)?;
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         let account = self.account(id)?;
         Standing::of(&account.ledger, kill_switch).may_resume()?;
         let mismatch = account.ledger.pause().is_some_and(|pause| {
@@ -740,30 +872,44 @@ impl Engine {
         })
     }
 
-    /// From now on only writes that reduce risk go out. Engaging it again counts
-    /// as another engagement.
+    /// From now on only writes that reduce risk go out, and the opening orders at
+    /// Hyperliquid are cancelled by the next requests. Engaging it again counts as
+    /// another engagement.
     ///
     /// It is in force when this returns, even if it could not be stored.
     pub fn engage_kill_switch(&mut self, now: Timestamp) -> Durability {
+        self.engage(now, None)
+    }
+
+    fn engage(&mut self, now: Timestamp, command: Option<&CommandId>) -> Durability {
         let state = KillSwitch {
             engaged: true,
             engagement: StopId::random(),
             changed_at: now,
         };
         self.kill_switch = Some(state);
-        let mut result = durability(&self.store.set_kill_switch(&state));
+        let mut result = durability(&self.store.set_kill_switch(&state, command));
+        let ids: Vec<_> = self.accounts.keys().cloned().collect();
         if let Some(reason) = Standing::PAUSED_BY_KILL_SWITCH {
-            let ids: Vec<_> = self.accounts.keys().cloned().collect();
-            for id in ids {
+            for id in &ids {
                 if !matches!(
-                    self.pause(&id, now, reason, "the kill switch was engaged"),
+                    self.pause(id, now, reason, "the kill switch was engaged"),
                     Ok(Durability::Stored)
                 ) {
                     result = Durability::InMemoryOnly;
                 }
             }
         }
+        self.withdraw_all();
         result
+    }
+
+    /// Stops everything the way the kill switch does, for as long as this engine is
+    /// there. Nothing is stored about it, and whether the kill switch is engaged stays
+    /// as it is: that is for people to decide.
+    pub fn halt(&mut self) {
+        self.is_halted = true;
+        self.withdraw_all();
     }
 
     /// Takes the kill switch back. Deployments that are not paused may open
@@ -778,7 +924,7 @@ impl Engine {
             changed_at: now,
             ..state
         };
-        self.store.set_kill_switch(&state)?;
+        self.store.set_kill_switch(&state, None)?;
         self.kill_switch = Some(state);
         Ok(())
     }
@@ -789,6 +935,16 @@ impl Engine {
     #[must_use]
     pub const fn kill_switch(&self) -> Option<KillSwitch> {
         self.kill_switch
+    }
+
+    /// Whether a deployment that is loaded can open anything now.
+    #[must_use]
+    pub fn may_open(&self, id: &str) -> bool {
+        let kill_switch = self.is_stopped();
+        self.accounts.get(id).is_some_and(|account| {
+            let standing = Standing::of(&account.ledger, kill_switch);
+            standing.may_open().is_ok()
+        })
     }
 
     #[must_use]
@@ -965,7 +1121,7 @@ impl Engine {
 
     /// Takes in the event log from the ledger's cursor on.
     fn read_log(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         let cursor = self.account(id)?.ledger.cursor;
         for entry in self.store.log(id, cursor)? {
             // Not evaluated yet, because of an error.
@@ -1031,7 +1187,7 @@ impl Engine {
     /// Cancels what must not be open: strays, and if the rules say so, whatever
     /// would open a position.
     fn withdraw_orders(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         let account = self.account(id)?;
         let opening = Standing::of(&account.ledger, kill_switch).withdraws_opening_orders();
         let tag = account.tag;
@@ -1063,6 +1219,28 @@ impl Engine {
             ..Progress::default()
         };
         self.advance(id, now, ledger, &step)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_halted || self.is_kill_switch_engaged()
+    }
+
+    fn withdraw_all(&mut self) {
+        let ids: Vec<_> = self.accounts.keys().cloned().collect();
+        for id in ids {
+            // If this fails, the next poll does it.
+            drop(self.withdraw_now(&id));
+        }
+    }
+
+    /// Does not wait for the next event to cancel what must not be open.
+    fn withdraw_now(&mut self, id: &str) -> Result<(), Error> {
+        self.refresh(id)?;
+        let account = self.account(id)?;
+        account.ledger.hurry_withdrawals();
+        // The log must not get ahead, and nobody may know what time it is.
+        let now = account.deployment.last_time();
+        self.absorb(id, now)
     }
 
     /// Pauses a deployment because of its strategy. Tells whether that is new.

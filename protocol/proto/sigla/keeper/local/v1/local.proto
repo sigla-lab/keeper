@@ -74,3 +74,26 @@ enum PairingOutcome {
   // Keeper could not make a code. Its log says why.
   PAIRING_OUTCOME_FAILED = 7;
 }
+
+// Command line to Keeper, the only message on a stream opened with the metadata
+// `sigla.keeper.local.reset.v1`. Keeper notes that a reset has begun, answers and
+// ends. The command line does the rest; see "Reset" in protocol/pairing.md.
+message ResetRequest {
+  uint32 protocol_version = 1;
+}
+
+// Keeper to command line, exactly one, on the same stream.
+message ResetResponse {
+  uint32 protocol_version = 1;
+  ResetOutcome outcome = 2;
+}
+
+enum ResetOutcome {
+  RESET_OUTCOME_UNSPECIFIED = 0;
+  // The reset has begun and can only be finished. The program is about to end.
+  RESET_OUTCOME_STOPPING = 1;
+  // The program that runs is of another version than the command line.
+  RESET_OUTCOME_UNSUPPORTED_VERSION = 2;
+  // Nothing has changed. Keeper's log says why.
+  RESET_OUTCOME_FAILED = 3;
+}

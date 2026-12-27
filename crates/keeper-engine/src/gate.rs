@@ -67,8 +67,9 @@ pub(crate) fn refuse(code: &str, message: impl Into<String>) -> Rejection {
 /// **Every rule about the kill switch, pauses and the drawdown limit is in this
 /// `impl`**, and follows `protocol/commands.md`. Changing one of them starts here:
 ///
-/// - *Should the kill switch also cancel opening orders that rest already?* Then
-///   [`Standing::withdraws_opening_orders`] has to include `kill_switch`.
+/// - *Which stops also cancel opening orders that rest already?* Those in
+///   [`Standing::withdraws_opening_orders`]: a pause and the kill switch. Positions
+///   and orders that only reduce them stay in either case.
 /// - *Should deployments stay stopped after the kill switch is released?* Then
 ///   [`Standing::PAUSED_BY_KILL_SWITCH`] has to name a reason: every deployment is
 ///   then paused when the switch is engaged, and has to be resumed one by one.
@@ -112,9 +113,9 @@ impl Standing {
     }
 
     /// Whether the engine cancels the orders at Hyperliquid that would open
-    /// something.
+    /// something. Only its own: it does not know any others.
     pub const fn withdraws_opening_orders(self) -> bool {
-        self.paused
+        self.paused || self.kill_switch
     }
 
     /// Whether the user can let the deployment go on.

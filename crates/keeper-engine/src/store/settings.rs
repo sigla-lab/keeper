@@ -7,14 +7,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwn
 
 use super::{Result, Store, from_json, to_json};
 
-const INSTALLATION: &str = "installation";
+pub(super) const INSTALLATION: &str = "installation";
 const HEARD_UNTIL: &str = "heard-until";
-const LINK_GENERATION: &str = "link-generation";
+pub(super) const LINK_GENERATION: &str = "link-generation";
 pub(super) const PAIRED_AT: &str = "paired-at";
-const AGENT_VALID_UNTIL: &str = "agent-valid-until";
+pub(super) const AGENT_VALID_UNTIL: &str = "agent-valid-until";
+pub(super) const FORMER_ACCOUNT: &str = "former-account";
+pub(super) const RESET: &str = "reset";
 
 /// Whom this Keeper trades for. Everything else in the store belongs to that
-/// account, so this is written once and never changed.
+/// account. This is written once, and after a [reset](Store::finish_reset) once more
+/// for the same account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Installation {
@@ -35,14 +38,17 @@ pub struct Installation {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde passes a reference"
 )]
-fn network_name<S: Serializer>(network: &Network, serializer: S) -> Result<S::Ok, S::Error> {
+pub(super) fn network_name<S: Serializer>(
+    network: &Network,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(match network {
         Network::Mainnet => "mainnet",
         Network::Testnet => "testnet",
     })
 }
 
-fn network<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
+pub(super) fn network<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
     match String::deserialize(deserializer)?.as_str() {
         "mainnet" => Ok(Network::Mainnet),
         "testnet" => Ok(Network::Testnet),
@@ -50,7 +56,7 @@ fn network<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Network, D::Err
     }
 }
 
-fn hex_bytes<'de, D: Deserializer<'de>, const N: usize>(
+pub(super) fn hex_bytes<'de, D: Deserializer<'de>, const N: usize>(
     deserializer: D,
 ) -> Result<HexBytes<N>, D::Error> {
     String::deserialize(deserializer)?
@@ -123,7 +129,7 @@ impl Store {
         })
     }
 
-    fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+    pub(super) fn setting<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         self.connection
             .prepare_cached("SELECT value FROM settings WHERE name = ?1")?
             .query_row([name], |row| row.get::<_, String>(0))

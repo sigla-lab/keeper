@@ -4,11 +4,13 @@ use keeper_events::{Event, IntentKey, Rejection, Timer, Timestamp};
 use keeper_hyperliquid::Cloid;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
+use super::commands::{CommandId, accept, is_barred};
+use super::settings::PAIRED_AT;
 use super::{
     Record, Result, Store, corrupt, from_json, from_sql, insert_deployment, to_json, to_sql,
 };
 use crate::cloid::Tag;
-use crate::engine::KillSwitch;
+use crate::engine::{KillSwitch, Origin, Refusal};
 use crate::envelope::Envelope;
 use crate::ledger::{Ledger, Write};
 
@@ -69,6 +71,8 @@ pub(crate) struct Progress {
     pub moved: Option<WriteRecord>,
     /// The strategy was told what became of this one.
     pub reported: Option<IntentKey>,
+    /// The command that asked for it.
+    pub command: Option<CommandId>,
     /// Something outside is about to depend on it.
     pub sync: bool,
 }
@@ -117,21 +121,33 @@ fn write_record(
 }
 
 impl Store {
-    /// Makes a deployment with its first event, which is a start. `None` if there
-    /// is a deployment with this id already.
+    /// Makes a deployment with its first event, which is a start.
+    ///
+    /// Whether it may be started at all is decided in the same transaction: a phone
+    /// may be paired at this very moment, by another [`Store`].
     pub(crate) fn start(
         &mut self,
+        by: Origin,
         id: &str,
         record: &Record,
-        envelope: &Envelope,
-        ledger: &Ledger,
+        (envelope, ledger): (&Envelope, &Ledger),
         start: &Event,
-    ) -> Result<Option<Tag>> {
+    ) -> Result<Result<Tag, Refusal>> {
         let payload = to_json(&start.payload)?;
         let (envelope, ledger) = (to_json(envelope)?, to_json(ledger)?);
         self.commit(start.time, true, |transaction| {
+            if by == Origin::CommandLine
+                && transaction
+                    .prepare("SELECT 1 FROM settings WHERE name = ?1")?
+                    .exists([PAIRED_AT])?
+            {
+                return Ok(Err(Refusal::CommandLineNotTrusted));
+            }
+            if is_barred(transaction, id)? {
+                return Ok(Err(Refusal::Superseded));
+            }
             if !insert_deployment(transaction, id, record)? {
-                return Ok(None);
+                return Ok(Err(Refusal::DeploymentExists));
             }
             transaction.execute(
                 "INSERT INTO events VALUES (?1, ?2, ?3, ?4, NULL)",
@@ -144,14 +160,18 @@ impl Store {
                     return Err(corrupt(&"every short number is taken"));
                 }
             }
-            Ok(Some(tag))
+            Ok(Ok(tag))
         })
     }
 
+    /// `None` also for a deployment from before a reset: nobody approves of it.
     pub(crate) fn ledger(&self, id: &str) -> Result<Option<(Tag, Envelope, Ledger)>> {
         let row = self
             .connection
-            .prepare_cached("SELECT tag, envelope, ledger FROM ledgers WHERE deployment = ?1")?
+            .prepare_cached(
+                "SELECT tag, envelope, ledger FROM ledgers
+                 WHERE deployment = ?1 AND envelope IS NOT NULL",
+            )?
             .query_row([id], |row| {
                 Ok((
                     row.get(0)?,
@@ -164,6 +184,16 @@ impl Store {
             Ok((Tag { number }, from_json(&envelope)?, from_json(&ledger)?))
         })
         .transpose()
+    }
+
+    /// The ledger of every deployment that something trades for. Can be read while an
+    /// [`Engine`](crate::Engine) runs on the same file.
+    pub fn books(&self) -> Result<Vec<Ledger>> {
+        let mut books = Vec::new();
+        for id in self.ledgers()? {
+            books.extend(self.ledger(&id)?.map(|(_, _, ledger)| ledger));
+        }
+        Ok(books)
     }
 
     /// The ids of all deployments that have a ledger.
@@ -221,6 +251,9 @@ impl Store {
                         write.write.as_ref().map(to_json).transpose()?,
                         write.nonce.map(to_sql).transpose()?,
                     ])?;
+            }
+            if let Some(command) = &step.command {
+                accept(transaction, command)?;
             }
             if let Some(key) = &step.reported {
                 transaction
@@ -311,14 +344,19 @@ impl Store {
             .transpose()
     }
 
-    pub(crate) fn set_kill_switch(&mut self, state: &KillSwitch) -> Result<()> {
+    /// `command` is what asked for it.
+    pub(crate) fn set_kill_switch(
+        &mut self,
+        state: &KillSwitch,
+        command: Option<&CommandId>,
+    ) -> Result<()> {
         let json = to_json(state)?;
         self.commit(state.changed_at, true, |transaction| {
             transaction.execute(
                 "INSERT OR REPLACE INTO kill_switch VALUES (1, ?1)",
                 params![json],
             )?;
-            Ok(())
+            command.map_or(Ok(()), |command| accept(transaction, command))
         })
     }
 }

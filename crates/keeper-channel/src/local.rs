@@ -12,9 +12,13 @@ use std::time::Duration;
 
 use keeper_protocol::PROTOCOL_VERSION;
 use keeper_protocol::prost::Message;
+use keeper_protocol::sigla::keeper::command::v1::{
+    CommandRequest, CommandResponse, command_response,
+};
 use keeper_protocol::sigla::keeper::local::v1::{
     AnswerPairing, InviteOpened, OpenInvite, PairingClaimed, PairingCommand, PairingEnded,
-    PairingEvent, PairingOutcome, pairing_command::Command, pairing_event::Event,
+    PairingEvent, PairingOutcome, ResetOutcome, ResetRequest, ResetResponse,
+    pairing_command::Command, pairing_event::Event,
 };
 use keeper_protocol::sigla::keeper::status::v1::{
     StatusSnapshot, StatusSubscribeRequest, StatusUpdate, status_update::Update,
@@ -23,18 +27,25 @@ use sigla_channel::{
     MuxError, MuxSession, MuxStream, SessionOptions, SessionRole, StreamOptions, StreamPriority,
 };
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::access::{Access, NoInvitation, Question};
-use crate::feed::StatusFeed;
+use crate::commands::COMMAND_STREAM;
 use crate::invite::{CLAIM_WITHIN, End};
-use crate::session::{self, Peer, REQUEST_TIMEOUT, STATUS_STREAM};
+use crate::session::{self, Desk, Peer, REQUEST_TIMEOUT, STATUS_STREAM};
 
 /// The metadata of the stream on which the command line pairs a phone.
 pub const LOCAL_PAIRING_STREAM: &[u8] = b"sigla.keeper.local.pairing.v1";
 
+/// The metadata of the stream on which the command line begins a reset.
+pub const LOCAL_RESET_STREAM: &[u8] = b"sigla.keeper.local.reset.v1";
+
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stopping something waits for the disk, and that was seen to take 10 seconds.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The end of the socket that answers.
 pub struct Socket {
@@ -57,11 +68,14 @@ impl Socket {
         Ok(Self { listener, owner })
     }
 
-    /// Answers until it is dropped.
-    pub async fn serve(self, feed: StatusFeed, access: Access) {
+    /// Answers until the command line begins a reset. Then the program has to end, so
+    /// that nothing uses the keys any more.
+    pub async fn serve(self, desk: Desk) {
         let mut sessions = JoinSet::new();
+        let (on_reset, mut reset) = channel(1);
         loop {
             tokio::select! {
+                Some(()) = reset.recv() => return,
                 Some(_) = sessions.join_next() => {}
                 accepted = self.listener.accept() => {
                     let Ok((stream, _)) = accepted else {
@@ -72,12 +86,12 @@ impl Socket {
                     // Again, because it could be opened before its permissions were
                     // set.
                     if stream.peer_cred().is_ok_and(|peer| peer.uid() == self.owner) {
-                        let (feed, access) = (feed.clone(), access.clone());
+                        let (desk, on_reset) = (desk.clone(), on_reset.clone());
                         sessions.spawn(async move {
                             let role = SessionRole::Responder;
                             let options = session::options();
                             if let Ok(session) = MuxSession::open_local_unix(stream, role, options) {
-                                session::serve(&session, &Peer::Local, &feed, &access).await;
+                                session::serve(&session, &Peer::Local, &desk, Some(&on_reset)).await;
                             }
                         });
                     }
@@ -124,29 +138,113 @@ async fn open(path: &Path, metadata: &[u8]) -> Result<(MuxSession, MuxStream), L
     Ok((session, stream))
 }
 
-/// Asks the program that runs for its status.
-pub async fn read_status(path: &Path) -> Result<StatusSnapshot, LocalError> {
-    let (_session, stream) = open(path, STATUS_STREAM).await?;
+/// One request and the first answer to it.
+async fn ask<T: Message + Default>(
+    path: &Path,
+    metadata: &[u8],
+    request: &impl Message,
+    within: Duration,
+) -> Result<T, LocalError> {
+    let (_session, stream) = open(path, metadata).await?;
     let exchange = async {
-        let request = StatusSubscribeRequest {
-            protocol_version: PROTOCOL_VERSION,
-            resume_from: None,
-        };
         stream.send(request.encode_to_vec()).await?;
         stream.recv().await
     };
-    let answer = timeout(ANSWER_TIMEOUT, exchange)
+    let answer = timeout(within, exchange)
         .await
         .map_err(|error| unexpected(&error))?
         .map_err(|error| unexpected(&error))?
         .ok_or_else(|| unexpected(&"it hung up"))?;
-    let update = StatusUpdate::decode(&*answer).map_err(|error| unexpected(&error))?;
+    T::decode(&*answer).map_err(|error| unexpected(&error))
+}
+
+/// Asks the program that runs for its status.
+pub async fn read_status(path: &Path) -> Result<StatusSnapshot, LocalError> {
+    let request = StatusSubscribeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        resume_from: None,
+    };
+    let update: StatusUpdate = ask(path, STATUS_STREAM, &request, ANSWER_TIMEOUT).await?;
     match update.update {
         Some(Update::Snapshot(snapshot)) if update.protocol_version == PROTOCOL_VERSION => {
             Ok(snapshot)
         }
         _ => Err(unexpected(&"it is of another version")),
     }
+}
+
+/// Gives a command to the program that runs. After an error, it may have been carried
+/// out all the same, and the same request may be sent again.
+pub async fn give_command(
+    path: &Path,
+    request: &CommandRequest,
+) -> Result<command_response::Result, LocalError> {
+    let answer: CommandResponse = ask(path, COMMAND_STREAM, request, COMMAND_TIMEOUT).await?;
+    answer
+        .result
+        .filter(|_| answer.protocol_version == PROTOCOL_VERSION)
+        .ok_or_else(|| unexpected(&"it is of another version"))
+}
+
+/// Has the program that runs begin a reset and end. After that, only finishing the
+/// reset is possible.
+pub async fn begin_reset(path: &Path) -> Result<(), LocalError> {
+    let request = ResetRequest {
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let answer: ResetResponse = ask(path, LOCAL_RESET_STREAM, &request, COMMAND_TIMEOUT).await?;
+    match answer.outcome() {
+        ResetOutcome::Stopping => Ok(()),
+        ResetOutcome::Failed => Err(unexpected(&"it cannot begin a reset; its log says why")),
+        ResetOutcome::UnsupportedVersion | ResetOutcome::Unspecified => {
+            Err(unexpected(&"it is of another version"))
+        }
+    }
+}
+
+/// The other end of [`begin_reset`].
+pub async fn serve_reset(
+    stream: &MuxStream,
+    access: &Access,
+    on_reset: Option<Sender<()>>,
+) -> Result<(), MuxError> {
+    let request = match timeout(REQUEST_TIMEOUT, stream.recv()).await {
+        Ok(request) => ResetRequest::decode(&*request?.unwrap_or_default()).ok(),
+        Err(_) => None,
+    };
+    let is_known = request.is_some_and(|request| request.protocol_version == PROTOCOL_VERSION);
+    let (told, was_told) = oneshot::channel::<()>();
+    let outcome = if is_known {
+        let access = access.clone();
+        let (begun, has_begun) = oneshot::channel();
+        // Once it is written down the program has to end, also if the command line is
+        // gone by then and this with it.
+        tokio::spawn(async move {
+            if let Err(error) = access.begin_reset().await {
+                access.log(&format!("cannot begin a reset: {error}"));
+                return;
+            }
+            let _ = begun.send(());
+            let _ = timeout(ANSWER_TIMEOUT, was_told).await;
+            if let Some(on_reset) = on_reset {
+                let _ = on_reset.send(()).await;
+            }
+        });
+        match has_begun.await {
+            Ok(()) => ResetOutcome::Stopping,
+            Err(_) => ResetOutcome::Failed,
+        }
+    } else {
+        ResetOutcome::UnsupportedVersion
+    };
+    let answer = ResetResponse {
+        protocol_version: PROTOCOL_VERSION,
+        outcome: outcome.into(),
+    };
+    stream.send(answer.encode_to_vec()).await?;
+    stream.close_and_flush().await;
+    let _ = told.send(());
+    Ok(())
 }
 
 /// The command line's end of a pairing. When it is dropped, the code is withdrawn.

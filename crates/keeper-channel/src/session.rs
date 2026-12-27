@@ -10,24 +10,34 @@ use keeper_protocol::sigla::keeper::status::v1::{
 };
 use sigla_channel::{MuxError, MuxSession, MuxStream, SessionOptions};
 use tokio::select;
+use tokio::sync::mpsc::Sender;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::access::Access;
+use crate::commands::{self, COMMAND_STREAM, Obey};
 use crate::feed::StatusFeed;
-use crate::local::{self, LOCAL_PAIRING_STREAM};
+use crate::local::{self, LOCAL_PAIRING_STREAM, LOCAL_RESET_STREAM};
 use crate::pairing::{self, PAIRING_STREAM};
 
 /// The metadata of a stream that follows the status.
 pub const STATUS_STREAM: &[u8] = b"sigla.keeper.status.v1";
 
-/// Longer than any request there is.
+/// Longer than any request there is, except for commands.
 const MAX_REQUEST: usize = 1_024;
+/// What `command.proto` allows.
+const MAX_COMMAND: usize = 65_536;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn options() -> SessionOptions {
     SessionOptions {
-        max_incoming_message_bytes: Some(std::sync::Arc::new(|_| MAX_REQUEST)),
+        max_incoming_message_bytes: Some(std::sync::Arc::new(|stream| {
+            if stream.metadata == COMMAND_STREAM {
+                MAX_COMMAND
+            } else {
+                MAX_REQUEST
+            }
+        })),
         ..SessionOptions::default()
     }
 }
@@ -41,12 +51,21 @@ pub enum Peer {
     Local,
 }
 
-/// Serves somebody until the session ends, and tells why it did.
+/// What people can do here. Clones are the same thing.
+#[derive(Clone)]
+pub struct Desk {
+    pub feed: StatusFeed,
+    pub access: Access,
+    pub obey: Obey,
+}
+
+/// Serves somebody until the session ends, and tells why it did. `on_reset` hears
+/// that the command line has begun a reset.
 pub async fn serve(
     session: &MuxSession,
     peer: &Peer,
-    feed: &StatusFeed,
-    access: &Access,
+    desk: &Desk,
+    on_reset: Option<&Sender<()>>,
 ) -> MuxError {
     // Dropped with this, and then they stop.
     let mut streams = JoinSet::new();
@@ -54,16 +73,21 @@ pub async fn serve(
         select! {
             stream = session.accept_stream() => match stream {
                 Some(stream) => {
-                    let (peer, feed, access) = (peer.clone(), feed.clone(), access.clone());
+                    let (peer, desk) = (peer.clone(), desk.clone());
+                    let on_reset = on_reset.cloned();
                     streams.spawn(async move {
                         // It fails when the other end is gone.
-                        let _ = match (&*stream.options().metadata, peer) {
-                            (STATUS_STREAM, _) => follow_status(&stream, &feed).await,
+                        let _ = match (&*stream.options().metadata, &peer) {
+                            (STATUS_STREAM, _) => follow_status(&stream, &desk.feed).await,
+                            (COMMAND_STREAM, _) => commands::serve(&stream, &desk, &peer).await,
                             (PAIRING_STREAM, Peer::Device(device)) => {
-                                pairing::serve_again(&stream, &access, &device).await
+                                pairing::serve_again(&stream, &desk.access, device).await
                             }
                             (LOCAL_PAIRING_STREAM, Peer::Local) => {
-                                local::serve_pairing(&stream, &access).await
+                                local::serve_pairing(&stream, &desk.access).await
+                            }
+                            (LOCAL_RESET_STREAM, Peer::Local) => {
+                                local::serve_reset(&stream, &desk.access, on_reset).await
                             }
                             _ => {
                                 stream.reset();

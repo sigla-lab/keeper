@@ -10,7 +10,7 @@ written by hand.
 | `vectors/` | Examples that every implementation is tested against |
 | [`wit/`](wit/README.md) | WIT: the interface between the strategy host and a strategy component |
 | [`manifest/`](manifest/README.md) | JSON Schema: what a strategy declares about itself |
-| [`pairing.md`](pairing.md) | How a phone and a Keeper come to trust each other |
+| [`pairing.md`](pairing.md) | How a phone and a Keeper come to trust each other, and how a reset ends that |
 | [`commands.md`](commands.md) | What a device can tell Keeper to do, and what the phone shows before it signs |
 | [`status.md`](status.md) | How a device follows what Keeper is doing |
 

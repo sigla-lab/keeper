@@ -78,6 +78,22 @@ pub struct PairingEnded {
     #[prost(enumeration = "PairingOutcome", tag = "1")]
     pub outcome: i32,
 }
+/// Command line to Keeper, the only message on a stream opened with the metadata
+/// `sigla.keeper.local.reset.v1`. Keeper notes that a reset has begun, answers and
+/// ends. The command line does the rest; see "Reset" in protocol/pairing.md.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResetRequest {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+}
+/// Keeper to command line, exactly one, on the same stream.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResetResponse {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(enumeration = "ResetOutcome", tag = "2")]
+    pub outcome: i32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum PairingOutcome {
@@ -125,6 +141,41 @@ impl PairingOutcome {
             "PAIRING_OUTCOME_ALREADY_PAIRED" => Some(Self::AlreadyPaired),
             "PAIRING_OUTCOME_UNSUPPORTED_VERSION" => Some(Self::UnsupportedVersion),
             "PAIRING_OUTCOME_FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ResetOutcome {
+    Unspecified = 0,
+    /// The reset has begun and can only be finished. The program is about to end.
+    Stopping = 1,
+    /// The program that runs is of another version than the command line.
+    UnsupportedVersion = 2,
+    /// Nothing has changed. Keeper's log says why.
+    Failed = 3,
+}
+impl ResetOutcome {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "RESET_OUTCOME_UNSPECIFIED",
+            Self::Stopping => "RESET_OUTCOME_STOPPING",
+            Self::UnsupportedVersion => "RESET_OUTCOME_UNSUPPORTED_VERSION",
+            Self::Failed => "RESET_OUTCOME_FAILED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RESET_OUTCOME_UNSPECIFIED" => Some(Self::Unspecified),
+            "RESET_OUTCOME_STOPPING" => Some(Self::Stopping),
+            "RESET_OUTCOME_UNSUPPORTED_VERSION" => Some(Self::UnsupportedVersion),
+            "RESET_OUTCOME_FAILED" => Some(Self::Failed),
             _ => None,
         }
     }

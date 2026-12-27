@@ -10,28 +10,35 @@
 //!   from the screen to the phone. Until it is pinned, it can do nothing else.
 //! - Inside the channel, a device follows the [status](StatusFeed): one snapshot,
 //!   then what changes. After a lost connection it goes on from where it was.
-//! - The command line of the same machine asks the same thing through a
-//!   [socket](local).
+//! - It can also give [commands](Obey) that stop something. The engine carries them
+//!   out, and that is elsewhere.
+//! - The command line of the same machine does both through a [socket](local). It can
+//!   also begin a [`reset`], which makes this another Keeper.
 //!
 //! The messages and rules are in `protocol/`. Nothing in here can place an order.
 #![forbid(unsafe_code)]
 
 mod access;
 mod carrier;
+mod commands;
 mod credentials;
 mod feed;
 mod invite;
 pub mod local;
 mod pairing;
 mod relay;
+mod reset;
 mod session;
 mod status;
 mod transport;
 
 pub use access::{Access, Invitation, NoInvitation, Question};
+pub use commands::Obey;
 pub use feed::{StatusFeed, Subscription};
 pub use invite::End;
 pub use relay::Service;
+pub use reset::{Keys, ResetError, reset};
+pub use session::Desk;
 pub use status::{StatusError, of_engine};
 
 /// Where the lines for the log of the program go. None has a secret in it.

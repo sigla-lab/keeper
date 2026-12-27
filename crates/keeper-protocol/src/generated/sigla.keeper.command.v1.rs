@@ -166,7 +166,9 @@ pub struct PauseDeployment {
     #[prost(bytes = "vec", tag = "2")]
     pub deployment_id: ::prost::alloc::vec::Vec<u8>,
 }
-/// From now on only writes that reduce risk go through, for every deployment.
+/// From now on only writes that reduce risk go through, for every deployment. Keeper
+/// cancels its unfilled orders that would open or add to a position. Positions stay,
+/// and so do the orders that protect them.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EngageKillSwitch {
     /// 16 random bytes, new for every command. Keeper carries out an id once.

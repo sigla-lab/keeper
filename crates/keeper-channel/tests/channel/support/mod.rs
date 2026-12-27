@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_agent_key::{IdentityKey, PublicKey};
-use keeper_channel::{Access, Service, StatusFeed};
+use keeper_channel::{Access, Desk, Obey, Service, StatusFeed};
 use keeper_engine::{DeviceKey, Installation, Store};
 use keeper_hyperliquid::{HexBytes, Network};
 use keeper_protocol::PROTOCOL_VERSION;
@@ -29,6 +29,7 @@ pub struct Keeper {
     /// Valid, and for a channel key that Keeper no longer has.
     pub earlier_certificate: SignedChannelKeyCertificate,
     pub access: Access,
+    pub desk: Desk,
     task: JoinHandle<()>,
 }
 
@@ -64,10 +65,26 @@ impl Keeper {
 
     pub async fn with(
         relay: &Relay,
-        identity: IdentityKey,
+        identity: impl Into<Arc<IdentityKey>>,
         store: Store,
         feed: &StatusFeed,
     ) -> Self {
+        // No engine is there to carry anything out.
+        let obey: Obey = Arc::new(|_| Box::pin(async { None }));
+        let keeper = Self::spawn(relay, identity, store, feed, obey);
+        until("Keeper is online", || relay.is_online()).await;
+        keeper
+    }
+
+    /// Does not wait until it is connected.
+    pub fn spawn(
+        relay: &Relay,
+        identity: impl Into<Arc<IdentityKey>>,
+        store: Store,
+        feed: &StatusFeed,
+        obey: Obey,
+    ) -> Self {
+        let identity = identity.into();
         let id = hex::encode(identity.public_key().0);
         let earlier_certificate = identity.certify_channel_key(&ChannelKeyCertificate {
             protocol_version: PROTOCOL_VERSION,
@@ -78,18 +95,24 @@ impl Keeper {
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let lines = log.clone();
         let report = Box::new(move |line: &str| lines.lock().unwrap().push(line.to_owned()));
-        let service = Service::new(&relay.url, identity, store, feed.clone(), report);
+        let service = Service::new(&relay.url, identity, store, feed.clone(), obey, report);
         let service = service.unwrap();
-        let access = service.access();
+        let desk = service.desk();
+        let access = desk.access.clone();
         let task = tokio::spawn(async move { match service.run().await {} });
-        until("Keeper is online", || relay.is_online()).await;
         Self {
             id,
             log,
             earlier_certificate,
             access,
+            desk,
             task,
         }
+    }
+
+    /// As if the program had ended.
+    pub fn stop(&mut self) {
+        self.task.abort();
     }
 
     pub fn has_said(&self, part: &str) -> bool {

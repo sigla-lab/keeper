@@ -11,12 +11,12 @@
 //! login keychain under a service name for tests, and is deleted at the end.
 use keeper_agent_key::AgentKeyStore;
 use keeper_engine::{
-    Engine, Envelope, Hash, Limits, Package, Store, StrategyHost, StrategyVersion,
+    Engine, Envelope, Hash, Limits, Origin, Package, Store, StrategyHost, StrategyVersion,
 };
 use keeper_events::EventPayload;
 use keeper_hyperliquid::{Action, HexBytes, Network, Signer, UserAction, UserRequest};
 use keeper_hyperliquid_client::{Client, Config};
-use keeper_live::{Hyperliquid, Live, NewDeployment};
+use keeper_live::{Hyperliquid, Live, NewDeployment, remote};
 use serde_json::json;
 use std::{
     error::Error,
@@ -81,13 +81,16 @@ async fn run(account: &Signer, keys: &AgentKeyStore, package: &Path, coin: &str)
     let engine = Engine::open(Store::in_memory()?)?;
     let exchange = Hyperliquid::new(client, account.address(), agent);
     let report = Box::new(|line: &str| println!("{line}"));
-    let mut live = Live::new(engine, exchange, report).await?;
-    live.start(NewDeployment {
-        id: ID.into(),
-        strategy,
-        envelope,
-        params,
-    })
+    let mut live = Live::new(engine, exchange, remote().1, report).await?;
+    live.start(
+        Origin::CommandLine,
+        NewDeployment {
+            id: ID.into(),
+            strategy,
+            envelope,
+            params,
+        },
+    )
     .await?;
 
     let end = Instant::now() + Duration::from_secs(400);

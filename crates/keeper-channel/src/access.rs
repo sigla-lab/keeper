@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 use crate::invite::{
     CONFIRM_WITHIN, Claims, End, Invite, check_version, network_of, rejected, sha256,
 };
+use crate::relay::Log;
 use crate::status::time;
 
 /// How many devices that are not pinned can be in the channel at a time.
@@ -52,6 +53,7 @@ struct Inner {
     store: Mutex<Store>,
     /// Only one device at a time makes a new link.
     linking: tokio::sync::Mutex<()>,
+    log: Arc<Log>,
 }
 
 struct State {
@@ -121,7 +123,7 @@ pub enum Requested {
 
 impl Access {
     /// `store` may be another one on the same file as that of the engine.
-    pub(crate) fn new(identity: Arc<IdentityKey>, store: Store) -> io::Result<Self> {
+    pub(crate) fn new(identity: Arc<IdentityKey>, store: Store, log: Arc<Log>) -> io::Result<Self> {
         let installation = store
             .installation()
             .map_err(io::Error::other)?
@@ -153,6 +155,7 @@ impl Access {
             state: watch::Sender::new(state),
             store: Mutex::new(store),
             linking: tokio::sync::Mutex::default(),
+            log,
         })))
     }
 
@@ -204,6 +207,13 @@ impl Access {
         Ok(was_pinned)
     }
 
+    /// Notes that everything in here is about to be destroyed. From then on this
+    /// Keeper only starts again after that is done.
+    pub(crate) async fn begin_reset(&self) -> Result<(), String> {
+        let access = self.clone();
+        blocking(move || access.store().begin_reset(clock::now())).await
+    }
+
     // ---- Devices ----
 
     pub(crate) fn admit(&self, key: &DeviceKey) -> DeviceAdmission {
@@ -216,6 +226,11 @@ impl Access {
         } else {
             DeviceAdmission::Reject
         }
+    }
+
+    /// Whether a device has a key to sign commands with.
+    pub(crate) fn is_phone(&self, key: &DeviceKey) -> bool {
+        matches!(self.0.state.borrow().devices.get(key), Some(Some(_)))
     }
 
     /// Waits until a device is not pinned any more.
@@ -338,6 +353,10 @@ impl Access {
     }
 
     // ---- Inside ----
+
+    pub(crate) fn log(&self, line: &str) {
+        self.0.log.line(line);
+    }
 
     /// Waits until no phone is being pinned.
     async fn settled(&self) {
@@ -718,7 +737,8 @@ mod tests {
                 identity: identity.public_key(),
             })
             .unwrap();
-        Access::new(Arc::new(identity), store).unwrap()
+        let log = Arc::new(Log::new(Box::new(|_| {})));
+        Access::new(Arc::new(identity), store, log).unwrap()
     }
 
     fn seconds(seconds: u64) -> Duration {

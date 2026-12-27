@@ -23,7 +23,7 @@ use keeper_events::{
 };
 
 use crate::cloid::Tag;
-use crate::engine::Refusal;
+use crate::engine::{Origin, Refusal};
 use crate::envelope::Envelope;
 use crate::host::{Failure, HostError, Strategy};
 use crate::ledger::Ledger;
@@ -201,12 +201,12 @@ impl Deployment {
     /// [`Deployment::poll`] next.
     pub(crate) fn start(
         store: &mut Store,
-        id: &str,
+        (by, id): (Origin, &str),
         strategy: Arc<Strategy>,
         params: &str,
         now: Timestamp,
         start: Start,
-        (envelope, ledger): (&Envelope, &Ledger),
+        approved: (&Envelope, &Ledger),
     ) -> Result<(Self, Tag), Error> {
         check_markets(&strategy.manifest.declared(params)?, &start)?;
         strategy.check(params)?.map_err(Error::Refused)?;
@@ -223,9 +223,7 @@ impl Deployment {
             time: now,
             payload: EventPayload::Start(start),
         };
-        let tag = store
-            .start(id, &record, envelope, ledger, &event)?
-            .ok_or(Refusal::DeploymentExists)?;
+        let tag = store.start(by, id, &record, approved, &event)??;
         Ok((Self::open(store, id, strategy)?, tag))
     }
 

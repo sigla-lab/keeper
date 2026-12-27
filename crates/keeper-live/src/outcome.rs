@@ -130,7 +130,10 @@ pub async fn look_up(
                 return Ok(Answer::Unknown);
             }
         }
-        None => match exchange.send(Action::Noop, request.nonce, None).await {
+        None => match exchange
+            .send(Action::Noop, request.nonce, None, || true)
+            .await
+        {
             Ok(_) => return Ok(Answer::NeverArrived),
             // Also if the nonce is too old: Hyperliquid takes none from more than
             // two days ago.

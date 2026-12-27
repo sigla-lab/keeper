@@ -4,7 +4,8 @@ syntax = "proto3";
 //
 // Commands that start or loosen something are signed with the phone's command
 // key. Commands that only tighten are not: any device Keeper has let into the
-// encrypted channel may send them. How a command is checked, and what the phone
+// encrypted channel may send them, and so may the command line on Keeper's own
+// machine, through a local socket. How a command is checked, and what the phone
 // shows before it signs, is described in protocol/commands.md. Read that first.
 package sigla.keeper.command.v1;
 
@@ -144,7 +145,9 @@ message PauseDeployment {
   bytes deployment_id = 2;
 }
 
-// From now on only writes that reduce risk go through, for every deployment.
+// From now on only writes that reduce risk go through, for every deployment. Keeper
+// cancels its unfilled orders that would open or add to a position. Positions stay,
+// and so do the orders that protect them.
 message EngageKillSwitch {
   // 16 random bytes, new for every command. Keeper carries out an id once.
   bytes command_id = 1;

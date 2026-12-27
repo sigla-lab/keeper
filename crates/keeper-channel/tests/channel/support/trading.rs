@@ -6,7 +6,7 @@ use keeper_channel::{StatusFeed, of_engine};
 use keeper_engine::replay::Input;
 use keeper_engine::simulation::{Fees, SimulatedVenue, Simulation};
 use keeper_engine::{
-    Engine, Envelope, Hash, Limits, Package, Store, Strategy, StrategyHost, StrategyVersion,
+    Engine, Envelope, Hash, Limits, Origin, Package, Store, Strategy, StrategyHost, StrategyVersion,
 };
 use keeper_events::{
     Candle, CandleInterval, Decimal, EventPayload, MarketClass, MarketInfo, Timestamp,
@@ -44,6 +44,10 @@ pub struct Trading {
 
 impl Trading {
     pub fn start() -> Self {
+        Self::on(Store::in_memory().unwrap())
+    }
+
+    pub fn on(store: Store) -> Self {
         let markets = markets();
         let envelope = Envelope {
             strategy: StrategyVersion::of(&DCA),
@@ -54,13 +58,22 @@ impl Trading {
             max_drawdown_percent: Decimal::from(30),
             params_hash: Hash::of(PARAMS.as_bytes()),
         };
-        let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+        let mut engine = Engine::open(store).unwrap();
         let (strategy, venue) = (
             DCA.clone(),
             SimulatedVenue::new(markets.clone(), Fees::default()),
         );
         engine
-            .start(ID, START, strategy, envelope, PARAMS, markets, vec![])
+            .start(
+                Origin::Phone,
+                ID,
+                START,
+                strategy,
+                envelope,
+                PARAMS,
+                markets,
+                vec![],
+            )
             .unwrap();
         Self {
             feed: StatusFeed::new(of_engine(&engine, START).unwrap()),

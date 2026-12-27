@@ -1,5 +1,5 @@
 {
-  "description": "One pairing as the command line sees it. Format: see \"Vectors\" in protocol/README.md. The code is the one in pairing.json.",
+  "description": "One pairing as the command line sees it, and the beginning of a reset. Format: see \"Vectors\" in protocol/README.md. The code is the one in pairing.json.",
   "keys": {},
   "messages": [
     {
@@ -57,6 +57,23 @@
         }
       },
       "encoded": "080122020801"
+    },
+    {
+      "name": "reset",
+      "type": "sigla.keeper.local.v1.ResetRequest",
+      "json": {
+        "protocolVersion": 1
+      },
+      "encoded": "0801"
+    },
+    {
+      "name": "stopping",
+      "type": "sigla.keeper.local.v1.ResetResponse",
+      "json": {
+        "protocolVersion": 1,
+        "outcome": "RESET_OUTCOME_STOPPING"
+      },
+      "encoded": "08011001"
     }
   ],
   "signatures": []

@@ -15,7 +15,7 @@ keeper-engine = { path = "../keeper-engine" }
 keeper-events = { path = "../keeper-events" }
 keeper-hyperliquid = { path = "../keeper-hyperliquid" }
 keeper-hyperliquid-client = { path = "../keeper-hyperliquid-client" }
-tokio = { version = "1.55.0", features = ["macros", "rt", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 getrandom = "0.4.4"

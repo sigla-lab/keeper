@@ -534,11 +534,15 @@ impl Ledger {
             changed_at: now,
             after,
         });
-        // Do not make it wait for an earlier attempt.
+        self.hurry_withdrawals();
+        true
+    }
+
+    /// Does not make the next cancellations wait for earlier attempts.
+    pub(crate) fn hurry_withdrawals(&mut self) {
         for order in self.orders.values_mut() {
             order.retry_at = 0;
         }
-        true
     }
 
     /// Takes over a pause that could not be stored.

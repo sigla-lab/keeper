@@ -208,19 +208,22 @@ impl Relay {
     }
 
     pub fn revoke_link(&self) {
-        let mut state = self.state();
-        let generation = std::mem::take(&mut state.link);
-        state.to_keeper(relay_to_keeper::Message::LinkRevoked(LinkRevoked {
-            generation,
-        }));
-        if let Some(keeper) = state.keeper.take() {
-            let _ = keeper.line.send(Down::Close(4401));
-        }
-        state.drop_clients();
+        self.state().end_link();
     }
 }
 
 impl State {
+    fn end_link(&mut self) {
+        let generation = std::mem::take(&mut self.link);
+        self.to_keeper(relay_to_keeper::Message::LinkRevoked(LinkRevoked {
+            generation,
+        }));
+        if let Some(keeper) = self.keeper.take() {
+            let _ = keeper.line.send(Down::Close(4401));
+        }
+        self.drop_clients();
+    }
+
     fn to_keeper(&self, message: relay_to_keeper::Message) {
         if self.is_mute {
             return;
@@ -322,7 +325,11 @@ impl State {
                 self.establish_link(establish.carrier_id);
                 true
             }
-            other => panic!("Keeper has no reason to send {other:?}"),
+            keeper_to_relay::Message::RevokeLink(revoke) => {
+                assert_eq!(revoke.generation, self.link);
+                self.end_link();
+                true
+            }
         }
     }
 

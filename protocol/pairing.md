@@ -255,8 +255,32 @@ If P loses the pending record after K pinned it, K has to be reset.
 Pins and link are independent. When the relay ends the link, K's stored generation
 is refused. K then connects with generation 0, sends `OpenPairing` without an
 invite, so that unknown devices are rejected, repeats it before it runs out, and
-sends `EstablishLink` for the first pinned phone that connects. A reset sends
-`RevokeLink` first if the relay can be reached.
+sends `EstablishLink` for the first pinned phone that connects.
+
+## Reset
+
+A reset is the way back when the phone is lost, and it takes no permission but that of
+the user who runs Keeper. It makes K another Keeper. In this order:
+
+1. K writes down that a reset has begun. From then on it does not connect, trade, pair
+   or make keys until the reset is finished.
+2. K sends `RevokeLink` with its stored generation and waits for `LinkRevoked`, which
+   the relay sends only after storing that the generation is over. A ticket refused with
+   `LINK_REVOKED` means the same. If the relay cannot be reached within 20 seconds, K
+   goes on without it: whoever controls the relay must not be able to prevent a reset,
+   and nobody can use the link without the identity key.
+3. K destroys the agent key and the identity key. The channel key is in memory only and
+   is gone already.
+4. In one transaction, K forgets the pinned devices, the paired state, the link
+   generation, the ids of commands, every deployment envelope, and that a reset has
+   begun. The account, the ledger and the kill switch stay.
+
+**K counts as paired until no key is left.** Otherwise somebody could interrupt a reset
+and use the old agent key with the trust that a new Keeper has in its command line. A
+reset that is interrupted goes on with the step it was in when it is run again.
+
+Without an envelope nothing trades for a deployment. Afterwards K makes new keys, and
+the user pairs, approves the new agent and starts deployments again.
 
 ## The four cases
 

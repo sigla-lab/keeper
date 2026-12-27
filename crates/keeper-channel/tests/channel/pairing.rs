@@ -1,6 +1,7 @@
 //! The first phone and Keeper, as `protocol/pairing.md` describes it, through a
 //! relay on this machine.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_agent_key::IdentityKey;
@@ -26,21 +27,24 @@ const PHONE: u8 = 7;
 const OTHER: u8 = 8;
 
 /// A Keeper that nobody has paired yet, on a disk.
-struct Stage {
-    files: tempfile::TempDir,
-    relay: Relay,
-    keeper: Keeper,
-    feed: StatusFeed,
+pub struct Stage {
+    pub files: tempfile::TempDir,
+    pub relay: Relay,
+    pub keeper: Keeper,
 }
 
 impl Stage {
     async fn new() -> Self {
+        Self::of(IdentityKey::ephemeral().unwrap()).await
+    }
+
+    pub async fn of(identity: impl Into<Arc<IdentityKey>>) -> Self {
+        let identity = identity.into();
         let files = tempfile::tempdir().unwrap();
         let (relay, feed) = (
             Relay::start(0).await,
             StatusFeed::new(StatusSnapshot::default()),
         );
-        let identity = IdentityKey::ephemeral().unwrap();
         let mut store = Store::open(&files.path().join("keeper.db")).unwrap();
         store
             .set_installation(&installation(identity.public_key()))
@@ -50,17 +54,16 @@ impl Stage {
             files,
             relay,
             keeper,
-            feed,
         }
     }
 
     /// What is on the disk.
-    fn store(&self) -> Store {
+    pub fn store(&self) -> Store {
         Store::open(&self.files.path().join("keeper.db")).unwrap()
     }
 
     /// Shows a code. The relay lets everybody through from now on.
-    async fn invite(&self) -> Invitation {
+    pub async fn invite(&self) -> Invitation {
         let invitation = self.keeper.access.invite().unwrap();
         until("the window is open", || self.relay.is_window_open()).await;
         invitation
@@ -74,7 +77,7 @@ impl Stage {
     }
 
     /// The whole of it.
-    async fn pair(&self, number: u8) -> Phone {
+    pub async fn pair(&self, number: u8) -> Phone {
         let invitation = self.invite().await;
         let mut phone = Phone::scan(number, invitation.code_text());
         let attempt = phone.ask_to_pair(&self.relay).await.unwrap();
@@ -520,7 +523,7 @@ async fn the_command_line_pairs_a_phone() {
     let stage = Stage::new().await;
     let path = stage.files.path().join("keeper.sock");
     let socket = Socket::bind(&path).unwrap();
-    tokio::spawn(socket.serve(stage.feed.clone(), stage.keeper.access.clone()));
+    tokio::spawn(socket.serve(stage.keeper.desk.clone()));
     let code = |event| match event {
         Event::Opened(opened) => opened.code_text,
         other => panic!("{other:?}"),

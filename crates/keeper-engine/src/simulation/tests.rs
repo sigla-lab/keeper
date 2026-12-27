@@ -12,8 +12,8 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    Durability, Envelope, Hash, Limits, OpenWrites, Package, PauseReason, Refusal, Status, Store,
-    Strategy, StrategyHost, StrategyVersion, Tag, Write,
+    Command, Durability, Envelope, Hash, Limits, OpenWrites, Origin, Package, PauseReason, Refusal,
+    Status, Store, Strategy, StrategyHost, StrategyVersion, Tag, Tightening, Verdict, Write,
 };
 
 const DCA_MANIFEST: &str = include_str!("../../../../strategies/dca/manifest.json");
@@ -105,6 +105,7 @@ fn start_dca(store: Store, envelope: Envelope) -> Simulation {
     let mut engine = Engine::open(store).unwrap();
     engine
         .start(
+            Origin::Phone,
             "dca",
             START,
             DCA.clone(),
@@ -485,6 +486,7 @@ impl Stage {
         let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
         engine
             .start(
+                Origin::Phone,
                 "test",
                 START,
                 strategy.clone(),
@@ -629,26 +631,68 @@ fn the_kill_switch_lets_only_what_reduces_risk_through() {
     assert_eq!(stage.engine().engage_kill_switch(1), Durability::Stored);
 
     stage.flat("90000");
-    // What was on the book before stays there: the switch blocks new writes.
-    assert_eq!(stage.book(), ["resting", "protection"]);
+    // What was on the book before is gone, unless it reduces the risk.
+    assert_eq!(stage.book(), ["protection"]);
     stage.flat("90000");
     assert_eq!(stage.book(), ["protection"]);
     assert_eq!(stage.simulation.venue.position("BTC"), number("0.0006"));
-    let refusals = |keys: &[&str]| -> Vec<(String, String)> {
-        keys.iter()
-            .map(|key| ((*key).to_owned(), "kill-switch".to_owned()))
-            .collect()
-    };
-    assert_eq!(
-        rejections(&stage.simulation, "test"),
-        refusals(&["more", "l2", "larger"])
-    );
+    let refusals = [
+        ("more", "kill-switch"),
+        ("l2", "kill-switch"),
+        ("larger", "order-not-open"),
+        ("undo", "order-not-open"),
+    ]
+    .map(|(key, code)| (key.to_owned(), code.to_owned()));
+    assert_eq!(rejections(&stage.simulation, "test"), refusals);
 
     // Not paused, so it goes on by itself.
     assert_eq!(stage.pause_reasons(), []);
     stage.engine().release_kill_switch(2).unwrap();
     stage.flat("90000");
     assert_eq!(stage.simulation.venue.position("BTC"), number("0.0016"));
+    assert_consistent(&stage.simulation, "test");
+}
+
+/// The switch does what a pause does to the orders, without pausing anybody.
+#[test]
+fn the_kill_switch_withdraws_opening_orders_and_keeps_the_rest() {
+    let mut stage = Stage::new(&format!(
+        "{HOLD}
+        candle-2 place low buy 0.001 80000 gtc
+        candle-2 place lower buy 0.001 70000 gtc
+        candle-2 place protection sell 0.001 99000 gtc reduce-only"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["protection", "low", "lower"]);
+
+    // The first cancellation is lost.
+    stage.simulation.venue.inject([Some(Fault::RequestLost)]);
+    let now = stage.now();
+    let engaged = stage.engine().engage_kill_switch(now);
+    assert_eq!(engaged, Durability::Stored);
+    // No other event is needed.
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.book(), ["protection"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    assert_eq!(stage.pause_reasons(), []);
+    assert_consistent(&stage.simulation, "test");
+}
+
+/// The request was on its way when the switch was engaged.
+#[test]
+fn an_order_that_gets_through_at_the_last_moment_is_withdrawn() {
+    let mut stage = Stage::new("start leverage l 1\ncandle-1 place low buy 0.001 80000 gtc");
+    let payload = EventPayload::CandleClosed(candle(0, "90000", "90000", "90000"));
+    let now = START + MINUTE;
+    stage.engine().handle("test", now, payload).unwrap();
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    let _ = stage.engine().engage_kill_switch(now);
+    let answer = stage.simulation.venue.send(&request, now);
+    assert_eq!(stage.book(), ["low"]);
+    stage.engine().answered(now, request.id, answer).unwrap();
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.book(), [""; 0]);
     assert_consistent(&stage.simulation, "test");
 }
 
@@ -694,10 +738,16 @@ fn the_kill_switch_survives_a_restart_and_blocks_starts() {
     assert_eq!(refused(stage.resume()), Refusal::KillSwitchEngaged);
     let (strategy, params) = puppet("");
     let envelope = envelope(&strategy, &params);
-    let started =
-        stage
-            .engine()
-            .start("new", START, strategy, envelope, &params, markets(), vec![]);
+    let started = stage.engine().start(
+        Origin::Phone,
+        "new",
+        START,
+        strategy,
+        envelope,
+        &params,
+        markets(),
+        vec![],
+    );
     assert_eq!(refused(started.map(drop)), Refusal::KillSwitchEngaged);
 
     let _ = stage.engine().engage_kill_switch(6);
@@ -754,6 +804,134 @@ fn a_stop_that_cannot_be_stored_is_in_force() {
         stage.flat("90000");
         assert_eq!(stage.simulation.venue.arrived().len(), 1);
     }
+}
+
+// ---- Commands ----
+
+fn pause_command(id: u8, deployment: &str) -> Command {
+    Command {
+        id: [id; 16],
+        what: Tightening::Pause(deployment.into()),
+    }
+}
+
+const STORED: Verdict = Verdict::Accepted(Durability::Stored);
+
+#[test]
+fn a_command_is_carried_out_once() {
+    let mut stage = Stage::new("");
+    let engage = Command {
+        id: [1; 16],
+        what: Tightening::EngageKillSwitch,
+    };
+    let pause = pause_command(2, "test");
+    assert_eq!(stage.engine().obey(1, &engage).unwrap(), STORED);
+    assert_eq!(stage.engine().obey(START, &pause).unwrap(), STORED);
+    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+
+    // Somebody has undone both when the repeats arrive.
+    stage.engine().release_kill_switch(2).unwrap();
+    stage.resume().unwrap();
+    let mut stage = stage.restart();
+    for command in [&engage, &pause, &pause_command(1, "test")] {
+        let verdict = stage.engine().obey(START, command).unwrap();
+        assert_eq!(verdict, Verdict::Repeated(Ok(())));
+    }
+    assert!(!stage.engine().is_kill_switch_engaged());
+    assert_eq!(stage.pause_reasons(), []);
+
+    // Another tap is another command.
+    let again = pause_command(3, "test");
+    assert_eq!(stage.engine().obey(START, &again).unwrap(), STORED);
+    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+}
+
+/// The same bytes are to be sent again then, and have to work.
+#[test]
+fn a_command_that_cannot_be_stored_is_in_force_and_leaves_no_trace() {
+    const NOT_STORED: Verdict = Verdict::Accepted(Durability::InMemoryOnly);
+    let mut stage = Stage::new("");
+    let commands = [
+        Command {
+            id: [1; 16],
+            what: Tightening::EngageKillSwitch,
+        },
+        pause_command(2, "test"),
+        pause_command(3, "unknown"),
+    ];
+    stage.engine().store_for_tests().disk_full = true;
+    for command in &commands {
+        assert_eq!(stage.engine().obey(START, command).unwrap(), NOT_STORED);
+    }
+    assert!(stage.engine().is_kill_switch_engaged());
+    assert!(!stage.engine().may_open("test"));
+    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+
+    stage.engine().store_for_tests().disk_full = false;
+    stage.engine().release_kill_switch(START).unwrap();
+    assert_eq!(refused(start_unknown(&mut stage)), Refusal::Superseded);
+    for command in &commands {
+        assert_eq!(stage.engine().obey(START, command).unwrap(), STORED);
+        let again = stage.engine().obey(START, command).unwrap();
+        assert_eq!(again, Verdict::Repeated(Ok(())));
+    }
+}
+
+fn start_unknown(stage: &mut Stage) -> Result<(), Error> {
+    let (strategy, params) = puppet("");
+    let envelope = envelope(&strategy, &params);
+    let started = stage.engine().start(
+        Origin::Phone,
+        "unknown",
+        START,
+        strategy,
+        envelope,
+        &params,
+        markets(),
+        vec![],
+    );
+    started.map(drop)
+}
+
+#[test]
+fn a_pause_that_overtakes_the_start_prevents_it_for_good() {
+    let mut stage = Stage::new("");
+    let pause = pause_command(1, "unknown");
+    assert_eq!(stage.engine().obey(START, &pause).unwrap(), STORED);
+    let mut stage = stage.restart();
+    // Not `MarketInUse`, which would pass.
+    assert_eq!(refused(start_unknown(&mut stage)), Refusal::Superseded);
+}
+
+/// The command line is judged where the deployment is written, so that a phone
+/// that is paired at the same time cannot be overtaken.
+#[test]
+fn the_command_line_starts_nothing_once_a_phone_is_paired() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keeper.db");
+    let mut engine = Engine::open(Store::open(&path).unwrap()).unwrap();
+    let (strategy, params) = puppet("");
+    let mut start = |by, id: &str| {
+        let envelope = envelope(&strategy, &params);
+        let (strategy, markets) = (strategy.clone(), markets());
+        let started = engine.start(by, id, START, strategy, envelope, &params, markets, vec![]);
+        started.map(drop)
+    };
+    // Written by the part that talks to phones, after the engine was opened.
+    let mut other = Store::open(&path).unwrap();
+    let phone = crate::Phone {
+        channel_key: [1; 65],
+        command_key: [2; 65],
+        claims_sha256: [3; 32],
+        receipt: vec![],
+    };
+    assert!(other.pair(1, &phone, 1).unwrap());
+    let refusal = Refusal::CommandLineNotTrusted;
+    assert_eq!(refused(start(Origin::CommandLine, "one")), refusal);
+    // Also without the phone.
+    assert!(other.remove_device(2, &[1; 65]).unwrap());
+    assert_eq!(refused(start(Origin::CommandLine, "two")), refusal);
+    start(Origin::Phone, "three").unwrap();
 }
 
 /// Before anybody can send a request, a power cut can no longer undo that it is
@@ -1199,6 +1377,7 @@ fn an_envelope_for_something_else_does_not_start_anything() {
     let mut start = |id: &str, envelope: Envelope| {
         engine
             .start(
+                Origin::Phone,
                 id,
                 START,
                 strategy.clone(),

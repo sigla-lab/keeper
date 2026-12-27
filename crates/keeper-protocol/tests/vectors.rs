@@ -88,6 +88,8 @@ fn reencode(message_type: &str, bytes: &[u8]) -> Vec<u8> {
         }
         "local.v1.PairingCommand" => through::<local::PairingCommand>(bytes),
         "local.v1.PairingEvent" => through::<local::PairingEvent>(bytes),
+        "local.v1.ResetRequest" => through::<local::ResetRequest>(bytes),
+        "local.v1.ResetResponse" => through::<local::ResetResponse>(bytes),
         "pairing.v1.PairingInvite" => through::<pairing::PairingInvite>(bytes),
         "pairing.v1.PairingClaims" => through::<pairing::PairingClaims>(bytes),
         "pairing.v1.PairingRequest" => through::<pairing::PairingRequest>(bytes),

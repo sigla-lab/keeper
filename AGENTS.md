@@ -28,7 +28,7 @@ To add a check, add it to `scripts/check`, never to the workflow file alone.
 | `crates/keeper-hyperliquid` | Hyperliquid wire format and signing. Depends on no other crate here |
 | `crates/keeper-hyperliquid-client` | The connection to Hyperliquid: limits, priorities, subscriptions and recovery. Holds no key |
 | `crates/keeper-live` | Drives the engine against the real Hyperliquid: sending, looking up, reconciling, checks before a start, the builder fee |
-| `crates/keeper-channel` | How devices reach Keeper: pairing, the relay, the encrypted channel, the status they follow, and the local socket. Places no orders |
+| `crates/keeper-channel` | How devices reach Keeper: pairing and reset, the relay, the encrypted channel, the status they follow, commands on their way to the engine, and the local socket. Places no orders |
 | `crates/keeper-agent-key` | Creates, stores and uses the agent key and the identity key. The only crate that touches key storage |
 | `crates/keeper-protocol` | Rust types generated from `protocol/`. Other repositories depend on it by commit, so it depends on no other crate here |
 | `crates/keeper-strategy-sdk` | What strategies are built on |
@@ -87,6 +87,7 @@ target/debug/keeperd start --data "$data" target/strategies/packages/dca \
   --params params.json --envelope envelope.json
 target/debug/keeperd run --data "$data"                       # goes on after a stop
 target/debug/keeperd status --data "$data"                    # asks the one that runs
+target/debug/keeperd pause --data "$data" "$deployment"       # or `kill-switch`
 target/debug/keeperd check-key-leaks --data "$data" keeperd.log
 ```
 
@@ -95,7 +96,11 @@ target/debug/keeperd check-key-leaks --data "$data" keeperd.log
   the one you began with.
 - `pair` needs a `keeperd` that runs, a terminal and the app. It works once: a
   Keeper that was paired stays paired, also without its phone. `start` cannot run
-  at the same time as `run`.
+  at the same time as `run`, and is refused for good once a phone is paired.
+- `pause` and `kill-switch` also work while nothing runs. Nobody can undo them yet.
+- `reset` stops the `keeperd` that runs, tells the relay, and destroys **every** key
+  under the service below, also those of other data directories. Afterwards `init` makes
+  new ones for the same account. It cancels nothing at Hyperliquid.
 - `start` refuses unless Hyperliquid lists the agent for this account, under the
   name `sigla-keeperd` and not expired. The end of the message is a code such as
   `[agent-expired]`.

@@ -9,6 +9,9 @@ use keeper_hyperliquid_client::{
     OpenOrder, OrderState, ReadError, Role, SendError, ServerTime,
 };
 
+/// Why an action is not sent that nobody wants any more.
+pub const STOPPED: &str = "everything that opens something was stopped meanwhile";
+
 type Read<T> = Result<T, ReadError>;
 
 /// Hyperliquid, as one account sees it.
@@ -23,12 +26,14 @@ pub trait Exchange: 'static {
     /// The address of the agent that signs.
     fn agent(&self) -> Address;
 
-    /// Signs and sends an action, once.
+    /// Signs and sends an action, once. It may have to wait for its turn. If
+    /// `is_wanted` says no by then, it is not sent.
     async fn send(
         &self,
         action: Action,
         nonce: u64,
         expires_after: Option<Timestamp>,
+        is_wanted: impl Fn() -> bool,
     ) -> Result<Vec<Status>, SendError>;
 
     async fn time(&self) -> Read<ServerTime>;
@@ -107,8 +112,12 @@ impl Exchange for Hyperliquid {
         action: Action,
         nonce: u64,
         expires_after: Option<Timestamp>,
+        is_wanted: impl Fn() -> bool,
     ) -> Result<Vec<Status>, SendError> {
         let turn = self.client.turn(&action).await;
+        if !is_wanted() {
+            return Err(SendError::NotSent(STOPPED.into()));
+        }
         let request = L1Request {
             expires_after,
             ..L1Request::new(action, nonce)

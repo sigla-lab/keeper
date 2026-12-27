@@ -36,11 +36,15 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::host::Failure;
 use crate::package::Hash;
 
+mod commands;
 mod devices;
+mod reset;
 mod settings;
 mod writes;
 
+pub use commands::CommandId;
 pub use devices::{DeviceKey, Phone};
+pub use reset::{FormerAccount, ResetStage};
 pub use settings::Installation;
 pub(crate) use writes::{Progress, WriteRecord, WriteState};
 
@@ -56,7 +60,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// Kept in `PRAGMA user_version`. No program that wrote an earlier version was
 /// ever released, so there is no way from there to here.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -104,7 +108,9 @@ CREATE TABLE ledgers (
   deployment TEXT PRIMARY KEY REFERENCES deployments (id),
   -- The deployment's part of the client order ids.
   tag        INTEGER NOT NULL UNIQUE,
-  envelope   TEXT NOT NULL,
+  -- What the user approved. NULL after a reset: the deployment is history then, and
+  -- nothing trades for it any more.
+  envelope   TEXT,
   ledger     TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 
@@ -150,6 +156,19 @@ CREATE TABLE devices (
   claims_sha256 BLOB,
   -- The answer to that: a serialized SignedPairingReceipt.
   receipt       BLOB
+) STRICT, WITHOUT ROWID;
+
+-- Every command that was carried out or refused, so that a repeat gets the same
+-- answer and does nothing.
+CREATE TABLE commands (
+  id      BLOB PRIMARY KEY,
+  -- NULL if it was accepted.
+  refusal TEXT
+) STRICT, WITHOUT ROWID;
+
+-- Deployments that were paused before they were started. They never will be.
+CREATE TABLE barred_deployments (
+  id TEXT PRIMARY KEY
 ) STRICT, WITHOUT ROWID;
 
 -- One row, or none if it was never engaged.

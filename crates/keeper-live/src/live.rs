@@ -1,9 +1,11 @@
 //! The loop that keeps everything going.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::pending;
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -11,8 +13,8 @@ use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use keeper_engine::{
-    Answer, Engine, Error, Ledger, Outcome, PauseReason, Request, Step, StopId, Write,
-    clock as machine,
+    Answer, Durability, Engine, Error, Ledger, Origin, Outcome, PauseReason, Request, Step, StopId,
+    Tightening, Verdict, Write, clock as machine,
 };
 use keeper_events::{
     CandleInterval, Decimal, EventPayload, Fill, Intent, IntentKey, IntentOutcome, OrderUpdate,
@@ -29,6 +31,7 @@ use crate::clock::{Clock, Reading};
 use crate::exchange::{Events, Exchange};
 use crate::outcome;
 use crate::reconcile::{Snapshot, differences};
+use crate::remote::{Commands, Order};
 use crate::start::{Approval, Facts, NewDeployment, NotReady};
 
 const CHECK_CLOCK_EVERY: Duration = Duration::from_secs(60);
@@ -162,6 +165,10 @@ struct Suspicion {
 pub struct Live<X: Exchange> {
     engine: Engine,
     exchange: Rc<X>,
+    commands: Commands,
+    /// Deployments that may open something right now. Whatever still waits for its
+    /// turn to be sent looks at this.
+    may_open: Rc<RefCell<BTreeSet<String>>>,
     report: Report,
     observer: Option<Observer>,
     wall: Rc<dyn Fn() -> Timestamp>,
@@ -205,30 +212,55 @@ pub struct Live<X: Exchange> {
 impl<X: Exchange> Live<X> {
     /// Takes over an engine whose deployments are all
     /// [loaded](Engine::load), and begins to listen. Waits until Hyperliquid can be
-    /// reached.
-    pub async fn new(engine: Engine, exchange: X, report: Report) -> Result<Self, Error> {
-        Self::with_clock(engine, exchange, report, Rc::new(machine::now)).await
+    /// reached, and does what `commands` say meanwhile.
+    pub async fn new(
+        engine: Engine,
+        exchange: X,
+        commands: Commands,
+        report: Report,
+    ) -> Result<Self, Error> {
+        Self::with_clock(engine, exchange, commands, report, Rc::new(machine::now)).await
     }
 
     pub(crate) async fn with_clock(
-        engine: Engine,
+        mut engine: Engine,
         exchange: X,
-        mut report: Report,
+        mut commands: Commands,
+        report: Report,
         wall: Rc<dyn Fn() -> Timestamp>,
     ) -> Result<Self, Error> {
-        let markets = loop {
-            match exchange.markets().await {
-                Ok(markets) => break markets,
-                Err(error) => {
-                    report(&format!("cannot read the markets, trying again: {error}"));
-                    sleep(RETRY).await;
+        let report = RefCell::new(report);
+        let markets = {
+            let mut markets = pin!(async {
+                loop {
+                    match exchange.markets().await {
+                        Ok(markets) => return markets,
+                        Err(error) => {
+                            let line = format!("cannot read the markets, trying again: {error}");
+                            report.borrow_mut()(&line);
+                            sleep(RETRY).await;
+                        }
+                    }
+                }
+            });
+            loop {
+                select! {
+                    biased;
+                    Some(order) = commands.0.recv() => {
+                        let line = carry_out(&mut engine, None, wall(), order);
+                        report.borrow_mut()(&line);
+                    }
+                    markets = &mut markets => break markets,
                 }
             }
         };
+        let report = report.into_inner();
         let now = Instant::now();
         let mut live = Self {
             engine,
             exchange: Rc::new(exchange),
+            commands,
+            may_open: Rc::default(),
             report,
             observer: None,
             wall,
@@ -299,19 +331,22 @@ impl<X: Exchange> Live<X> {
 
     /// Checks whether a new deployment can start, and starts it. The deployments
     /// that exist come first: until they are compared with Hyperliquid, this waits.
-    pub async fn start(&mut self, new: NewDeployment) -> Result<(), LiveError> {
+    /// Everything else goes on meanwhile.
+    pub async fn start(&mut self, by: Origin, new: NewDeployment) -> Result<(), LiveError> {
         while !self.comparison.is_done_once || self.now().is_none() {
             self.step().await?;
         }
         if !self.clock.is_right() {
             return Err(NotReady::ClockIsWrong(self.clock.ahead()).into());
         }
-        let approval = Approval::read(&*self.exchange).await?;
+        let exchange = self.exchange.clone();
+        let approval = self.meanwhile(Approval::read(&*exchange)).await??;
         self.check_approval(&approval)??;
-        let facts = Facts::read(&*self.exchange).await?;
+        let facts = self.meanwhile(Facts::read(&*exchange)).await??;
         let markets = facts.check(&new)?;
         if let Some(builder) = builder::address(self.exchange.network()) {
-            self.approved_fee = Some(self.exchange.max_builder_fee(builder).await?);
+            let fee = self.meanwhile(exchange.max_builder_fee(builder)).await??;
+            self.approved_fee = Some(fee);
         }
         let now = loop {
             match self.now() {
@@ -328,13 +363,27 @@ impl<X: Exchange> Live<X> {
             envelope,
             params,
         } = new;
-        let steps = self
-            .engine
-            .start(&id, now, strategy, envelope, &params, markets, vec![])?;
+        let steps =
+            self.engine
+                .start(by, &id, now, strategy, envelope, &params, markets, vec![])?;
         self.say(&id, "started");
         self.report_steps(&id, &steps);
         self.listen()?;
         Ok(())
+    }
+
+    /// Goes on until `work` is done. Nothing that stops a deployment may have to wait
+    /// for it.
+    async fn meanwhile<T>(&mut self, work: impl Future<Output = T>) -> Result<T, LiveError> {
+        let mut work = pin!(work);
+        loop {
+            select! {
+                biased;
+                done = &mut work => return Ok(done),
+                // Loses nothing when it is dropped while it waits.
+                stepped = self.step() => stepped?,
+            }
+        }
     }
 
     /// Waits for something to happen and does what follows from it. This is what
@@ -355,6 +404,7 @@ impl<X: Exchange> Live<X> {
             }
         };
         select! {
+            Some(order) = self.commands.0.recv() => self.obey(order),
             event = event => {
                 let event = event.ok_or(LiveError::FeedEnded)?;
                 self.hear(event);
@@ -364,6 +414,20 @@ impl<X: Exchange> Live<X> {
             () = sleep(nap.max(Duration::from_millis(10))) => {}
         }
         Ok(())
+    }
+
+    fn obey(&mut self, order: Order) {
+        let (known, wall) = (self.now(), (self.wall)());
+        let line = carry_out(&mut self.engine, known, wall, order);
+        self.note_stops();
+        self.log(&line);
+    }
+
+    /// Lets everything know that waits for its turn to be sent.
+    fn note_stops(&self) {
+        let ids = self.engine.deployments();
+        let ids = ids.filter(|id| self.engine.may_open(id));
+        self.may_open.replace(ids.map(str::to_owned).collect());
     }
 
     /// `None` while nobody knows what time it is.
@@ -677,6 +741,10 @@ impl<X: Exchange> Live<X> {
     // ---- What follows from it ----
 
     fn turn(&mut self) {
+        // Before anything is sent, and before anything takes its time.
+        while let Ok(order) = self.commands.0.try_recv() {
+            self.obey(order);
+        }
         self.read_clock();
         let Some(now) = self.now() else {
             // Not at the very beginning.
@@ -837,6 +905,7 @@ impl<X: Exchange> Live<X> {
 
     /// `may_open` is false while something is missing that opening writes need.
     fn send(&mut self, now: Timestamp, may_open: bool) {
+        self.note_stops();
         loop {
             let next = if may_open {
                 self.engine.next_request(now)
@@ -878,9 +947,15 @@ impl<X: Exchange> Live<X> {
             ));
             self.in_flight += 1;
             let exchange = self.exchange.clone();
+            let owner = self.engine.deployment_of(request.id).ok().flatten();
+            let (reduces, stops) = (request.write.reduces_risk(), self.may_open.clone());
+            let is_wanted =
+                move || reduces || owner.as_ref().is_some_and(|id| stops.borrow().contains(id));
             self.work.push(
                 async move {
-                    let result = exchange.send(action, request.nonce, expires_after).await;
+                    let result = exchange
+                        .send(action, request.nonce, expires_after, is_wanted)
+                        .await;
                     Done::Sent(request.id, result)
                 }
                 .boxed_local(),
@@ -1133,6 +1208,37 @@ impl<X: Exchange> Live<X> {
             }
         }
     }
+}
+
+/// Has the engine do what a command says, answers, and gives a line for the log.
+///
+/// `known` is `None` while nobody knows what time it is. The clock of the machine
+/// must not get into the log of a deployment then, but the command cannot wait.
+fn carry_out(
+    engine: &mut Engine,
+    known: Option<Timestamp>,
+    wall: Timestamp,
+    order: Order,
+) -> String {
+    let Order { command, answer } = order;
+    let what = match &command.what {
+        Tightening::EngageKillSwitch => "the kill switch".to_owned(),
+        Tightening::Pause(id) => format!("a pause of {id}"),
+    };
+    let now = known.unwrap_or_else(|| engine.time_for(&command, wall));
+    let verdict = engine.obey(now, &command);
+    let line = match &verdict {
+        Ok(Verdict::Accepted(Durability::Stored)) => format!("{what} is in force"),
+        Ok(Verdict::Accepted(Durability::InMemoryOnly)) => {
+            format!("{what} is in force, but could NOT be stored: a restart would undo it")
+        }
+        Ok(Verdict::Refused(refusal)) => format!("{what} was refused: {refusal}"),
+        Ok(Verdict::Repeated(_)) => format!("{what} was asked for again; nothing was done"),
+        Err(error) => format!("{what} failed: {error}"),
+    };
+    // Whoever asked may be gone.
+    let _ = answer.send(verdict.ok());
+    line
 }
 
 /// Whether the deployment is paused because Hyperliquid has something else.

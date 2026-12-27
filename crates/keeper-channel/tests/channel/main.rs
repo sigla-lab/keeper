@@ -1,6 +1,8 @@
 //! Keeper as a device sees it, through a relay on this machine.
 
+mod commands;
 mod pairing;
+mod reset;
 mod support;
 
 use std::os::unix::fs::PermissionsExt;
@@ -369,7 +371,7 @@ async fn the_command_line_reads_the_same_status() {
     let socket = Socket::bind(&path).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    let serving = tokio::spawn(socket.serve(trading.feed.clone(), keeper.access.clone()));
+    let serving = tokio::spawn(socket.serve(keeper.desk.clone()));
     for _ in 0..2 {
         trading.minute();
         let status = local::read_status(&path).await.unwrap();

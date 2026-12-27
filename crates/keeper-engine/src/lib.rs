@@ -34,7 +34,8 @@ mod store;
 pub use cloid::{KEEPER, Tag};
 pub use deployment::{Deployment, Error, Step, TIMER_GRACE_MS};
 pub use engine::{
-    Answer, Durability, Engine, KillSwitch, MAX_CLOCK_LEAD_MS, OpenWrites, Refusal, Request,
+    Answer, Command, Durability, Engine, KillSwitch, MAX_CLOCK_LEAD_MS, OpenWrites, Origin,
+    Refusal, Request, Tightening, Verdict,
 };
 pub use envelope::{Envelope, StrategyVersion};
 pub use host::{Failure, FailureKind, HostError, InvalidComponent, Limits, Strategy, StrategyHost};
@@ -43,5 +44,6 @@ pub use ledger::{
 };
 pub use package::{Hash, Package, PackageError};
 pub use store::{
-    DeviceKey, Installation, LogEntry, MAX_UNSYNCED_MS, Outcome, Phone, Status, Store, StoreError,
+    CommandId, DeviceKey, FormerAccount, Installation, LogEntry, MAX_UNSYNCED_MS, Outcome, Phone,
+    ResetStage, Status, Store, StoreError,
 };

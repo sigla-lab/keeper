@@ -5,7 +5,8 @@
 //! programs trade from the same ledger, and the socket that the other commands use
 //! while one runs. The keys are not in there.
 //!
-//! Until a phone is paired, the command line is trusted to start a deployment.
+//! Until a phone is paired, the command line is trusted to start a deployment. The
+//! engine is what refuses that later; see [`Origin`].
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -16,13 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keeper_agent_key::AgentKeyStore;
-use keeper_channel::{Service, StatusFeed, local::Socket, of_engine};
+use keeper_channel::{Obey, Service, StatusFeed, local::Socket, of_engine};
 use keeper_engine::{
-    Engine, Hash, Installation, Limits, Package, Store, Strategy, StrategyHost, clock,
+    Engine, Envelope, Hash, Installation, Limits, Origin, Package, Refusal, Store, Strategy,
+    StrategyHost, clock,
 };
 use keeper_hyperliquid::{Address, Network};
 use keeper_hyperliquid_client::{Client, Config};
-use keeper_live::{AGENT_NAME, Hyperliquid, Live, NewDeployment, Observer, builder};
+use keeper_live::{AGENT_NAME, Hyperliquid, Live, NewDeployment, Observer, builder, remote};
 
 use crate::envelope::{named, read, read_envelope};
 use crate::time;
@@ -30,7 +32,7 @@ use crate::time;
 /// The only network this version trades on.
 const NETWORK: Network = Network::Testnet;
 /// Where phones find this Keeper. It is not trusted with anything.
-const RELAY: &str = "https://relay.testnet.sigla.pro";
+pub const RELAY: &str = "https://relay.testnet.sigla.pro";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -44,7 +46,7 @@ pub struct Data {
 impl Data {
     /// Makes sure that no other program uses the directory, for as long as the
     /// result is there.
-    fn lock(&self) -> Result<File> {
+    pub fn lock(&self) -> Result<File> {
         let path = self.path.join("keeper.lock");
         let file = File::create(&path).map_err(|error| named(&path, &error))?;
         file.try_lock()
@@ -56,7 +58,12 @@ impl Data {
         self.path.join("keeper.sock")
     }
 
-    fn store(&self) -> Result<Store> {
+    /// Whether there was ever a Keeper in the directory.
+    pub fn exists(&self) -> bool {
+        self.path.join("keeper.db").exists()
+    }
+
+    pub fn store(&self) -> Result<Store> {
         Ok(Store::open(&self.path.join("keeper.db"))?)
     }
 
@@ -65,6 +72,13 @@ impl Data {
         self.path
             .join("packages")
             .join(format!("{component}-{manifest}"))
+    }
+
+    /// The version of a strategy that a deployment was started with.
+    pub fn strategy(&self, host: &StrategyHost, envelope: &Envelope) -> Result<Arc<Strategy>> {
+        let version = &envelope.strategy;
+        let package = Package::read(&self.package(version.component_hash, version.manifest_hash))?;
+        Ok(Arc::new(host.compile(&package)?))
     }
 
     /// Keeps a copy of a package: after a restart, the deployment needs exactly
@@ -105,7 +119,11 @@ impl Data {
     }
 }
 
-fn installation(store: &Store) -> Result<Installation> {
+/// Whom this Keeper trades for. Nobody, once a reset has begun.
+pub fn installation(store: &Store) -> Result<Installation> {
+    if store.reset_stage()?.is_some() {
+        return Err("a reset was begun and is not finished; run `keeperd reset` again".into());
+    }
     let installation = store
         .installation()?
         .ok_or("there is no account yet; run `keeperd init` first")?;
@@ -123,9 +141,10 @@ fn installation(store: &Store) -> Result<Installation> {
 pub struct Init {
     #[command(flatten)]
     data: Data,
-    /// Address of the account to trade for.
+    /// Address of the account to trade for. After a reset, it can only be the same as
+    /// before, and may be left out.
     #[arg(long, value_name = "ADDRESS")]
-    account: Address,
+    account: Option<Address>,
 }
 
 impl Init {
@@ -138,16 +157,28 @@ impl Init {
             .map_err(|error| named(path, &error))?;
         let _lock = self.data.lock()?;
         let mut store = self.data.store()?;
-        if let Some(existing) = store.installation()? {
-            let account = existing.account;
+        let former = store.former_account()?;
+        if store.installation()?.is_some() {
+            // Tells about a reset that is not finished.
+            let account = installation(&store)?.account;
             return Err(format!("{} trades for {account} already", path.display()).into());
         }
+        let account = match (self.account, former.map(|former| former.account)) {
+            (Some(account), Some(former)) if account != former => {
+                let path = path.display();
+                let error = format!("the ledger in {path} belongs to {former}, not to {account}");
+                return Err(error.into());
+            }
+            (account, former) => account
+                .or(former)
+                .ok_or("which account is it for? Use --account")?,
+        };
         let keys = AgentKeyStore::new()?;
         let agent = keys.create()?;
         let identity = keys.create_identity()?.public_key();
         store.set_installation(&Installation {
             network: NETWORK,
-            account: self.account,
+            account,
             agent,
             identity,
         })?;
@@ -229,6 +260,10 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
         agent,
         identity,
     } = installation(&store)?;
+    // The engine would refuse it as well, but only after reading and storing a lot.
+    if start.is_some() && store.paired_at()?.is_some() {
+        return Err(Refusal::CommandLineNotTrusted.into());
+    }
     // Before anything else, and without a second try: a key that is missing or has
     // been replaced is for the user to deal with.
     let keys = AgentKeyStore::new()?;
@@ -240,41 +275,58 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
     let host = StrategyHost::new(Limits::LIVE)?;
     let mut engine = Engine::open(store)?;
     for (id, envelope) in engine.not_loaded()? {
-        let version = &envelope.strategy;
-        let package = Package::read(&data.package(version.component_hash, version.manifest_hash))?;
-        let strategy: Strategy = host.compile(&package)?;
-        engine.load(&id, Arc::new(strategy))?;
+        engine.load(&id, data.strategy(&host, &envelope)?)?;
     }
     let new = start
         .map(|start| start.deployment(&host, data))
         .transpose()?;
 
     let feed = StatusFeed::new(of_engine(&engine, clock::now())?);
-    let service = Service::new(RELAY, identity, devices, feed.clone(), Box::new(say))?;
+    let (remote, commands) = remote();
+    let obey: Obey = Arc::new(move |command| {
+        let remote = remote.clone();
+        Box::pin(async move { remote.obey(command).await })
+    });
+    let service = Service::new(
+        RELAY,
+        Arc::new(identity),
+        devices,
+        feed.clone(),
+        obey,
+        Box::new(say),
+    )?;
     let client = Client::new(&Config::new(network))?;
     let exchange = Hyperliquid::new(client, account, signer);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let result: Result<Infallible> = runtime.block_on(async {
+    runtime.block_on(async {
         // Neither waits for Hyperliquid, and trading does not wait for them.
         let socket = data.socket();
         let listening = Socket::bind(&socket).map_err(|error| named(&socket, &error))?;
-        tokio::spawn(listening.serve(feed.clone(), service.access()));
+        let reset = tokio::spawn(listening.serve(service.desk()));
         tokio::spawn(service.run());
 
-        let mut live = Live::new(engine, exchange, Box::new(say)).await?;
-        live.observe(publisher(feed));
-        if let Some(new) = new {
-            live.start(new).await?;
+        let trading = async {
+            let mut live = Live::new(engine, exchange, commands, Box::new(say)).await?;
+            live.observe(publisher(feed));
+            if let Some(new) = new {
+                live.start(Origin::CommandLine, new).await?;
+            }
+            Ok::<Infallible, Box<dyn Error>>(live.run().await?)
+        };
+        tokio::select! {
+            result = trading => result.map(|never| match never {}),
+            _ = reset => {
+                say("stopped, because a reset has begun");
+                Ok(())
+            }
         }
-        Ok(live.run().await?)
-    });
-    result.map(|never| match never {})
+    })
 }
 
-fn say(line: &str) {
+pub fn say(line: &str) {
     // Nobody may be reading any more. That is no reason to stop.
     let _ = writeln!(io::stdout(), "{} {line}", time::text(clock::now()));
 }

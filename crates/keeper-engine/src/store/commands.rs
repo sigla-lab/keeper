@@ -3,11 +3,29 @@
 use keeper_events::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use super::{Result, Store, from_json, to_json};
+use super::{DeviceKey, Result, Store, from_json, to_json};
 use crate::engine::Refusal;
 
 /// Chosen at random by whoever gives the command.
 pub type CommandId = [u8; 16];
+
+/// A command that a phone has signed, and that phone.
+#[derive(Clone, Copy)]
+pub(crate) struct Mandate<'a> {
+    pub id: &'a CommandId,
+    pub device: &'a DeviceKey,
+}
+
+impl Mandate<'_> {
+    /// Whether the device can still sign commands. It may be removed at this very
+    /// moment, by another [`Store`].
+    pub(super) fn is_by_a_phone(&self, transaction: &Transaction) -> Result<bool> {
+        let mut found = transaction.prepare_cached(
+            "SELECT 1 FROM devices WHERE channel_key = ?1 AND command_key IS NOT NULL",
+        )?;
+        Ok(found.exists(params![self.device])?)
+    }
+}
 
 impl Store {
     /// How a command ended. `None` if there was none with this id.

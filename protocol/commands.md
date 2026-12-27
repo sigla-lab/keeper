@@ -182,7 +182,12 @@ A device without a command key, such as a browser, always fails check 2.
   the answer is sent.
 - Some checks wait for Hyperliquid, and other commands may arrive meanwhile. Everything
   that depends on Keeper's own state, check 5 included, is therefore checked again
-  inside that transaction.
+  inside that transaction. So is that the phone is still pinned; if not, the answer is
+  `INVALID_SIGNATURE`.
+- **A command waits at most 30 seconds.** If Keeper could not decide by then, or
+  Hyperliquid did not answer, the answer is `TEMPORARY_FAILURE` and the command is over
+  until the phone sends the same bytes again. Signed commands are decided one after the
+  other, in the order they arrive.
 - **Tightening never waits.** Pause and kill switch take effect in memory first and are
   stored afterwards, ahead of everything else. They do not wait for a start or resume
   that is still being checked. If storing fails, they stay in effect, and the answer has

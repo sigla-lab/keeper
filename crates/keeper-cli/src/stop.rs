@@ -170,6 +170,7 @@ fn carry_out(data: &Data, command: &Command) -> Result<()> {
     }
     let now = engine.time_for(command, clock::now());
     match engine.obey(now, command)? {
+        Verdict::NotReady(code) => Err(code.into()),
         // This program ends now, and with it whatever is not stored.
         Verdict::Accepted(Durability::InMemoryOnly) => {
             Err("it could not be stored, so nothing has changed".into())

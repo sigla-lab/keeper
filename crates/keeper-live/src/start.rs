@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use keeper_engine::manifest::{Channel, FeeTier};
 use keeper_engine::{Envelope, Strategy};
-use keeper_events::{Decimal, IntentKind, MarketClass, MarketInfo, Timestamp};
+use keeper_events::{Decimal, IntentKind, MarketClass, MarketInfo, Position, Timestamp};
 use keeper_hyperliquid::Address;
 use keeper_hyperliquid_client::{FundsMode, Market, NamedAgent, ReadError, Role};
 
@@ -190,6 +190,30 @@ impl Approval {
     }
 }
 
+/// Everything to ask Hyperliquid before a deployment starts or goes on.
+pub struct Readings {
+    pub approval: Approval,
+    pub facts: Facts,
+    /// The highest builder fee the account approved. `None` if there is no builder.
+    pub approved_fee: Option<u32>,
+}
+
+impl Readings {
+    pub async fn read(exchange: &impl Exchange) -> Result<Self, ReadError> {
+        let approval = Approval::read(exchange).await?;
+        let approved_fee = match builder::address(exchange.network()) {
+            Some(builder) => Some(exchange.max_builder_fee(builder).await?),
+            None => None,
+        };
+        let facts = Facts::read(exchange).await?;
+        Ok(Self {
+            approval,
+            facts,
+            approved_fee,
+        })
+    }
+}
+
 /// What the start of a deployment needs from Hyperliquid.
 pub struct Facts {
     snapshot: Snapshot,
@@ -212,14 +236,21 @@ impl Facts {
     /// Whether `new` can start, and the markets it gets.
     pub fn check(&self, new: &NewDeployment) -> Result<Vec<MarketInfo>, NotReady> {
         supported(new)?;
+        let infos = self.infos(&new.envelope.markets)?;
+        self.check_all_unused(&new.envelope.markets)?;
+        self.check_funds(new.envelope.allocated_usdc)?;
+        Ok(infos)
+    }
+
+    /// What Hyperliquid says about these markets.
+    pub fn infos(&self, markets: &[String]) -> Result<Vec<MarketInfo>, NotReady> {
         let mut infos = Vec::new();
-        for name in &new.envelope.markets {
+        for name in markets {
             let market = self
                 .markets
                 .iter()
                 .find(|market| market.name == *name && !market.is_delisted)
                 .ok_or_else(|| NotReady::NoSuchMarket(name.clone()))?;
-            self.check_unused(name)?;
             infos.push(MarketInfo {
                 market: name.clone(),
                 class: MarketClass::Perp,
@@ -227,8 +258,25 @@ impl Facts {
                 max_leverage: Some(market.max_leverage),
             });
         }
-        self.check_funds(new.envelope.allocated_usdc)?;
         Ok(infos)
+    }
+
+    /// The positions in these markets.
+    pub fn positions(&self, markets: &[String]) -> Vec<Position> {
+        let positions = self.snapshot.state.positions.iter();
+        positions
+            .filter(|position| markets.contains(&position.market))
+            .map(|position| Position {
+                market: position.market.clone(),
+                size: position.size,
+                entry_price: position.entry_price,
+            })
+            .collect()
+    }
+
+    pub fn check_all_unused(&self, markets: &[String]) -> Result<(), NotReady> {
+        let mut markets = markets.iter();
+        markets.try_for_each(|market| self.check_unused(market))
     }
 
     fn check_unused(&self, market: &str) -> Result<(), NotReady> {

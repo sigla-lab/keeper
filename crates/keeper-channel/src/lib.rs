@@ -10,15 +10,17 @@
 //!   from the screen to the phone. Until it is pinned, it can do nothing else.
 //! - Inside the channel, a device follows the [status](StatusFeed): one snapshot,
 //!   then what changes. After a lost connection it goes on from where it was.
-//! - It can also give [commands](Obey) that stop something. The engine carries them
-//!   out, and that is elsewhere.
-//! - The command line of the same machine does both through a [socket](local). It can
-//!   also begin a [`reset`], which makes this another Keeper.
+//! - It can also give [commands](Obey) that stop something. Those that can lead to a
+//!   trade take the signature of a phone. The engine carries them out, and that is
+//!   elsewhere.
+//! - The command line of the same machine reads the status and stops things through a
+//!   [socket](local). It can also begin a [`reset`], which makes this another Keeper.
 //!
 //! The messages and rules are in `protocol/`. Nothing in here can place an order.
 #![forbid(unsafe_code)]
 
 mod access;
+mod approve;
 mod carrier;
 mod commands;
 mod credentials;

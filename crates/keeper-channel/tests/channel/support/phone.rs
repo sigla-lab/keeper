@@ -5,6 +5,7 @@ use data_encoding::BASE32_NOPAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
 use keeper_protocol::prost::Message;
+use keeper_protocol::sigla::keeper::command::v1::SignedCommand;
 use keeper_protocol::sigla::keeper::identity::v1::{AgentAttestation, Network};
 use keeper_protocol::sigla::keeper::pairing::v1::{
     PairingAccepted, PairingClaims, PairingInvite, PairingReceipt, PairingRejectionReason,
@@ -65,6 +66,16 @@ impl Phone {
     pub fn command_key(number: u8) -> [u8; 65] {
         let point = Self::signer(number).verifying_key().to_sec1_point(false);
         point.as_bytes().try_into().unwrap()
+    }
+
+    /// Signs a command, after its user has confirmed it.
+    pub fn sign(number: u8, context: &str, payload: Vec<u8>) -> SignedCommand {
+        let input = signing_input(context, &payload);
+        let signature: p256::ecdsa::Signature = Self::signer(number).sign(&input);
+        SignedCommand {
+            payload,
+            signature: signature.to_bytes().to_vec(),
+        }
     }
 
     /// Step 5.

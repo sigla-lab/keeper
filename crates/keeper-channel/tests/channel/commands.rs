@@ -1,18 +1,20 @@
-//! Commands that stop something, from a device and from the command line, as
-//! `protocol/commands.md` describes them.
+//! Commands from a device and from the command line, as `protocol/commands.md` describes
+//! them. The engine trades at a simulated exchange.
+
+mod signed;
 
 use std::sync::{Arc, Mutex};
 
 use keeper_agent_key::IdentityKey;
 use keeper_channel::local::{self, Socket};
 use keeper_channel::{Obey, StatusFeed};
-use keeper_engine::{Command, DeviceKey, Phone as Pinned, Store};
+use keeper_engine::{DeviceKey, Phone as Pinned, Store};
 use keeper_protocol::PROTOCOL_VERSION;
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::command::v1::{
     CommandRejected, CommandRejectionReason as Reason, CommandRequest, CommandResponse,
-    EngageKillSwitch, PauseDeployment, SignedCommand, command_request::Command as Requested,
-    command_response::Result as Answer,
+    DeploymentEnvelope, EngageKillSwitch, PauseDeployment, SignedCommand, StrategyVersion,
+    command_request::Command as Requested, command_response::Result as Answer,
 };
 use keeper_protocol::sigla::keeper::status::v1::{DeploymentState, StatusSnapshot};
 use sigla_channel::MuxSession;
@@ -30,6 +32,7 @@ const STREAM: &str = "sigla.keeper.command.v1";
 
 /// A Keeper that trades, with a phone and a browser.
 struct Stage {
+    files: tempfile::TempDir,
     trading: Arc<Mutex<Trading>>,
     relay: Relay,
     keeper: Keeper,
@@ -37,18 +40,21 @@ struct Stage {
 
 impl Stage {
     async fn new() -> Self {
-        let trading = Arc::new(Mutex::new(Trading::start()));
+        Self::with(Trading::on).await
+    }
+
+    async fn with(trading: impl FnOnce(Store) -> Trading) -> Self {
+        let files = tempfile::tempdir().unwrap();
+        let path = files.path().join("keeper.db");
+        let trading = trading(Store::open(&path).unwrap());
+        let trading = Arc::new(Mutex::new(trading));
         let engine = trading.clone();
-        let obey: Obey = Arc::new(move |command: Command| {
-            let mut trading = engine.lock().unwrap();
-            let now = trading.simulation.now();
-            let verdict = trading.simulation.engine.obey(now, &command).ok();
-            trading.simulation.exchange().unwrap();
-            trading.publish();
+        let obey: Obey = Arc::new(move |instruction| {
+            let verdict = engine.lock().unwrap().obey(&instruction);
             Box::pin(async move { verdict })
         });
         let identity = IdentityKey::ephemeral().unwrap();
-        let mut store = Store::in_memory().unwrap();
+        let mut store = Store::open(&path).unwrap();
         store
             .set_installation(&installation(identity.public_key()))
             .unwrap();
@@ -66,6 +72,7 @@ impl Stage {
         let keeper = Keeper::spawn(&relay, identity, store, &feed, obey);
         until("Keeper is online", || relay.is_online()).await;
         Self {
+            files,
             trading,
             relay,
             keeper,
@@ -109,8 +116,8 @@ fn engage(id: u8) -> CommandRequest {
     request(Requested::EngageKillSwitch(EngageKillSwitch { command_id }))
 }
 
-/// Every command that loosens something.
-fn signed() -> [CommandRequest; 3] {
+/// Every command that loosens something, with a signature by nobody.
+fn unsigned() -> [CommandRequest; 3] {
     // As long as the longest one with its parameters.
     let command = SignedCommand {
         payload: vec![1; 9_000],
@@ -204,7 +211,7 @@ async fn what_makes_no_sense_changes_nothing() {
     assert_eq!(stage.status(), before);
 }
 
-/// Nobody can loosen anything yet, and the command line and a browser never can.
+/// Nobody can loosen anything without a signature.
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_that_loosen_are_refused() {
     let stage = Stage::new().await;
@@ -220,14 +227,14 @@ async fn commands_that_loosen_are_refused() {
     assert_eq!(before.deployments[0].state(), DeploymentState::Paused);
 
     let (phone, browser) = (stage.connect(PHONE).await, stage.connect(BROWSER).await);
-    for command in signed() {
+    for command in unsigned() {
         let answer = local::give_command(&path, &command).await.unwrap();
         assert_eq!(rejection(answer).reason(), Reason::InvalidSignature);
         let bytes = command.encode_to_vec();
         let rejected = rejection(send(&browser, bytes.clone()).await);
         assert_eq!(rejected.reason(), Reason::InvalidSignature);
         let rejected = rejection(send(&phone, bytes).await);
-        assert_eq!(rejected.reason(), Reason::TemporaryFailure);
+        assert_eq!(rejected.reason(), Reason::InvalidSignature);
     }
     assert_eq!(stage.status(), before);
 }

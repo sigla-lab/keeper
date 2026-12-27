@@ -57,6 +57,8 @@ pub fn component(source: Source) -> Result<Vec<u8>, String> {
         // The flags of whoever called are not meant for the sandbox, and would
         // change the bytes.
         .env_remove("RUSTFLAGS")
+        // Set when clippy looks at a program that builds a strategy on the way.
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env("CARGO_ENCODED_RUSTFLAGS", remapped_paths(&target_dir)?);
     match source {
         Source::Package(_) => command.arg("--lib"),

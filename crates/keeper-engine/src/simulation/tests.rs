@@ -12,8 +12,9 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    Command, Durability, Envelope, Hash, Limits, OpenWrites, Origin, Package, PauseReason, Refusal,
-    Status, Store, Strategy, StrategyHost, StrategyVersion, Tag, Tightening, Verdict, Write,
+    Approved, Circumstances, Command, Durability, Envelope, Hash, Limits, Loosening, OpenWrites,
+    Origin, Package, PauseReason, Refusal, Status, Store, Strategy, StrategyHost, StrategyVersion,
+    Tag, Tightening, Verdict, Write,
 };
 
 const DCA_MANIFEST: &str = include_str!("../../../../strategies/dca/manifest.json");
@@ -944,6 +945,191 @@ fn a_request_is_synced_before_it_is_handed_out() {
     stage.engine().handle("test", now, payload).unwrap();
     assert!(stage.engine().next_request(now + 1).unwrap().is_some());
     assert_eq!(stage.engine().store_for_tests().synced, Some(now + 1));
+}
+
+// ---- Commands that a phone has signed ----
+
+const PHONE: crate::DeviceKey = [1; 65];
+
+fn paired(path: &Path) -> Engine {
+    let mut store = Store::open(path).unwrap();
+    let phone = crate::Phone {
+        channel_key: PHONE,
+        command_key: [2; 65],
+        claims_sha256: [3; 32],
+        receipt: vec![],
+    };
+    store.pair(1, &phone, 1).unwrap();
+    let mut engine = Engine::open(store).unwrap();
+    engine.install(DCA.clone());
+    for (id, _) in engine.not_loaded().unwrap() {
+        engine.load(&id, DCA.clone()).unwrap();
+    }
+    engine
+}
+
+fn approved(id: u8, engine: &Engine, what: Loosening) -> Approved {
+    Approved {
+        id: [id; 16],
+        device: PHONE,
+        issued_at: START,
+        expires_at: START + MINUTE,
+        engagement: engine.kill_switch().map(|state| state.engagement),
+        what,
+    }
+}
+
+fn signed_start() -> Loosening {
+    Loosening::Start {
+        deployment: "dca".into(),
+        envelope: dca_envelope(),
+        params: DCA_PARAMS.into(),
+    }
+}
+
+fn signed_resumption(engine: &Engine) -> Loosening {
+    Loosening::Resume {
+        deployment: "dca".into(),
+        envelope: dca_envelope(),
+        pause: engine.ledger("dca").unwrap().pause().unwrap().id,
+        accept_changed_positions: false,
+    }
+}
+
+fn circumstances() -> Circumstances {
+    Circumstances {
+        markets: markets(),
+        ..Circumstances::default()
+    }
+}
+
+/// The program ends after every single write in turn, with the write done, or the disk
+/// gives up before it. A command is known if and only if it is in force, and giving it
+/// again puts it into force once.
+#[test]
+fn a_signed_command_and_its_id_are_stored_together() {
+    type Prepare = fn(&mut Engine) -> Loosening;
+    type InForce = fn(&Engine) -> bool;
+    let cases: [(Prepare, InForce); 3] = [
+        (
+            |_| signed_start(),
+            |engine| engine.store().record("dca").unwrap().is_some(),
+        ),
+        (
+            |engine| {
+                let start = approved(1, engine, signed_start());
+                let started = engine.loosen(START, &start, circumstances());
+                assert_eq!(started.unwrap().0, STORED);
+                let pause = pause_command(2, "dca");
+                assert_eq!(engine.obey(START, &pause).unwrap(), STORED);
+                signed_resumption(engine)
+            },
+            |engine| engine.store().record("dca").unwrap().unwrap().status == Status::Running,
+        ),
+        (
+            |engine| {
+                let _ = engine.engage_kill_switch(START);
+                Loosening::ReleaseKillSwitch
+            },
+            |engine| !engine.is_kill_switch_engaged(),
+        ),
+    ];
+    for (prepare, is_in_force) in cases {
+        for commits in 1.. {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("keeper.db");
+            let mut engine = paired(&path);
+            let what = prepare(&mut engine);
+            let command = approved(9, &engine, what);
+            assert!(!is_in_force(&engine));
+            engine.store_for_tests().commits_left = Some(commits);
+            let result = engine.loosen(START, &command, circumstances());
+            let is_over = engine.store_for_tests().commits_left.is_some();
+            // Whoever gave it is not told that it failed if it is in force.
+            assert_eq!(result.is_ok(), is_in_force(&engine), "{commits}");
+            drop(engine);
+
+            let mut engine = paired(&path);
+            let known = engine.store().command(&command.id).unwrap();
+            assert_eq!(known.is_some(), is_in_force(&engine), "{commits}");
+            let again = engine.loosen(START, &command, circumstances());
+            let expected = known.map_or(STORED, Verdict::Repeated);
+            assert_eq!(again.unwrap().0, expected, "{commits}");
+            assert!(is_in_force(&engine));
+            engine.poll(START).unwrap();
+            if is_over {
+                break;
+            }
+        }
+        // Nothing gets to the disk at all.
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = paired(&directory.path().join("keeper.db"));
+        let what = prepare(&mut engine);
+        let command = approved(9, &engine, what);
+        engine.store_for_tests().disk_full = true;
+        engine.loosen(START, &command, circumstances()).unwrap_err();
+        engine.store_for_tests().disk_full = false;
+        assert!(!is_in_force(&engine));
+        let again = engine.loosen(START, &command, circumstances());
+        assert_eq!(again.unwrap().0, STORED);
+    }
+}
+
+/// The part that talks to phones removes it after the signature was checked.
+#[test]
+fn a_phone_that_was_removed_loosens_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("keeper.db");
+    let mut engine = paired(&path);
+    let start = approved(1, &engine, signed_start());
+    assert_eq!(engine.examine(START, &start).unwrap(), None);
+    let mut other = Store::open(&path).unwrap();
+    other.remove_device(START, &PHONE).unwrap();
+    // A browser cannot sign.
+    other.pin_device(START, &PHONE).unwrap();
+    let refused = Verdict::Refused(Refusal::PhoneNotPinned);
+    let result = engine.loosen(START, &start, circumstances());
+    assert_eq!(result.unwrap().0, refused);
+    assert_eq!(engine.not_loaded().unwrap(), []);
+    assert_eq!(engine.deployments().count(), 0);
+
+    let _ = engine.engage_kill_switch(START);
+    let release = approved(2, &engine, Loosening::ReleaseKillSwitch);
+    let result = engine.loosen(START, &release, Circumstances::default());
+    assert_eq!(result.unwrap().0, refused);
+    assert!(engine.is_kill_switch_engaged());
+}
+
+/// Between the look at the command and its end, Hyperliquid is asked. Whatever is
+/// stopped meanwhile stays stopped.
+#[test]
+fn a_stop_overtakes_a_signed_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = paired(&directory.path().join("keeper.db"));
+    let start = approved(1, &engine, signed_start());
+    assert_eq!(engine.examine(START, &start).unwrap(), None);
+    let pause = pause_command(2, "dca");
+    assert_eq!(engine.obey(START, &pause).unwrap(), STORED);
+    let result = engine.loosen(START, &start, circumstances());
+    assert_eq!(result.unwrap().0, Verdict::Refused(Refusal::Superseded));
+
+    let mut start = approved(3, &engine, signed_start());
+    let Loosening::Start { deployment, .. } = &mut start.what else {
+        unreachable!()
+    };
+    *deployment = "other".into();
+    assert_eq!(engine.examine(START, &start).unwrap(), None);
+    let _ = engine.engage_kill_switch(START);
+    let result = engine.loosen(START, &start, circumstances());
+    let refused = Verdict::Refused(Refusal::KillSwitchEngaged);
+    assert_eq!(result.unwrap().0, refused);
+    // The switch is released, but the start is from before it.
+    let release = approved(4, &engine, Loosening::ReleaseKillSwitch);
+    let result = engine.loosen(START, &release, Circumstances::default());
+    assert_eq!(result.unwrap().0, STORED);
+    start.id = [5; 16];
+    let result = engine.loosen(START, &start, circumstances());
+    assert_eq!(result.unwrap().0, Verdict::Refused(Refusal::Superseded));
 }
 
 // ---- Pauses ----

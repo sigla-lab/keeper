@@ -4,13 +4,13 @@ use keeper_events::{Event, IntentKey, Rejection, Timer, Timestamp};
 use keeper_hyperliquid::Cloid;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
-use super::commands::{CommandId, accept, is_barred};
+use super::commands::{CommandId, Mandate, accept, is_barred};
 use super::settings::PAIRED_AT;
 use super::{
     Record, Result, Store, corrupt, from_json, from_sql, insert_deployment, to_json, to_sql,
 };
 use crate::cloid::Tag;
-use crate::engine::{KillSwitch, Origin, Refusal};
+use crate::engine::{By, KillSwitch, Origin, Refusal};
 use crate::envelope::Envelope;
 use crate::ledger::{Ledger, Write};
 
@@ -127,7 +127,7 @@ impl Store {
     /// may be paired at this very moment, by another [`Store`].
     pub(crate) fn start(
         &mut self,
-        by: Origin,
+        by: By,
         id: &str,
         record: &Record,
         (envelope, ledger): (&Envelope, &Ledger),
@@ -136,12 +136,19 @@ impl Store {
         let payload = to_json(&start.payload)?;
         let (envelope, ledger) = (to_json(envelope)?, to_json(ledger)?);
         self.commit(start.time, true, |transaction| {
-            if by == Origin::CommandLine
+            if by.origin == Origin::CommandLine
                 && transaction
                     .prepare("SELECT 1 FROM settings WHERE name = ?1")?
                     .exists([PAIRED_AT])?
             {
                 return Ok(Err(Refusal::CommandLineNotTrusted));
+            }
+            // All of these come before anything is written: a refusal is no error, so
+            // the transaction is committed.
+            if let Some(command) = &by.command
+                && !command.is_by_a_phone(transaction)?
+            {
+                return Ok(Err(Refusal::PhoneNotPinned));
             }
             if is_barred(transaction, id)? {
                 return Ok(Err(Refusal::Superseded));
@@ -159,6 +166,9 @@ impl Store {
                 if tag == Tag::preferred(id) {
                     return Err(corrupt(&"every short number is taken"));
                 }
+            }
+            if let Some(command) = &by.command {
+                accept(transaction, command.id)?;
             }
             Ok(Ok(tag))
         })
@@ -357,6 +367,28 @@ impl Store {
                 params![json],
             )?;
             command.map_or(Ok(()), |command| accept(transaction, command))
+        })
+    }
+
+    /// Like [`Store::set_kill_switch`], for a state in which it is not engaged.
+    pub(crate) fn release_kill_switch(
+        &mut self,
+        state: &KillSwitch,
+        command: Option<Mandate>,
+    ) -> Result<Result<(), Refusal>> {
+        let json = to_json(state)?;
+        self.commit(state.changed_at, true, |transaction| {
+            if let Some(command) = &command {
+                if !command.is_by_a_phone(transaction)? {
+                    return Ok(Err(Refusal::PhoneNotPinned));
+                }
+                accept(transaction, command.id)?;
+            }
+            transaction.execute(
+                "INSERT OR REPLACE INTO kill_switch VALUES (1, ?1)",
+                params![json],
+            )?;
+            Ok(Ok(()))
         })
     }
 }

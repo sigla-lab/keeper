@@ -9,8 +9,9 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use keeper_engine::{
-    Command, Durability, Engine, Envelope, Hash, Installation, Limits, Origin, Package,
-    PauseReason, Store, Strategy, StrategyHost, StrategyVersion, Tightening, Verdict,
+    Approved, Command, Durability, Engine, Envelope, Hash, Installation, Instruction, Limits,
+    Loosening, Origin, Package, PauseReason, Phone, Refusal, Store, Strategy, StrategyHost,
+    StrategyVersion, Tightening, Verdict,
 };
 use keeper_events::{Decimal, OrderStatus, Side, Timestamp};
 use keeper_hyperliquid::{Action, HexBytes, Network};
@@ -820,7 +821,11 @@ fn pause(id: u8) -> Command {
 const STORED: Option<Verdict> = Some(Verdict::Accepted(Durability::Stored));
 
 /// Gives a command and goes on until it is answered.
-async fn tell(program: &mut Program, remote: &Remote, command: Command) -> Option<Verdict> {
+async fn tell(
+    program: &mut Program,
+    remote: &Remote,
+    command: impl Into<Instruction>,
+) -> Option<Verdict> {
     let mut verdict = std::pin::pin!(remote.obey(command));
     loop {
         tokio::select! {
@@ -967,6 +972,273 @@ fn a_pause_while_nobody_knows_the_time_does_not_get_into_the_future() {
         assert_eq!(pause_reasons(&program), [PauseReason::Requested]);
         let deployment = program.engine().deployment("test").unwrap();
         assert!(deployment.last_time() <= machine.venue.now());
+    });
+}
+
+// ---- Commands that a phone has signed ----
+
+const PHONE: [u8; 65] = [1; 65];
+
+impl Machine {
+    /// Pairs a phone, and starts the program with DCA for it to start.
+    async fn boot_for_phone(&self) -> (Program, Remote) {
+        let phone = Phone {
+            channel_key: PHONE,
+            command_key: [2; 65],
+            claims_sha256: [3; 32],
+            receipt: vec![],
+        };
+        self.store().pair(T0, &phone, 1).unwrap();
+        let (remote, commands) = remote();
+        let mut engine = self.engine();
+        engine.install(DCA.clone());
+        let venue = self.venue.clone();
+        let program = Live::with_clock(engine, venue, commands, report(), self.wall());
+        (program.await.unwrap(), remote)
+    }
+
+    /// As the phone signs it now.
+    fn approved(&self, id: u8, program: &Program, what: Loosening) -> Approved {
+        let kill_switch = program.engine().kill_switch();
+        Approved {
+            id: [id; 16],
+            device: PHONE,
+            issued_at: self.venue.now(),
+            expires_at: self.venue.now() + 300_000,
+            engagement: kill_switch.map(|state| state.engagement),
+            what,
+        }
+    }
+
+    fn start(&self, id: u8, program: &Program) -> Approved {
+        let new = dca();
+        let start = Loosening::Start {
+            deployment: new.id,
+            envelope: new.envelope,
+            params: new.params,
+        };
+        self.approved(id, program, start)
+    }
+
+    fn resume(&self, id: u8, program: &Program, accept_changed_positions: bool) -> Approved {
+        let ledger = program.engine().ledger("test").unwrap();
+        let resumption = Loosening::Resume {
+            deployment: "test".into(),
+            envelope: dca().envelope,
+            pause: ledger.pause().unwrap().id,
+            accept_changed_positions,
+        };
+        self.approved(id, program, resumption)
+    }
+}
+
+#[test]
+fn a_phone_starts_a_deployment_that_trades() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start.clone()).await, STORED);
+        machine.run(&mut program, 600).await;
+        assert_bought_four_times(&machine, &program);
+
+        let repeated = Some(Verdict::Repeated(Ok(())));
+        assert_eq!(tell(&mut program, &remote, start).await, repeated);
+        drop(program);
+        let (mut program, _remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 100).await;
+        assert_bought_four_times(&machine, &program);
+    });
+}
+
+/// The phone has lost its connection and sends the same bytes again, while Keeper still
+/// asks Hyperliquid.
+#[test]
+fn a_repeat_waits_for_the_first_one() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        let answers = async { tokio::join!(remote.obey(start.clone()), remote.obey(start)) };
+        let mut answers = std::pin::pin!(answers);
+        let (first, second) = loop {
+            tokio::select! {
+                answers = &mut answers => break answers,
+                stepped = program.step() => stepped.unwrap(),
+            }
+        };
+        assert_eq!(first, STORED);
+        assert_eq!(second, Some(Verdict::Repeated(Ok(()))));
+    });
+}
+
+#[test]
+fn a_phone_is_told_why_nothing_starts() {
+    type Case = (fn(&mut venue::Venue), Verdict);
+    let cases: [Case; 5] = [
+        (
+            |venue| venue.agents[0].valid_until = Some(T0),
+            Verdict::NotReady("agent-expired"),
+        ),
+        (
+            |venue| venue.agents[0].name = "other".into(),
+            Verdict::NotReady("agent-name-wrong"),
+        ),
+        (
+            |venue| venue.perp = Decimal::from(99),
+            Verdict::NotReady("not-enough-funds"),
+        ),
+        (
+            |venue| venue.position = Decimal::ONE,
+            Verdict::Refused(Refusal::MarketInUse),
+        ),
+        // What is in the market comes first.
+        (
+            |venue| (venue.position, venue.perp) = (Decimal::ONE, Decimal::ZERO),
+            Verdict::Refused(Refusal::MarketInUse),
+        ),
+    ];
+    for (change, expected) in cases {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            let (mut program, remote) = machine.boot_for_phone().await;
+            machine.venue.by_hand(change);
+            let start = machine.start(1, &program);
+            let verdict = tell(&mut program, &remote, start.clone()).await;
+            assert_eq!(verdict, Some(expected));
+            assert_eq!(program.engine().deployments().count(), 0);
+            let repeated = tell(&mut program, &remote, start).await;
+            assert!(matches!(repeated, Some(Verdict::Repeated(Err(_)))));
+        });
+    }
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        machine.skew.set(8_000);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        let verdict = tell(&mut program, &remote, start).await;
+        assert_eq!(verdict, Some(Verdict::NotReady("clock-is-wrong")));
+    });
+}
+
+/// Reading the account takes long. Both stops are in force at once, and the start that
+/// was being checked comes to nothing.
+#[test]
+fn a_stop_does_not_wait_for_a_signed_start() {
+    for (stop, expected) in [
+        (engage(2), Refusal::KillSwitchEngaged),
+        (pause(2), Refusal::Superseded),
+    ] {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            let (mut program, remote) = machine.boot_for_phone().await;
+            machine
+                .venue
+                .by_hand(|venue| venue.answers_after = Duration::from_secs(20));
+            let start = machine.start(1, &program);
+            let stopped = async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let asked = Instant::now();
+                let verdict = remote.obey(stop).await;
+                assert!(asked.elapsed() < Duration::from_secs(1));
+                verdict
+            };
+            let (verdict, stopped) = tokio::join!(tell(&mut program, &remote, start), stopped);
+            assert_eq!(stopped, STORED);
+            assert_eq!(verdict, Some(Verdict::Refused(expected)));
+            machine.run(&mut program, 100).await;
+            assert!(machine.venue.0.borrow().sent.is_empty());
+        });
+    }
+}
+
+/// It must not start much later, when the user has moved on. The same bytes work as soon
+/// as Hyperliquid answers again.
+#[test]
+fn a_command_is_given_up_when_hyperliquid_does_not_answer() {
+    let faults: [fn(&mut venue::Venue); 2] = [
+        |venue| venue.answers_after = Duration::from_secs(100),
+        |venue| venue.is_offline = true,
+    ];
+    for fault in faults {
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&DCA);
+            let (mut program, remote) = machine.boot_for_phone().await;
+            machine.run(&mut program, 5).await;
+            machine.venue.by_hand(fault);
+            let start = machine.start(1, &program);
+            let asked = Instant::now();
+            assert_eq!(tell(&mut program, &remote, start.clone()).await, None);
+            assert!(asked.elapsed() < Duration::from_secs(32));
+            machine.venue.by_hand(|venue| {
+                (venue.answers_after, venue.is_offline) = (Duration::ZERO, false);
+            });
+            machine.run(&mut program, 110).await;
+            assert_eq!(program.engine().deployments().count(), 0);
+            assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        });
+    }
+}
+
+#[test]
+fn a_phone_resumes_only_what_can_trade() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 70).await;
+        assert_eq!(tell(&mut program, &remote, pause(2)).await, STORED);
+
+        let agents = machine.venue.0.borrow().agents.clone();
+        machine.venue.by_hand(|venue| {
+            venue.agents.clear();
+            venue.role = Role::Other("missing".into());
+        });
+        let resume = machine.resume(3, &program, false);
+        let verdict = tell(&mut program, &remote, resume).await;
+        assert_eq!(verdict, Some(Verdict::NotReady("agent-not-approved")));
+        assert_eq!(pause_reasons(&program), [PauseReason::Requested]);
+        machine.venue.by_hand(|venue| venue.agents = agents);
+
+        // The user sells a part of it.
+        let left = number("0.0002");
+        machine.venue.by_hand(|venue| venue.position = left);
+        let resume = machine.resume(4, &program, false);
+        let verdict = tell(&mut program, &remote, resume).await;
+        let refused = Some(Verdict::Refused(Refusal::PositionMismatch));
+        assert_eq!(verdict, refused);
+        let resume = machine.resume(5, &program, true);
+        assert_eq!(tell(&mut program, &remote, resume).await, STORED);
+        let ledger = program.engine().ledger("test").unwrap();
+        assert_eq!(ledger.markets()["BTC"].holding.size, left);
+        assert_eq!(pause_reasons(&program), []);
+        let orders = machine.venue.0.borrow().orders.len();
+        machine.run(&mut program, 400).await;
+        assert!(machine.venue.0.borrow().orders.len() > orders);
+        assert_eq!(pause_reasons(&program), []);
+    });
+}
+
+/// It needs nothing from Hyperliquid but the time.
+#[test]
+fn a_phone_releases_the_kill_switch() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 5).await;
+        assert_eq!(tell(&mut program, &remote, engage(1)).await, STORED);
+        let release = |id| machine.approved(id, &program, Loosening::ReleaseKillSwitch);
+        let (mut late, good) = (release(2), release(3));
+        late.issued_at -= 700_000;
+        late.expires_at -= 700_000;
+        machine
+            .venue
+            .by_hand(|venue| venue.answers_after = Duration::from_secs(100));
+        let expired = Some(Verdict::Refused(Refusal::Expired));
+        assert_eq!(tell(&mut program, &remote, late).await, expired);
+        assert_eq!(tell(&mut program, &remote, good).await, STORED);
+        assert!(!program.engine().is_kill_switch_engaged());
     });
 }
 

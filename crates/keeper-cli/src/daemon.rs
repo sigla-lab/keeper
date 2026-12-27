@@ -82,8 +82,8 @@ impl Data {
     }
 
     /// Keeps a copy of a package: after a restart, the deployment needs exactly
-    /// this version, whatever became of the directory it came from.
-    fn keep(&self, from: &Path, package: &Package) -> Result<()> {
+    /// this version, whatever became of the place it came from.
+    fn keep(&self, package: &Package) -> Result<()> {
         let hashes = |package: &Package| (package.component_hash, package.manifest_hash);
         let is_right = |directory: &Path| {
             Package::read(directory).is_ok_and(|copy| hashes(&copy) == hashes(package))
@@ -101,14 +101,13 @@ impl Data {
             }
         }
         fs::create_dir_all(&part).map_err(|error| named(&part, &error))?;
-        for name in ["component.wasm", "manifest.json"] {
-            let bytes = fs::read(from.join(name)).map_err(|error| named(from, &error))?;
+        for (name, bytes) in [
+            ("component.wasm", &*package.component),
+            ("manifest.json", package.manifest_text.as_bytes()),
+        ] {
             let mut file = File::create(part.join(name))?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-        }
-        if !is_right(&part) {
-            return Err(format!("{} has just changed", from.display()).into());
         }
         File::open(&part)?.sync_all()?;
         fs::rename(&part, &directory).map_err(|error| named(&directory, &error))?;
@@ -117,6 +116,14 @@ impl Data {
         }
         Ok(())
     }
+}
+
+/// The strategies that come inside this program. Those are the only ones whose publisher
+/// is certain, so a phone can start no others.
+fn built_in() -> Result<[Package; 1]> {
+    let manifest = include_str!(concat!(env!("OUT_DIR"), "/dca.json"));
+    let component = include_bytes!(concat!(env!("OUT_DIR"), "/dca.wasm"));
+    Ok([Package::new(manifest, component.to_vec())?])
 }
 
 /// Whom this Keeper trades for. Nobody, once a reset has begun.
@@ -239,7 +246,7 @@ impl Start {
         let params = package.manifest.complete_params(&read(&self.params)?)?;
         let strategy = Arc::new(host.compile(&package)?);
         let envelope = read_envelope(&self.envelope, &strategy, &params)?;
-        data.keep(&self.package, &package)?;
+        data.keep(&package)?;
         let mut id = [0; 16];
         getrandom::fill(&mut id)?;
         Ok(NewDeployment {
@@ -277,15 +284,20 @@ fn trade(data: &Data, start: Option<&Start>) -> Result<()> {
     for (id, envelope) in engine.not_loaded()? {
         engine.load(&id, data.strategy(&host, &envelope)?)?;
     }
+    for package in built_in()? {
+        // Before a phone can start it: a later version of this program has another.
+        data.keep(&package)?;
+        engine.install(Arc::new(host.compile(&package)?));
+    }
     let new = start
         .map(|start| start.deployment(&host, data))
         .transpose()?;
 
     let feed = StatusFeed::new(of_engine(&engine, clock::now())?);
     let (remote, commands) = remote();
-    let obey: Obey = Arc::new(move |command| {
+    let obey: Obey = Arc::new(move |instruction| {
         let remote = remote.clone();
-        Box::pin(async move { remote.obey(command).await })
+        Box::pin(async move { remote.obey(instruction).await })
     });
     let service = Service::new(
         RELAY,
@@ -409,5 +421,36 @@ impl CheckKeyLeaks {
         }
         println!("no key in {files} files, {bytes} bytes; {mentions} of them mention the agent");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A phone can start what is in the program, and a restart finds it again, whatever
+    /// the program brings along by then.
+    #[test]
+    fn the_strategies_in_the_program_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = Data {
+            path: directory.path().to_owned(),
+        };
+        let host = StrategyHost::new(Limits::LIVE).unwrap();
+        let [dca] = built_in().unwrap();
+        let built = host.compile(&dca).unwrap();
+        assert_eq!(built.manifest().publisher, "sigla");
+        assert_eq!(built.manifest_text(), dca.manifest_text);
+        // The second time, it is there already.
+        for _ in 0..2 {
+            data.keep(&dca).unwrap();
+        }
+        let copy = data.package(dca.component_hash, dca.manifest_hash);
+        let component = copy.join("component.wasm");
+        assert_eq!(fs::read(&component).unwrap(), dca.component);
+        // What somebody has changed is put right.
+        fs::write(&component, b"other").unwrap();
+        data.keep(&dca).unwrap();
+        assert_eq!(fs::read(&component).unwrap(), dca.component);
     }
 }

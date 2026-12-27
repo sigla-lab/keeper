@@ -33,6 +33,7 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::engine::Refusal;
 use crate::host::Failure;
 use crate::package::Hash;
 
@@ -42,7 +43,10 @@ mod reset;
 mod settings;
 mod writes;
 
+use commands::accept;
+
 pub use commands::CommandId;
+pub(crate) use commands::Mandate;
 pub use devices::{DeviceKey, Phone};
 pub use reset::{FormerAccount, ResetStage};
 pub use settings::Installation;
@@ -409,13 +413,16 @@ impl Store {
 
     /// Writes an event and what follows from it at once. Returns `false`, and
     /// writes nothing, if the log has it already.
+    ///
+    /// `command` is what asked for the event. It may be refused here.
     pub(crate) fn append(
         &mut self,
         id: &str,
         event: &Event,
         identity: Option<&str>,
         status: Status,
-    ) -> Result<bool> {
+        command: Option<Mandate>,
+    ) -> Result<Result<bool, Refusal>> {
         let (seq, time) = (to_sql(event.seq)?, to_sql(event.time)?);
         let payload = to_json(&event.payload)?;
         // The user was told that it started or stopped.
@@ -424,6 +431,11 @@ impl Store {
             EventPayload::Start(_) | EventPayload::Stop(_)
         );
         self.commit(event.time, sync, |transaction| {
+            if let Some(command) = &command
+                && !command.is_by_a_phone(transaction)?
+            {
+                return Ok(Err(Refusal::PhoneNotPinned));
+            }
             let inserted = transaction
                 .prepare_cached(
                     "INSERT INTO events VALUES (?1, ?2, ?3, ?4, ?5)
@@ -431,7 +443,7 @@ impl Store {
                 )?
                 .execute(params![id, seq, time, payload, identity])?;
             if inserted == 0 {
-                return Ok(false);
+                return Ok(Ok(false));
             }
             match &event.payload {
                 // Gone from now on: a crash must not deliver it again.
@@ -454,7 +466,10 @@ impl Store {
                 }
                 _ => {}
             }
-            Ok(true)
+            if let Some(command) = &command {
+                accept(transaction, command.id)?;
+            }
+            Ok(Ok(true))
         })
     }
 
@@ -593,6 +608,11 @@ fn corrupt(error: &dyn fmt::Display) -> StoreError {
 mod tests {
     use super::*;
 
+    fn append(store: &mut Store, event: &Event) {
+        let appended = store.append("test", event, None, Status::Running, None);
+        assert_eq!(appended.unwrap(), Ok(true));
+    }
+
     /// Settles the first event of a deployment with these intents, and tells
     /// whether that was synced.
     fn is_synced(intents: Vec<Intent>) -> bool {
@@ -615,7 +635,7 @@ mod tests {
                 at: 1000,
             }),
         };
-        store.append("test", &event, None, Status::Running).unwrap();
+        append(&mut store, &event);
         assert_eq!(store.synced, Some(1000), "the first write always is");
 
         let event = Event {
@@ -623,7 +643,7 @@ mod tests {
             time: 1000 + MAX_UNSYNCED_MS - 1,
             ..event
         };
-        store.append("test", &event, None, Status::Running).unwrap();
+        append(&mut store, &event);
         assert_eq!(store.synced, Some(1000), "an event can wait");
         store
             .settle("test", &event, &Outcome::Evaluated(intents), Some(b"state"))

@@ -228,9 +228,16 @@ impl Access {
         }
     }
 
-    /// Whether a device has a key to sign commands with.
-    pub(crate) fn is_phone(&self, key: &DeviceKey) -> bool {
-        matches!(self.0.state.borrow().devices.get(key), Some(Some(_)))
+    /// The key that commands of this device are signed with. `None` unless it is a
+    /// phone that is pinned.
+    pub(crate) fn command_key(&self, key: &DeviceKey) -> Option<[u8; 65]> {
+        let state = self.0.state.borrow();
+        Some(state.devices.get(key)?.as_ref()?.command_key)
+    }
+
+    /// The key by which phones know this Keeper.
+    pub(crate) fn identity(&self) -> [u8; 32] {
+        self.0.installation.identity.0
     }
 
     /// Waits until a device is not pinned any more.

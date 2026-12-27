@@ -8,12 +8,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use keeper_events::{CandleInterval, Decimal, IntentKind, decimal};
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 
 /// The interface this engine implements.
 const INTERFACE: &str = "sigla:strategy@0.1.0";
 const MANIFEST_VERSION: u32 = 1;
+/// JavaScript has all integers up to here.
+const LARGEST_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidManifest(String);
@@ -422,6 +425,9 @@ impl Param {
             }
             ParamKind::Integer { min, max } => {
                 let value = value.as_i64().ok_or("is not a whole number")?;
+                if value.unsigned_abs() > LARGEST_INTEGER {
+                    return Err("is too large".into());
+                }
                 within(&value, min.as_ref(), max.as_ref())
             }
             ParamKind::Boolean if value.is_boolean() => Ok(()),
@@ -442,7 +448,39 @@ fn is_market(text: &str) -> bool {
 }
 
 fn object(json: &str) -> Result<Map<String, Value>, InvalidParams> {
-    serde_json::from_str(json).map_err(|error| InvalidParams(error.to_string()))
+    serde_json::from_str::<Object>(json)
+        .map(|Object(members)| members)
+        .map_err(|error| InvalidParams(error.to_string()))
+}
+
+/// Without a name that appears twice. Other programs could take the other value.
+struct Object(Map<String, Value>);
+
+impl<'de> Deserialize<'de> for Object {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> Visitor<'de> for Members {
+            type Value = Object;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Object, A::Error> {
+                let mut members = Map::new();
+                while let Some((name, value)) = access.next_entry::<String, Value>()? {
+                    if members.contains_key(&name) {
+                        return Err(A::Error::custom(format!("{name} is there twice")));
+                    }
+                    members.insert(name, value);
+                }
+                Ok(Object(members))
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
 }
 
 #[cfg(test)]

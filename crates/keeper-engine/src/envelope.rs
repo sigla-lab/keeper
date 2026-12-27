@@ -59,18 +59,33 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// Whether this is an envelope for exactly this strategy with these
-    /// parameters.
-    pub(crate) fn check(&self, strategy: &Strategy, params: &str) -> Result<(), Refusal> {
+    /// Whether every value is one that the protocol allows.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
         let markets: BTreeSet<_> = self.markets.iter().collect();
-        let complete = !markets.is_empty()
+        !markets.is_empty()
             && markets.len() == self.markets.len()
             && self.allocated_usdc > Decimal::ZERO
             && self.max_leverage > 0
             && self.max_open_orders > 0
             && self.max_drawdown_percent > Decimal::ZERO
-            && self.max_drawdown_percent <= Decimal::ONE_HUNDRED;
-        if !complete {
+            && self.max_drawdown_percent <= Decimal::ONE_HUNDRED
+    }
+
+    /// Whether the user sees the same: numbers count as text, and markets in their
+    /// order.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        let numbers = |envelope: &Self| {
+            [envelope.allocated_usdc, envelope.max_drawdown_percent].map(|value| value.to_string())
+        };
+        self == other && numbers(self) == numbers(other)
+    }
+
+    /// Whether this is an envelope for exactly this strategy with these
+    /// parameters.
+    pub(crate) fn check(&self, strategy: &Strategy, params: &str) -> Result<(), Refusal> {
+        let markets: BTreeSet<_> = self.markets.iter().collect();
+        if !self.is_valid() {
             return Err(Refusal::InvalidEnvelope);
         }
         if self.strategy != StrategyVersion::of(strategy) {

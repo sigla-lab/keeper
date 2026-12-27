@@ -190,6 +190,7 @@ const fn pause_reason(reason: PauseReason) -> proto::PauseReason {
         PauseReason::PositionMismatch => proto::PauseReason::PositionMismatch,
         PauseReason::StrategyFailed => proto::PauseReason::StrategyFailed,
         PauseReason::DrawdownLimit => proto::PauseReason::DrawdownLimit,
+        PauseReason::KillSwitch => proto::PauseReason::KillSwitch,
     }
 }
 

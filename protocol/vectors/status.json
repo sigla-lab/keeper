@@ -205,6 +205,72 @@
       "encoded": "0801120d08abd5aad5aad5aad5aa01102b22260880ed8ba8ab34121d0a1b080112109986fdbd816e25f48688bf43f51c85761880ed8ba8ab34"
     },
     {
+      "name": "delta-paused-by-kill-switch",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "43"
+        },
+        "delta": {
+          "changedAtMs": "1798333200000",
+          "changes": [
+            {
+              "deployment": {
+                "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+                "envelope": {
+                  "strategy": {
+                    "publisher": "sigla",
+                    "id": "dca",
+                    "version": "0.1.0",
+                    "componentSha256": "MKdHlzWPVae7pyY45fZ695vlNKEbQ+XmZET5j2uYciw=",
+                    "manifestSha256": "3Jd0BjG2hn6BFpdzOYwIa6WGidfo1q5E604J0ZHEpS0="
+                  },
+                  "markets": [
+                    "BTC"
+                  ],
+                  "allocatedUsdc": "1000",
+                  "maxLeverage": 1,
+                  "maxOpenOrders": 1,
+                  "maxDrawdownPercent": "30",
+                  "paramsSha256": "9eYXbVCzNLm08kelLT7owlZ0vr1apJYWfV3zFt/oUmA="
+                },
+                "params": "{\"market\":\"BTC\",\"amount_per_purchase\":\"50\",\"total_amount\":\"1000\",\"interval\":86400,\"max_slippage\":\"0.5\"}",
+                "state": "DEPLOYMENT_STATE_PAUSED",
+                "pauseReasons": [
+                  "PAUSE_REASON_REQUESTED",
+                  "PAUSE_REASON_KILL_SWITCH"
+                ],
+                "pauseId": "qrvM3e7/ABEiM0RVZneImQ==",
+                "startedAtMs": "1798243200000",
+                "stateChangedAtMs": "1798333200000"
+              }
+            },
+            {
+              "ledger": {
+                "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+                "positions": [
+                  {
+                    "market": "BTC",
+                    "size": "0.00104",
+                    "entryPrice": "96153.8"
+                  }
+                ],
+                "fills": "2",
+                "tradedUsdc": "99.999952",
+                "realizedPnlUsdc": "0",
+                "feesUsdc": "0.094999",
+                "fundingUsdc": "-0.0125",
+                "lastFillAtMs": "1798329600000"
+              }
+            }
+          ]
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa01102b2298030880ed8ba8ab3412b50212b2020a1027a9997721aa170df6f38add8c64ea8c128e010a570a057369676c6112036463611a05302e312e30222030a74797358f55a7bba72638e5f67af79be534a11b43e5e66444f98f6b98722c2a20dc97740631b6867e81169773398c086ba58689d7e8d6ae44eb4e09d191c4a52d12034254431a043130303020012801320233303a20f5e6176d50b334b9b4f247a52d3ee8c25674bebd5aa496167d5df316dfe852601a677b226d61726b6574223a22425443222c22616d6f756e745f7065725f7075726368617365223a223530222c22746f74616c5f616d6f756e74223a2231303030222c22696e74657276616c223a38363430302c226d61785f736c697070616765223a22302e35227d20022a0201053210aabbccddeeff001122334455667788993880d896fdaa344080ed8ba8ab3412571a550a1027a9997721aa170df6f38add8c64ea8c12170a034254431207302e30303130341a0739363135332e3830023a0939392e3939393935324201304a08302e30393439393952072d302e30313235588090b0a6ab34"
+    },
+    {
       "name": "delta-packages",
       "type": "sigla.keeper.status.v1.StatusUpdate",
       "json": {

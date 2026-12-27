@@ -1220,6 +1220,38 @@ fn a_phone_resumes_only_what_can_trade() {
     });
 }
 
+/// A restart, a release and time change nothing until the phone resumes.
+#[test]
+fn a_deployment_trades_again_only_when_the_phone_resumes_it() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 70).await;
+        machine.venue.by_hand(|venue| venue.is_offline = true);
+        let asked = Instant::now();
+        assert_eq!(tell(&mut program, &remote, engage(2)).await, STORED);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        machine.venue.by_hand(|venue| venue.is_offline = false);
+        drop((program, remote));
+
+        let (mut program, remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 100).await;
+        let sent = machine.venue.0.borrow().sent.len();
+        let release = machine.approved(3, &program, Loosening::ReleaseKillSwitch);
+        assert_eq!(tell(&mut program, &remote, release).await, STORED);
+        machine.run(&mut program, 200).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::KillSwitch]);
+        assert_eq!(machine.venue.0.borrow().sent.len(), sent);
+
+        let resume = machine.resume(4, &program, false);
+        assert_eq!(tell(&mut program, &remote, resume).await, STORED);
+        machine.run(&mut program, 600).await;
+        assert_bought_four_times(&machine, &program);
+    });
+}
+
 /// It needs nothing from Hyperliquid but the time.
 #[test]
 fn a_phone_releases_the_kill_switch() {
@@ -1461,6 +1493,11 @@ fn a_reset_leaves_the_kill_switch_as_the_user_had_it() {
             let (is_done, _) = wind_down(&machine).await;
             assert!(is_done);
             assert_eq!(open_prices(&machine), [60_000, 39_000].map(Decimal::from));
+
+            // Only the user's kill switch has paused anything.
+            let engine = machine.engine();
+            let pause = engine.ledger("test").unwrap().pause();
+            assert_eq!(pause.is_some(), is_engaged);
 
             let started = begin_again(&machine).await;
             assert_eq!(machine.engine().kill_switch(), before);

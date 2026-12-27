@@ -38,11 +38,12 @@ pub struct Pause {
     deployment: String,
 }
 
-/// Engages the kill switch: cancels the orders of all deployments that would open
+/// Engages the kill switch: pauses all deployments, cancels their orders that would open
 /// something, and lets nothing through that is not reducing risk.
 ///
 /// Positions stay, and so do the orders that protect them. Orders that were not
-/// placed by Keeper are not touched. Only a paired phone can take it back.
+/// placed by Keeper are not touched. Only a paired phone can take it back, and then has to
+/// resume each deployment.
 #[derive(clap::Args)]
 pub struct KillSwitch {
     #[command(flatten)]
@@ -189,7 +190,9 @@ fn unknown(id: &str) -> Box<dyn Error> {
 fn tell(what: &Tightening, durability: Durability) -> Result<()> {
     match what {
         Tightening::Pause(id) => println!("The deployment {id} is paused."),
-        Tightening::EngageKillSwitch => println!("The kill switch is engaged."),
+        Tightening::EngageKillSwitch => {
+            println!("The kill switch is engaged, and every deployment is paused.");
+        }
     }
     println!("Positions and the orders that protect them stay. Only a paired phone can undo this.");
     match durability {

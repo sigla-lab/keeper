@@ -382,6 +382,9 @@ impl Engine {
                 stale: false,
             },
         );
+        // The kill switch may have been engaged without this deployment, or the program
+        // ended before the pause was stored.
+        self.pause_for_kill_switch(id);
         Ok(())
     }
 
@@ -435,7 +438,8 @@ impl Engine {
         envelope.check(&strategy, params)?;
         self.check_markets_free(&envelope)?;
 
-        let ledger = Ledger::new(envelope.allocated_usdc);
+        let mut ledger = Ledger::new(envelope.allocated_usdc);
+        ledger.engagement = self.kill_switch.map(|state| state.engagement);
         let start = Start {
             cause: StartCause::Deployed,
             markets,
@@ -984,7 +988,11 @@ impl Engine {
             return Err(obstacle.refusal().into());
         }
 
-        let lost_timers = account.ledger.lost_timers.clone();
+        // Once the start is in the log, nothing may be left that only memory knows of: a
+        // restart would find the pause of the kill switch missing.
+        let ledger = account.ledger.clone();
+        self.advance(id, now, ledger, &Progress::default())?;
+        let lost_timers = self.account(id)?.ledger.lost_timers.clone();
         let start = EventPayload::Start(Start {
             cause: StartCause::Resumed,
             markets,
@@ -999,8 +1007,8 @@ impl Engine {
     }
 
     /// From now on only writes that reduce risk go out, and the opening orders at
-    /// Hyperliquid are cancelled by the next requests. Engaging it again counts as
-    /// another engagement.
+    /// Hyperliquid are cancelled by the next requests. Every deployment is paused, and
+    /// stays so after the release. Engaging it again counts as another engagement.
     ///
     /// It is in force when this returns, even if it could not be stored.
     pub fn engage_kill_switch(&mut self, now: Timestamp) -> Durability {
@@ -1014,20 +1022,48 @@ impl Engine {
             changed_at: now,
         };
         self.kill_switch = Some(state);
-        let mut result = durability(&self.store.set_kill_switch(&state, command));
+        // Once this is stored, so is every pause that follows from it: whoever loads a
+        // deployment finds out that it is missing.
+        let result = durability(&self.store.set_kill_switch(&state, command));
         let ids: Vec<_> = self.accounts.keys().cloned().collect();
-        if let Some(reason) = Standing::PAUSED_BY_KILL_SWITCH {
-            for id in &ids {
-                if !matches!(
-                    self.pause(id, now, reason, "the kill switch was engaged"),
-                    Ok(Durability::Stored)
-                ) {
-                    result = Durability::InMemoryOnly;
-                }
-            }
+        for id in &ids {
+            self.pause_for_kill_switch(id);
         }
         self.withdraw_all();
         result
+    }
+
+    /// Adds the pause that belongs to the latest engagement of the kill switch, if it is
+    /// missing, whether or not the switch was released since. It is in force when this
+    /// returns. If it cannot be stored, it is found missing again after a restart.
+    fn pause_for_kill_switch(&mut self, id: &str) {
+        let Some(state) = self.kill_switch else {
+            return;
+        };
+        // After an error, the deployment does not know for sure.
+        let end = self.store.last(id).ok().flatten();
+        let Some(account) = self.accounts.get_mut(id) else {
+            return;
+        };
+        if account.deployment.status() == Status::Ended
+            || account.ledger.engagement == Some(state.engagement)
+        {
+            return;
+        }
+        let after = end.map_or_else(|| account.deployment.end_of_log(), |(seq, _)| seq);
+        account.ledger.engagement = Some(state.engagement);
+        account.ledger.add_pause(
+            after,
+            state.changed_at,
+            PauseReason::KillSwitch,
+            "the kill switch was engaged".to_owned(),
+        );
+        // Nobody may know what time it is, so this is that of the log.
+        let time = account.deployment.last_time();
+        drop(self.refresh(id).and_then(|()| {
+            let ledger = self.account(id)?.ledger.clone();
+            self.advance(id, time, ledger, &Progress::default())
+        }));
     }
 
     /// Stops everything the way the kill switch does, for as long as this engine is
@@ -1038,8 +1074,8 @@ impl Engine {
         self.withdraw_all();
     }
 
-    /// Takes the kill switch back. Deployments that are not paused may open
-    /// positions again.
+    /// Takes the kill switch back. That lets nothing trade: every deployment stays paused
+    /// until it is resumed.
     pub fn release_kill_switch(&mut self, now: Timestamp) -> Result<(), Error> {
         self.release(None, now)
     }

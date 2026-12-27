@@ -6,6 +6,7 @@ use keeper_protocol::context;
 use keeper_protocol::sigla::keeper::command::v1::{
     ReleaseKillSwitch, ResumeDeployment, StartDeployment,
 };
+use keeper_protocol::sigla::keeper::status::v1::PauseReason;
 use p256::ecdsa::Signature;
 
 use super::*;
@@ -418,6 +419,19 @@ async fn only_a_signature_takes_the_kill_switch_back() {
     assert!(!stage.is_engaged());
     let again = reason(&phone, release(&stage.release(7))).await;
     assert_eq!(again, Reason::WrongState);
+
+    // That alone lets nothing trade. The deployment has to be resumed as well.
+    let bought = stage.fills();
+    stage.minutes(2);
+    let deployment = stage.status().deployments.remove(0);
+    assert_eq!(deployment.state(), DeploymentState::Paused);
+    let reasons: Vec<_> = deployment.pause_reasons().collect();
+    assert_eq!(reasons, [PauseReason::KillSwitch]);
+    assert_eq!(stage.fills(), bought);
+    let resumed = resume(&stage.resume(9)).encode_to_vec();
+    assert_durable(&send(&phone, resumed).await);
+    stage.minutes(2);
+    assert!(stage.fills() > bought);
 
     // A repeat does not take back the next engagement.
     assert_durable(&send(&browser, engage(8).encode_to_vec()).await);

@@ -74,6 +74,8 @@ pub enum PauseReason {
     StrategyFailed,
     /// The equity fell as far as the envelope allows.
     DrawdownLimit,
+    /// The kill switch was engaged. Its release does not end the pause.
+    KillSwitch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +365,9 @@ pub struct Ledger {
     pub(crate) pause: Option<Pause>,
     /// The id of the last pause. Stays when the deployment goes on.
     last_pause: Option<StopId>,
+    /// The latest engagement of the kill switch that has paused this, or that was over
+    /// before the start. While the kill switch has a later one, a pause is missing.
+    pub(crate) engagement: Option<StopId>,
     pub(crate) markets: BTreeMap<String, MarketState>,
     pub(crate) orders: BTreeMap<IntentKey, Order>,
     /// Before fees and funding.
@@ -399,6 +404,7 @@ impl Ledger {
             deployed_at: 0,
             pause: None,
             last_pause: None,
+            engagement: None,
             markets: BTreeMap::new(),
             orders: BTreeMap::new(),
             realized_pnl: Decimal::ZERO,
@@ -513,8 +519,8 @@ impl Ledger {
 
     /// Adds a reason to pause. Tells whether that changed anything.
     ///
-    /// A request always counts as a new pause: whoever makes it must be able to
-    /// rely on it that no command signed earlier ends it.
+    /// A request and the kill switch always count as a new pause: whoever stops
+    /// something must be able to rely on it that no command signed earlier ends it.
     pub(crate) fn add_pause(
         &mut self,
         after: u64,
@@ -525,7 +531,7 @@ impl Ledger {
         let mut causes = self
             .pause
             .take_if(|pause| {
-                reason == PauseReason::Requested
+                matches!(reason, PauseReason::Requested | PauseReason::KillSwitch)
                     || pause.causes.iter().all(|cause| cause.reason != reason)
             })
             .map_or_else(Vec::new, |pause| pause.causes);
@@ -553,15 +559,29 @@ impl Ledger {
         }
     }
 
-    /// Takes over a pause that could not be stored.
+    /// Takes over a pause that could not be stored. Reasons that only the store knows of
+    /// stay.
     pub(crate) fn keep_pause_of(&mut self, other: &Self) {
         if other
             .pause
             .as_ref()
             .is_some_and(|pause| pause.after >= self.started)
         {
+            let known = self
+                .pause
+                .take()
+                .map_or_else(Vec::new, |pause| pause.causes);
             self.pause.clone_from(&other.pause);
+            if let Some(pause) = &mut self.pause {
+                let is_new = |cause: &PauseCause| {
+                    let mut causes = pause.causes.iter();
+                    causes.all(|other| other.reason != cause.reason)
+                };
+                let known: Vec<_> = known.into_iter().filter(is_new).collect();
+                pause.causes.splice(0..0, known);
+            }
             self.last_pause = other.last_pause;
+            self.engagement = other.engagement;
         }
         self.drawdown_reached |= other.drawdown_reached;
     }

@@ -43,6 +43,11 @@ The device keeps the status together with its cursor and stores both in one step
   may have skipped something the new one understands.
 - An update with an enum value or a change the device does not know is not an error.
   Show such a state as unknown, never as the nearest known one, and take the cursor.
+  A pause with a reason the device does not know is still a pause: it shows the
+  deployment as paused, names the reasons it knows, and says that there is another one
+  which a newer version of the app can name. `PAUSE_REASON_KILL_SWITCH` is such a reason
+  for apps from before it was added. The pause can be resumed as usual, since Keeper
+  decides whether that is allowed.
 
 ## Generations
 

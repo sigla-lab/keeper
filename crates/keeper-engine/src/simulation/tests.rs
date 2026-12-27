@@ -614,47 +614,274 @@ candle-1 place hold buy 0.001 91000 ioc
 
 // ---- The kill switch ----
 
+/// The release leads to no trade. The deployment has to be resumed as well.
 #[test]
-fn the_kill_switch_lets_only_what_reduces_risk_through() {
+fn a_deployment_stays_paused_after_the_kill_switch_is_released() {
     let mut stage = Stage::new(&format!(
         "{HOLD}
         candle-2 place resting buy 0.001 80000 gtc
-        candle-3 place more buy 0.001 91000 ioc
-        candle-3 leverage l2 2
-        candle-3 modify larger resting 0.002 -
-        candle-3 place protection sell 0.001 99000 gtc reduce-only
-        candle-4 cancel undo resting
-        candle-4 place way-out sell 0.0004 89000 ioc reduce-only
-        candle-5 place again buy 0.001 91000 ioc"
+        candle-2 place protection sell 0.001 99000 gtc reduce-only
+        stop place late buy 0.001 91000 ioc
+        stop place way-out sell 0.0004 89000 ioc reduce-only
+        resume leverage again 1
+        candle-3 place more buy 0.001 91000 ioc"
     ));
     stage.flat("90000");
     stage.flat("90000");
-    assert_eq!(stage.engine().engage_kill_switch(1), Durability::Stored);
-
-    stage.flat("90000");
-    // What was on the book before is gone, unless it reduces the risk.
+    let now = stage.now();
+    let engaged = stage.engine().engage_kill_switch(now);
+    assert_eq!(engaged, Durability::Stored);
+    stage.simulation.exchange().unwrap();
+    // What reduces risk goes through, also when the strategy hears that it is paused.
+    let expected = [("late".to_owned(), "kill-switch".to_owned())];
+    assert_eq!(rejections(&stage.simulation, "test"), expected);
+    let size = stage.simulation.venue.position("BTC");
+    assert_eq!(size, number("0.0006"));
     assert_eq!(stage.book(), ["protection"]);
-    stage.flat("90000");
-    assert_eq!(stage.book(), ["protection"]);
-    assert_eq!(stage.simulation.venue.position("BTC"), number("0.0006"));
-    let refusals = [
-        ("more", "kill-switch"),
-        ("l2", "kill-switch"),
-        ("larger", "order-not-open"),
-        ("undo", "order-not-open"),
-    ]
-    .map(|(key, code)| (key.to_owned(), code.to_owned()));
-    assert_eq!(rejections(&stage.simulation, "test"), refusals);
+    assert_eq!(refused(stage.resume()), Refusal::KillSwitchEngaged);
 
-    // Not paused, so it goes on by itself.
+    let now = stage.now();
+    stage.engine().release_kill_switch(now).unwrap();
+    for _ in 0..3 {
+        stage.flat("90000");
+    }
+    assert_eq!(stage.pause_reasons(), [PauseReason::KillSwitch]);
+    assert!(!stage.engine().may_open("test"));
+    assert_eq!(stage.simulation.venue.position("BTC"), size);
+    let mut stage = stage.restart();
+    assert_eq!(stage.pause_reasons(), [PauseReason::KillSwitch]);
+
+    stage.resume().unwrap();
+    // That it was resumed is still so after another restart.
+    let mut stage = stage.restart();
     assert_eq!(stage.pause_reasons(), []);
-    stage.engine().release_kill_switch(2).unwrap();
     stage.flat("90000");
     assert_eq!(stage.simulation.venue.position("BTC"), number("0.0016"));
     assert_consistent(&stage.simulation, "test");
 }
 
-/// The switch does what a pause does to the orders, without pausing anybody.
+/// Every deployment, and each of them goes on by itself.
+#[test]
+fn the_kill_switch_pauses_every_deployment() {
+    let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+    let info = |market: &str| MarketInfo {
+        market: market.into(),
+        ..markets().remove(0)
+    };
+    let start = |engine: &mut Engine, market: &str| {
+        let (strategy, params) = puppet("");
+        let params = params.replace("BTC", market);
+        let envelope = Envelope {
+            markets: vec![market.into()],
+            ..envelope(&strategy, &params)
+        };
+        let origin = Origin::Phone;
+        let markets = vec![info(market)];
+        engine
+            .start(
+                origin,
+                market,
+                START,
+                strategy,
+                envelope,
+                &params,
+                markets,
+                vec![],
+            )
+            .unwrap();
+    };
+    start(&mut engine, "BTC");
+    start(&mut engine, "ETH");
+    let _ = engine.engage_kill_switch(START);
+    engine.release_kill_switch(START).unwrap();
+    assert!(!engine.may_open("BTC") && !engine.may_open("ETH"));
+    let resumed = engine.resume("ETH", START, vec![info("ETH")], vec![], false);
+    resumed.unwrap();
+    assert!(!engine.may_open("BTC") && engine.may_open("ETH"));
+    // One that is new was not there when it was engaged.
+    start(&mut engine, "SOL");
+    assert!(engine.may_open("SOL"));
+}
+
+/// Whichever comes first, the kill switch neither hides a reason nor lifts what follows
+/// from it.
+#[test]
+fn the_kill_switch_keeps_the_other_reasons() {
+    use PauseReason::{DrawdownLimit, KillSwitch, PositionMismatch, Requested};
+    let pause = |stage: &mut Stage, reason| {
+        let now = stage.now();
+        let _ = stage.engine().pause("test", now, reason, "").unwrap();
+    };
+    for is_first in [true, false] {
+        for reason in [Requested, PositionMismatch] {
+            let mut stage = Stage::new("");
+            let now = stage.now();
+            if is_first {
+                pause(&mut stage, reason);
+            }
+            let _ = stage.engine().engage_kill_switch(now);
+            if !is_first {
+                pause(&mut stage, reason);
+            }
+            stage.engine().release_kill_switch(now).unwrap();
+            let mut stage = stage.restart();
+            let mut expected = [reason, KillSwitch];
+            if !is_first {
+                expected.reverse();
+            }
+            assert_eq!(stage.pause_reasons(), expected);
+            if reason == PositionMismatch {
+                assert_eq!(refused(stage.resume()), Refusal::PositionMismatch);
+                let accepted = stage.engine().resume("test", now, markets(), vec![], true);
+                accepted.unwrap();
+            } else {
+                stage.resume().unwrap();
+            }
+            assert_eq!(stage.pause_reasons(), []);
+        }
+    }
+
+    let mut stage = Stage::with(HOLD, |envelope| {
+        envelope.max_drawdown_percent = number("1");
+    });
+    stage.flat("90000");
+    stage.flat("70000");
+    assert_eq!(stage.pause_reasons(), [DrawdownLimit]);
+    let now = stage.now();
+    let _ = stage.engine().engage_kill_switch(now);
+    stage.engine().release_kill_switch(now).unwrap();
+    let mut stage = stage.restart();
+    assert_eq!(stage.pause_reasons(), [DrawdownLimit, KillSwitch]);
+    assert_eq!(refused(stage.resume()), Refusal::DrawdownLimit);
+}
+
+/// The way of the command line while nothing runs: it does not load the deployments.
+/// Even the release may happen before anybody does.
+#[test]
+fn a_kill_switch_engaged_without_the_deployment_pauses_it() {
+    for is_released_first in [true, false] {
+        let stage = Stage::new("");
+        let Stage {
+            simulation,
+            strategy,
+            ..
+        } = stage;
+        let mut engine = Engine::open(simulation.engine.into_store()).unwrap();
+        assert_eq!(engine.engage_kill_switch(START), Durability::Stored);
+        if is_released_first {
+            engine.release_kill_switch(START).unwrap();
+        }
+        let mut engine = Engine::open(engine.into_store()).unwrap();
+        engine.load("test", strategy.clone()).unwrap();
+        if !is_released_first {
+            engine.release_kill_switch(START).unwrap();
+        }
+        assert!(!engine.may_open("test"));
+        let pause = engine.ledger("test").unwrap().pause().unwrap().clone();
+        assert_eq!(pause.causes[0].reason, PauseReason::KillSwitch);
+        // A phone may have signed for this one already.
+        let mut engine = Engine::open(engine.into_store()).unwrap();
+        engine.load("test", strategy.clone()).unwrap();
+        assert_eq!(engine.ledger("test").unwrap().pause(), Some(&pause));
+
+        engine.poll(START).unwrap();
+        let resumed = engine.resume("test", START, markets(), vec![], false);
+        resumed.unwrap();
+        let mut engine = Engine::open(engine.into_store()).unwrap();
+        engine.load("test", strategy).unwrap();
+        assert!(engine.may_open("test"));
+    }
+}
+
+/// The disk fails, or the program ends, at any moment of it. Unless the switch itself is
+/// lost with the program, which its answer says, the deployment is paused afterwards.
+#[test]
+fn a_kill_switch_that_is_not_stored_in_full_still_pauses() {
+    let script = format!("{HOLD}candle-2 place low buy 0.001 80000 gtc");
+    let paused = [PauseReason::KillSwitch];
+    let mut moments = 0;
+    for commits in 1.. {
+        let mut stage = Stage::new(&script);
+        stage.flat("90000");
+        stage.flat("90000");
+        stage.engine().store_for_tests().commits_left = Some(commits);
+        let now = stage.now();
+        let _ = stage.engine().engage_kill_switch(now);
+        let is_over = stage.engine().store_for_tests().commits_left.is_some();
+        stage.engine().store_for_tests().commits_left = None;
+        // The program ends here.
+        let mut stage = stage.restart();
+        assert_eq!(stage.pause_reasons(), paused, "{commits}");
+        stage.engine().release_kill_switch(now).unwrap();
+        stage.flat("90000");
+        assert_eq!(stage.book(), [""; 0]);
+        let mut stage = stage.restart();
+        assert_eq!(stage.pause_reasons(), paused, "{commits}");
+        stage.resume().unwrap();
+        assert_eq!(stage.restart().pause_reasons(), [], "{commits}");
+        if is_over {
+            break;
+        }
+        moments += 1;
+    }
+    assert!(moments > 1, "{moments}");
+
+    // Nothing is stored, and the program goes on.
+    let mut stage = Stage::new(&script);
+    stage.flat("90000");
+    stage.engine().store_for_tests().disk_full = true;
+    let now = stage.now();
+    let engaged = stage.engine().engage_kill_switch(now);
+    assert_eq!(engaged, Durability::InMemoryOnly);
+    assert_eq!(stage.pause_reasons(), paused);
+    stage.engine().store_for_tests().disk_full = false;
+    stage.engine().release_kill_switch(now).unwrap();
+    assert!(!stage.engine().may_open("test"));
+    let mut stage = stage.restart();
+    assert_eq!(stage.pause_reasons(), paused);
+    stage.flat("90000");
+    assert_eq!(stage.simulation.venue.arrived().len(), 1);
+}
+
+/// A second engagement is another pause, and the same command again is not.
+#[test]
+fn engaging_the_kill_switch_again_names_another_pause() {
+    let mut stage = Stage::new("");
+    let pause = |stage: &Stage| {
+        let ledger = stage.engine_ref().ledger("test").unwrap();
+        ledger.pause().unwrap().clone()
+    };
+    let engage = |id: u8| Command {
+        id: [id; 16],
+        what: Tightening::EngageKillSwitch,
+    };
+    assert_eq!(stage.engine().obey(START, &engage(1)).unwrap(), STORED);
+    let first = pause(&stage);
+    let repeated = stage.engine().obey(START, &engage(1)).unwrap();
+    assert_eq!(repeated, Verdict::Repeated(Ok(())));
+    assert_eq!(pause(&stage), first);
+    assert_eq!(stage.engine().obey(START, &engage(2)).unwrap(), STORED);
+    let second = pause(&stage);
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.causes, first.causes);
+    // The release changes nothing about it.
+    stage.engine().release_kill_switch(START).unwrap();
+    assert_eq!(pause(&stage), second);
+}
+
+/// A reset stops everything, but nobody has engaged the kill switch.
+#[test]
+fn a_halt_leaves_no_pause_behind() {
+    let mut stage = Stage::new("");
+    stage.engine().halt();
+    assert!(!stage.engine().may_open("test"));
+    assert_eq!(stage.pause_reasons(), []);
+    let mut stage = stage.restart();
+    assert_eq!(stage.pause_reasons(), []);
+    assert!(stage.engine().may_open("test"));
+}
+
+/// The switch does what a pause does to the orders.
 #[test]
 fn the_kill_switch_withdraws_opening_orders_and_keeps_the_rest() {
     let mut stage = Stage::new(&format!(
@@ -676,7 +903,7 @@ fn the_kill_switch_withdraws_opening_orders_and_keeps_the_rest() {
     stage.simulation.exchange().unwrap();
     assert_eq!(stage.book(), ["protection"]);
     assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
-    assert_eq!(stage.pause_reasons(), []);
+    assert_eq!(stage.pause_reasons(), [PauseReason::KillSwitch]);
     assert_consistent(&stage.simulation, "test");
 }
 
@@ -706,12 +933,22 @@ fn dca_does_not_buy_while_the_kill_switch_is_engaged() {
     let _ = simulation.engine.engage_kill_switch(1);
     run(&mut simulation, "dca", &inputs[2..4]);
     assert_eq!(orders(&simulation).len(), bought);
-    let rejected = rejections(&simulation, "dca");
-    assert!(!rejected.is_empty());
-    assert!(rejected.iter().all(|(_, code)| code == "kill-switch"));
 
     simulation.engine.release_kill_switch(2).unwrap();
-    run(&mut simulation, "dca", &inputs[4..]);
+    run(&mut simulation, "dca", &inputs[4..6]);
+    assert_eq!(orders(&simulation).len(), bought, "not without the user");
+    let (now, size) = (simulation.now(), simulation.venue.position("BTC"));
+    let position = Position {
+        market: "BTC".into(),
+        size,
+        entry_price: number("87500"),
+    };
+    let positions = vec![position];
+    let resumed = simulation
+        .engine
+        .resume("dca", now, markets(), positions, false);
+    resumed.unwrap();
+    run(&mut simulation, "dca", &inputs[6..]);
     assert_eq!(orders(&simulation).len(), 4, "the money was still there");
 }
 
@@ -764,7 +1001,8 @@ fn the_kill_switch_survives_a_restart_and_blocks_starts() {
         second.engagement
     );
     // Releasing it does not resume anybody.
-    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+    let reasons = [PauseReason::Requested, PauseReason::KillSwitch];
+    assert_eq!(stage.pause_reasons(), reasons);
 }
 
 /// Stopping has to work even if the disk does not.
@@ -828,7 +1066,8 @@ fn a_command_is_carried_out_once() {
     let pause = pause_command(2, "test");
     assert_eq!(stage.engine().obey(1, &engage).unwrap(), STORED);
     assert_eq!(stage.engine().obey(START, &pause).unwrap(), STORED);
-    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+    let reasons = [PauseReason::KillSwitch, PauseReason::Requested];
+    assert_eq!(stage.pause_reasons(), reasons);
 
     // Somebody has undone both when the repeats arrive.
     stage.engine().release_kill_switch(2).unwrap();
@@ -866,7 +1105,8 @@ fn a_command_that_cannot_be_stored_is_in_force_and_leaves_no_trace() {
     }
     assert!(stage.engine().is_kill_switch_engaged());
     assert!(!stage.engine().may_open("test"));
-    assert_eq!(stage.pause_reasons(), [PauseReason::Requested]);
+    let reasons = [PauseReason::KillSwitch, PauseReason::Requested];
+    assert_eq!(stage.pause_reasons(), reasons);
 
     stage.engine().store_for_tests().disk_full = false;
     stage.engine().release_kill_switch(START).unwrap();

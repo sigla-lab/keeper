@@ -144,9 +144,23 @@ fn a_reset_is_not_done_by_mistake() {
     let error = refused_with(nothing.path(), "reset", &["--yes"]);
     assert!(error.contains("no Keeper"), "{error}");
     let (data, store) = installed();
-    let error = refused(data.path(), "reset");
-    assert!(error.contains("asks a question"), "{error}");
+    // It shows what there is, and without an answer it changes nothing.
+    let output = keeperd(data.path(), "reset", &[]);
+    assert!(!output.status.success());
+    let (out, error) = (output.stdout, output.stderr);
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("no position and no order")
+    );
+    assert!(
+        String::from_utf8(error)
+            .unwrap()
+            .contains("asks a question")
+    );
     assert_eq!(store.reset_stage().unwrap(), None);
+    assert!(store.installation().unwrap().is_some());
+    assert_eq!(Engine::open(store).unwrap().kill_switch(), None);
 }
 
 #[test]

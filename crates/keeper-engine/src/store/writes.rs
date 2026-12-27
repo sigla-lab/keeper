@@ -186,6 +186,16 @@ impl Store {
         .transpose()
     }
 
+    /// The ledger of every deployment that something trades for. Can be read while an
+    /// [`Engine`](crate::Engine) runs on the same file.
+    pub fn books(&self) -> Result<Vec<Ledger>> {
+        let mut books = Vec::new();
+        for id in self.ledgers()? {
+            books.extend(self.ledger(&id)?.map(|(_, _, ledger)| ledger));
+        }
+        Ok(books)
+    }
+
     /// The ids of all deployments that have a ledger.
     pub(crate) fn ledgers(&self) -> Result<Vec<String>> {
         self.connection

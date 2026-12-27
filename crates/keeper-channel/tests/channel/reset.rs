@@ -1,6 +1,7 @@
 //! "Reset" in `protocol/pairing.md`: what is left afterwards, and what happens if it
 //! is interrupted.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -102,7 +103,7 @@ async fn leaves_only_the_books(keys: &impl Keys, identity: Arc<IdentityKey>) {
 
     stage.keeper.stop();
     let mut store = stage.store();
-    reset(&stage.relay.url, keys, &mut store, &|_| {})
+    reset(&stage.relay.url, keys, &mut store, async {}, &|_| {})
         .await
         .unwrap();
     assert_reset(&store);
@@ -174,7 +175,16 @@ async fn a_reset_that_is_interrupted_can_only_be_finished() {
     // It ends while the relay is asked.
     stage.relay.mute(true);
     let mut store = stage.store();
-    let asked = reset(url, &keys, &mut store, &|_| {});
+    let withdrawn = Cell::new(0);
+    // The last moment at which orders can be cancelled.
+    let withdraw = async || {
+        withdrawn.set(withdrawn.get() + 1);
+        let store = stage.store();
+        assert_eq!(store.reset_stage().unwrap(), Some(ResetStage::Begun));
+        assert!(keys.identity.lock().unwrap().is_some());
+        assert_ne!(stage.relay.link(), 0);
+    };
+    let asked = reset(url, &keys, &mut store, withdraw(), &|_| {});
     let ended = timeout(Duration::from_millis(500), asked).await;
     assert!(ended.is_err());
     let mut store = stage.store();
@@ -184,7 +194,8 @@ async fn a_reset_that_is_interrupted_can_only_be_finished() {
     // The relay ends the link, and then the keys cannot be destroyed.
     stage.relay.mute(false);
     *keys.failures.lock().unwrap() = 1;
-    let failed = reset(url, &keys, &mut store, &|_| {}).await;
+    let failed = reset(url, &keys, &mut store, withdraw(), &|_| {}).await;
+    assert_eq!(withdrawn.get(), 2);
     assert!(matches!(failed, Err(ResetError::Keys(_))), "{failed:?}");
     let mut store = stage.store();
     assert_eq!(store.reset_stage().unwrap(), Some(ResetStage::Unlinked));
@@ -194,7 +205,9 @@ async fn a_reset_that_is_interrupted_can_only_be_finished() {
     // nobody could.
     keys.destroy_all().unwrap();
     let tickets = stage.relay.tickets().len();
-    reset(url, &keys, &mut store, &|_| {}).await.unwrap();
+    let done = reset(url, &keys, &mut store, withdraw(), &|_| {});
+    done.await.unwrap();
+    assert_eq!(withdrawn.get(), 2, "there is no key for it any more");
     assert_reset(&store);
     assert_eq!(stage.relay.tickets().len(), tickets);
 }
@@ -210,7 +223,7 @@ async fn a_link_that_is_over_does_not_hold_up_a_reset() {
     let lines: Mutex<Vec<String>> = Mutex::default();
     let report = |line: &str| lines.lock().unwrap().push(line.to_owned());
     let mut store = stage.store();
-    let done = reset(&stage.relay.url, &keys, &mut store, &report);
+    let done = reset(&stage.relay.url, &keys, &mut store, async {}, &report);
     timeout(Duration::from_secs(10), done)
         .await
         .unwrap()
@@ -232,7 +245,9 @@ async fn a_reset_works_without_the_relay() {
     drop(closed);
     // It tries for a while.
     tokio::time::pause();
-    reset(&url, &keys, &mut store, &|_| {}).await.unwrap();
+    reset(&url, &keys, &mut store, async {}, &|_| {})
+        .await
+        .unwrap();
     assert_reset(&store);
 }
 

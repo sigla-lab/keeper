@@ -25,6 +25,7 @@ mod remote;
 mod start;
 #[cfg(test)]
 mod tests;
+mod wind_down;
 
 pub use action::OPENING_LIFETIME_MS;
 pub use clock::MAX_SKEW_MS;
@@ -32,3 +33,4 @@ pub use exchange::{Events, Exchange, Hyperliquid};
 pub use live::{Live, LiveError, Observer, Report};
 pub use remote::{Commands, Remote, remote};
 pub use start::{AGENT_NAME, NewDeployment, NotReady};
+pub use wind_down::{Holdings, WITHDRAW_WITHIN, withdraw};

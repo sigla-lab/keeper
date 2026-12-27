@@ -260,18 +260,25 @@ sends `EstablishLink` for the first pinned phone that connects.
 ## Reset
 
 A reset is the way back when the phone is lost, and it takes no permission but that of
-the user who runs Keeper. It makes K another Keeper. In this order:
+the user who runs Keeper. It makes K another Keeper. K first shows the user which
+positions and orders it has, and that it will not look after them any more. Once the user
+has agreed, in this order:
 
 1. K writes down that a reset has begun. From then on it does not connect, trade, pair
    or make keys until the reset is finished.
-2. K sends `RevokeLink` with its stored generation and waits for `LinkRevoked`, which
+2. K engages the kill switch and cancels its own unfilled orders that would open
+   something. Nobody can do that for the user once the agent key is gone. K waits at most
+   30 seconds, goes on whatever came of it, and tells the user what is left at
+   Hyperliquid: positions, orders that only reduce them, orders it could not cancel, and
+   orders of which it does not know. It does not touch orders placed by hand.
+3. K sends `RevokeLink` with its stored generation and waits for `LinkRevoked`, which
    the relay sends only after storing that the generation is over. A ticket refused with
    `LINK_REVOKED` means the same. If the relay cannot be reached within 20 seconds, K
    goes on without it: whoever controls the relay must not be able to prevent a reset,
    and nobody can use the link without the identity key.
-3. K destroys the agent key and the identity key. The channel key is in memory only and
+4. K destroys the agent key and the identity key. The channel key is in memory only and
    is gone already.
-4. In one transaction, K forgets the pinned devices, the paired state, the link
+5. In one transaction, K forgets the pinned devices, the paired state, the link
    generation, the ids of commands, every deployment envelope, and that a reset has
    begun. The account, the ledger and the kill switch stay.
 
@@ -280,7 +287,8 @@ and use the old agent key with the trust that a new Keeper has in its command li
 reset that is interrupted goes on with the step it was in when it is run again.
 
 Without an envelope nothing trades for a deployment. Afterwards K makes new keys, and
-the user pairs, approves the new agent and starts deployments again.
+the user pairs, approves the new agent, releases the kill switch and starts deployments
+again.
 
 ## The four cases
 

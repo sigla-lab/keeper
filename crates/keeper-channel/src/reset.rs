@@ -1,7 +1,7 @@
 //! Makes a Keeper forget who it is: "Reset" in `protocol/pairing.md`.
 //!
-//! The order matters. The relay can only be told while the identity key exists, and
-//! this Keeper may only count as unpaired once no key is left. Every step can be
+//! The order matters. Orders can only be cancelled while the agent key exists, the
+//! relay can only be told while the identity key exists, and this Keeper may only count as unpaired once no key is left. Every step can be
 //! done again, so whoever was interrupted runs the whole thing once more.
 
 use std::fmt;
@@ -57,17 +57,23 @@ impl From<StoreError> for ResetError {
 /// Resets the Keeper that `store` belongs to, or finishes a reset. Nothing else may
 /// be using the store.
 ///
+/// `withdraw` is the last chance to use the keys, and has to end by itself. It runs
+/// after the reset is written down, and again if the reset is interrupted before the
+/// link is dealt with.
+///
 /// Ends the link at the relay if that can be reached, destroys all keys, and forgets
 /// all devices and everything that was approved. The ledger stays.
 pub async fn reset(
     relay_url: &str,
     keys: &impl Keys,
     store: &mut Store,
+    withdraw: impl Future<Output = ()>,
     report: &(dyn Fn(&str) + Sync),
 ) -> Result<(), ResetError> {
     // From here on, nothing but this uses the keys again.
     store.begin_reset(clock::now())?;
     if store.reset_stage()? == Some(ResetStage::Begun) {
+        withdraw.await;
         end_link(relay_url, keys, store, report).await?;
         store.set_unlinked(clock::now())?;
     }

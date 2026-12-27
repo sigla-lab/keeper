@@ -461,6 +461,14 @@ impl Ledger {
             .filter(|order| rests(&order.terms) && !order.is_over())
     }
 
+    /// Orders that were sent and may be at Hyperliquid, or may still get there. Not
+    /// those that are over, and not those that never went out.
+    pub fn sent_orders(&self) -> impl Iterator<Item = &Order> {
+        self.orders
+            .values()
+            .filter(|order| order.stage != Stage::Pending && !order.is_over())
+    }
+
     /// The margin the deployment needs if everything fills that can. `None` if
     /// there is no telling.
     pub(crate) fn worst_margin(&self) -> Option<Decimal> {

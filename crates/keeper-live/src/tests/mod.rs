@@ -20,9 +20,11 @@ use serde_json::json;
 use tokio::task::LocalSet;
 use tokio::time::Instant;
 
-use crate::live::{Live, LiveError};
+use crate::exchange::Exchange;
+use crate::live::{Live, LiveError, Report};
 use crate::remote::{Commands, Remote, remote};
 use crate::start::{NewDeployment, NotReady};
+use crate::wind_down::{Holdings, WITHDRAW_WITHIN, withdraw_with_clock};
 use venue::{AGENT, Fake, Fault, T0, times_placed};
 
 fn compile(manifest: &str, component: Vec<u8>) -> Arc<Strategy> {
@@ -138,20 +140,31 @@ impl Machine {
     }
 
     async fn boot_on(&self, commands: Commands) -> Program {
-        let store = Store::open(&self.path().join("keeper.db")).unwrap();
-        let mut engine = Engine::open(store).unwrap();
+        let venue = self.venue.clone();
+        Live::with_clock(self.engine(), venue, commands, report(), self.wall())
+            .await
+            .unwrap()
+    }
+
+    /// On whatever is on the disk.
+    fn engine(&self) -> Engine {
+        let mut engine = Engine::open(self.store()).unwrap();
         for (id, _) in engine.not_loaded().unwrap() {
             engine.load(&id, self.strategy.clone()).unwrap();
         }
+        engine
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.path().join("keeper.db")).unwrap()
+    }
+
+    fn wall(&self) -> Rc<dyn Fn() -> Timestamp> {
         let (began, skew) = (self.began, self.skew.clone());
-        let wall = move || {
+        Rc::new(move || {
             let passed = u64::try_from(began.elapsed().as_millis()).unwrap();
             (T0 + passed).saturating_add_signed(skew.get())
-        };
-        let report = Box::new(|line: &str| println!("{line}"));
-        Live::with_clock(engine, self.venue.clone(), commands, report, Rc::new(wall))
-            .await
-            .unwrap()
+        })
     }
 
     /// Lets time pass, with a candle at the end of each minute.
@@ -166,6 +179,10 @@ impl Machine {
             }
         }
     }
+}
+
+fn report() -> Report {
+    Box::new(|line: &str| println!("{line}"))
 }
 
 /// Time passes only while everybody waits, and then at once.
@@ -951,4 +968,176 @@ fn a_pause_while_nobody_knows_the_time_does_not_get_into_the_future() {
         let deployment = program.engine().deployment("test").unwrap();
         assert!(deployment.last_time() <= machine.venue.now());
     });
+}
+
+// ---- Before the keys are destroyed ----
+
+/// A position, two orders that would open something, and one that protects.
+const BUSY: &str = "start leverage l 1
+l-accepted place hold buy 0.0005 51000 ioc
+hold-fill place low buy 0.0005 40000 gtc
+low-accepted place lower buy 0.0005 30000 gtc
+lower-accepted place protection sell 0.0005 60000 gtc reduce-only";
+
+/// A deployment that is busy, and the program has ended. The user has an order, too.
+async fn busy() -> Machine {
+    let new = puppet(BUSY);
+    let machine = Machine::new(&new.strategy);
+    let mut program = machine.boot().await;
+    program.start(Origin::CommandLine, new).await.unwrap();
+    machine.run(&mut program, 10).await;
+    machine.venue.by_hand(|venue| {
+        assert_eq!(venue.open().count(), 3);
+        venue.rest(&keeper_hyperliquid::Order {
+            asset: 0,
+            is_buy: true,
+            price: "39000".parse().unwrap(),
+            size: "0.001".parse().unwrap(),
+            reduce_only: false,
+            order_type: keeper_hyperliquid::OrderType::Limit {
+                tif: keeper_hyperliquid::Tif::Gtc,
+            },
+            cloid: None,
+        });
+    });
+    machine
+}
+
+/// What a reset does first. Tells whether all was cancelled, and what is left.
+async fn wind_down(machine: &Machine) -> (bool, Holdings) {
+    let began = Instant::now();
+    let venue = machine.venue.clone();
+    let done = withdraw_with_clock(machine.engine(), venue, report(), machine.wall()).await;
+    assert!(began.elapsed() <= WITHDRAW_WITHIN + Duration::from_secs(1));
+    (done.unwrap(), holdings(machine).await)
+}
+
+async fn holdings(machine: &Machine) -> Holdings {
+    let books = machine.store().books().unwrap();
+    let orders = machine.venue.open_orders().await.ok();
+    let state = machine.venue.state().await.ok();
+    Holdings::left(&books, orders.as_deref().zip(state.as_ref()))
+}
+
+/// The prices of what is open.
+fn open_prices(machine: &Machine) -> Vec<Decimal> {
+    let venue = machine.venue.0.borrow();
+    venue.open().map(|order| order.state.limit_price).collect()
+}
+
+fn assert_kept(left: &Holdings) {
+    assert_eq!(left.positions, [("BTC".to_owned(), number("0.0005"))]);
+    let is_protection = |order: &String| order.contains("sell 0.0005 BTC at 60000, only reduces");
+    assert!(left.open.iter().chain(&left.unknown).any(is_protection));
+}
+
+#[test]
+fn a_reset_cancels_what_opens_and_leaves_what_protects() {
+    on_a_made_up_clock(async {
+        let machine = busy().await;
+        let books = machine.store().books().unwrap();
+        assert_eq!(Holdings::remembered(&books).open.len(), 3);
+        let (is_done, left) = wind_down(&machine).await;
+        assert!(is_done);
+        // The one at 39000 is the user's.
+        assert_eq!(open_prices(&machine), [60_000, 39_000].map(Decimal::from));
+        assert!(left.is_confirmed);
+        assert_kept(&left);
+        assert_eq!((left.open.len(), left.unknown.len()), (1, 0));
+        assert!(!left.to_string().contains("39000"));
+        assert!(machine.engine().is_kill_switch_engaged());
+        let venue = machine.venue.0.borrow();
+        let schedules = |action: &&Action| matches!(action, Action::ScheduleCancel { .. });
+        assert_eq!(venue.arrived.iter().filter(schedules).count(), 0);
+    });
+}
+
+#[test]
+fn a_reset_does_not_wait_longer_for_cancellations_than_it_says() {
+    on_a_made_up_clock(async {
+        let machine = busy().await;
+        machine
+            .venue
+            .by_hand(|venue| venue.queue = Duration::from_secs(60));
+        let (is_done, left) = wind_down(&machine).await;
+        assert!(!is_done);
+        assert_eq!(open_prices(&machine).len(), 4);
+        assert_kept(&left);
+        assert_eq!((left.open.len(), left.unknown.len()), (3, 0));
+    });
+}
+
+/// Nothing may count as cancelled then.
+#[test]
+fn a_reset_without_hyperliquid_says_that_nothing_is_known() {
+    on_a_made_up_clock(async {
+        let machine = busy().await;
+        machine.venue.by_hand(|venue| venue.is_offline = true);
+        let (is_done, left) = wind_down(&machine).await;
+        assert!(!is_done && !left.is_confirmed);
+        assert_kept(&left);
+        assert_eq!((left.open.len(), left.unknown.len()), (0, 3));
+        assert_eq!(left.to_string().matches("NOT KNOWN").count(), 3);
+        assert!(machine.engine().is_kill_switch_engaged());
+    });
+}
+
+#[test]
+fn a_reset_names_the_order_that_could_not_be_cancelled() {
+    on_a_made_up_clock(async {
+        let machine = busy().await;
+        let price = Decimal::from(30_000);
+        machine.venue.by_hand(|venue| venue.stubborn = Some(price));
+        let (is_done, left) = wind_down(&machine).await;
+        assert!(!is_done);
+        assert_eq!(
+            open_prices(&machine),
+            [30_000, 60_000, 39_000].map(Decimal::from)
+        );
+        assert_kept(&left);
+        assert_eq!(left.open.len(), 2);
+        assert!(left.to_string().contains("buy 0.0005 BTC at 30000, opens"));
+    });
+    // The account has taken back its approval, so nothing can be cancelled.
+    on_a_made_up_clock(async {
+        let machine = busy().await;
+        machine.venue.by_hand(|venue| venue.is_agent_gone = true);
+        let (is_done, left) = wind_down(&machine).await;
+        assert!(!is_done);
+        assert_eq!(left.open.len(), 3);
+    });
+}
+
+/// The answer to an order got lost, and Hyperliquid does not list it.
+#[test]
+fn a_reset_does_not_call_an_order_cancelled_that_nobody_knows_of() {
+    on_a_made_up_clock(async {
+        let machine = busy().await;
+        machine.venue.by_hand(|venue| {
+            venue
+                .orders
+                .retain(|order| order.state.limit_price != Decimal::from(40_000))
+        });
+        let left = holdings(&machine).await;
+        assert!(left.is_confirmed);
+        assert_eq!((left.open.len(), left.unknown.len()), (2, 1));
+        assert!(left.unknown[0].contains("at 40000"));
+    });
+}
+
+/// The program is killed at any moment of it, and the reset is run again.
+#[test]
+fn a_reset_that_is_killed_while_it_cancels_does_so_the_next_time() {
+    for moment in (0..1_500).step_by(75) {
+        on_a_made_up_clock(async move {
+            let machine = busy().await;
+            let venue = machine.venue.clone();
+            let work = withdraw_with_clock(machine.engine(), venue, report(), machine.wall());
+            let _ = tokio::time::timeout(Duration::from_millis(moment), work).await;
+            let (is_done, left) = wind_down(&machine).await;
+            assert!(is_done, "{moment}");
+            assert_eq!(open_prices(&machine), [60_000, 39_000].map(Decimal::from));
+            assert_kept(&left);
+        });
+    }
 }

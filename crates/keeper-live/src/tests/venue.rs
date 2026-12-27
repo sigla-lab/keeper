@@ -62,6 +62,8 @@ pub struct Venue {
     pub sent: Vec<(Action, u64, Option<Timestamp>)>,
     /// One per action other than `noop`, in the order they are sent.
     pub faults: VecDeque<Option<Fault>>,
+    /// It refuses to cancel orders at this price.
+    pub stubborn: Option<Decimal>,
     /// How long an action waits for its turn.
     pub queue: Duration,
     /// How long it takes to read who the agent is.
@@ -105,6 +107,7 @@ impl Fake {
             arrived: Vec::new(),
             sent: Vec::new(),
             faults: VecDeque::new(),
+            stubborn: None,
             queue: Duration::ZERO,
             answers_after: Duration::ZERO,
             nonces: BTreeSet::new(),
@@ -319,6 +322,10 @@ impl Venue {
     }
 
     fn cancel(&mut self, cloid: Cloid) -> Status {
+        let price = self.find(cloid).map(|order| order.state.limit_price);
+        if price.is_some() && price == self.stubborn {
+            return Status::Error("Too many requests".into());
+        }
         let time = self.now();
         let open = self.orders.iter_mut().find(|order| {
             order.state.update.cloid == Some(cloid)

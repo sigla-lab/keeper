@@ -7,7 +7,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use keeper_engine::{Durability, Engine, Ledger, Order, clock as machine};
+use keeper_engine::{Engine, Ledger, Order, clock as machine};
 use keeper_events::{Decimal, OrderKind, Side, Timestamp};
 use keeper_hyperliquid_client::{AccountState, OpenOrder};
 use tokio::time::timeout;
@@ -20,9 +20,9 @@ use crate::remote::remote;
 /// Hyperliquid, or on an agent that may not be approved any more.
 pub const WITHDRAW_WITHIN: Duration = Duration::from_secs(30);
 
-/// Engages the kill switch and waits until Hyperliquid has reported the end of every
+/// Lets nothing open any more and waits until Hyperliquid has reported the end of every
 /// order of Keeper's own that would open something, at most [`WITHDRAW_WITHIN`].
-/// Positions and reduce-only orders stay.
+/// Positions and reduce-only orders stay, and so does the kill switch as it is.
 ///
 /// Tells whether all of them have ended. If not, or after an error, look at
 /// [`Holdings`]: the store has whatever became known.
@@ -37,13 +37,12 @@ pub async fn withdraw<X: Exchange>(
 pub(crate) async fn withdraw_with_clock<X: Exchange>(
     mut engine: Engine,
     exchange: X,
-    mut report: Report,
+    report: Report,
     wall: Rc<dyn Fn() -> Timestamp>,
 ) -> Result<bool, LiveError> {
-    // Whatever is said about the deployments, nothing opens any more.
-    if engine.engage_kill_switch(wall()) == Durability::InMemoryOnly {
-        report("the kill switch is engaged, but could not be stored");
-    }
+    // Not the kill switch: that would outlast the reset, and a new Keeper could not
+    // start anything.
+    engine.halt();
     if is_withdrawn(&engine) {
         return Ok(true);
     }

@@ -228,6 +228,8 @@ struct Account {
 pub struct Engine {
     store: Store,
     kill_switch: Option<KillSwitch>,
+    /// See [`Engine::halt`].
+    is_halted: bool,
     accounts: BTreeMap<String, Account>,
     /// Requests that were handed out and not answered yet.
     in_flight: BTreeSet<Cloid>,
@@ -243,6 +245,7 @@ impl Engine {
         Ok(Self {
             kill_switch: store.kill_switch()?,
             store,
+            is_halted: false,
             accounts: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             is_clock_trusted: true,
@@ -330,7 +333,7 @@ impl Engine {
         markets: Vec<MarketInfo>,
         positions: Vec<Position>,
     ) -> Result<Vec<Step>, Error> {
-        if self.is_kill_switch_engaged() {
+        if self.is_stopped() {
             return Err(Refusal::KillSwitchEngaged.into());
         }
         // Both are looked at once more when the deployment is written.
@@ -553,7 +556,7 @@ impl Engine {
 
             for (id, mut write, mut record) in pending {
                 self.refresh(&id)?;
-                let kill_switch = self.is_kill_switch_engaged();
+                let kill_switch = self.is_stopped();
                 let account = self.account(&id)?;
                 let mut ledger = account.ledger.clone();
                 ledger.update_write(&mut write);
@@ -835,7 +838,7 @@ impl Engine {
         self.refresh(id)?;
         // Whatever is left from before the resumption belongs to the pause.
         self.absorb(id, now)?;
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         let account = self.account(id)?;
         Standing::of(&account.ledger, kill_switch).may_resume()?;
         let mismatch = account.ledger.pause().is_some_and(|pause| {
@@ -897,11 +900,16 @@ impl Engine {
                 }
             }
         }
-        for id in &ids {
-            // If this fails, the next poll does it.
-            drop(self.withdraw_now(id));
-        }
+        self.withdraw_all();
         result
+    }
+
+    /// Stops everything the way the kill switch does, for as long as this engine is
+    /// there. Nothing is stored about it, and whether the kill switch is engaged stays
+    /// as it is: that is for people to decide.
+    pub fn halt(&mut self) {
+        self.is_halted = true;
+        self.withdraw_all();
     }
 
     /// Takes the kill switch back. Deployments that are not paused may open
@@ -932,7 +940,7 @@ impl Engine {
     /// Whether a deployment that is loaded can open anything now.
     #[must_use]
     pub fn may_open(&self, id: &str) -> bool {
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         self.accounts.get(id).is_some_and(|account| {
             let standing = Standing::of(&account.ledger, kill_switch);
             standing.may_open().is_ok()
@@ -1113,7 +1121,7 @@ impl Engine {
 
     /// Takes in the event log from the ledger's cursor on.
     fn read_log(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         let cursor = self.account(id)?.ledger.cursor;
         for entry in self.store.log(id, cursor)? {
             // Not evaluated yet, because of an error.
@@ -1179,7 +1187,7 @@ impl Engine {
     /// Cancels what must not be open: strays, and if the rules say so, whatever
     /// would open a position.
     fn withdraw_orders(&mut self, id: &str, now: Timestamp) -> Result<(), Error> {
-        let kill_switch = self.is_kill_switch_engaged();
+        let kill_switch = self.is_stopped();
         let account = self.account(id)?;
         let opening = Standing::of(&account.ledger, kill_switch).withdraws_opening_orders();
         let tag = account.tag;
@@ -1211,6 +1219,18 @@ impl Engine {
             ..Progress::default()
         };
         self.advance(id, now, ledger, &step)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_halted || self.is_kill_switch_engaged()
+    }
+
+    fn withdraw_all(&mut self) {
+        let ids: Vec<_> = self.accounts.keys().cloned().collect();
+        for id in ids {
+            // If this fails, the next poll does it.
+            drop(self.withdraw_now(&id));
+        }
     }
 
     /// Does not wait for the next event to cancel what must not be open.

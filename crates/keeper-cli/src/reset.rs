@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use keeper_agent_key::AgentKeyStore;
 use keeper_channel::local::{self, LocalError};
 use keeper_channel::reset;
-use keeper_engine::{Engine, Limits, StrategyHost, clock};
+use keeper_engine::{Engine, Limits, StrategyHost};
 use keeper_hyperliquid_client::{Client, Config, ReadError};
 use keeper_live::{Holdings, Hyperliquid, withdraw};
 use tokio::time::timeout;
@@ -26,7 +26,7 @@ const LOOK_FOR: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_millis(300);
 
 const WARNING: &str = "\
-A reset engages the kill switch and tries for up to 30 seconds to cancel the orders in
+A reset opens nothing any more and tries for up to 30 seconds to cancel the orders in
 this list that open a position. It goes on even if that fails. Positions and orders that
 only reduce them stay at Hyperliquid. From then on Keeper looks after none of it, and
 only you can close or cancel what is left.
@@ -113,7 +113,7 @@ async fn wind_down(data: &Data, keys: &AgentKeyStore) {
     match cancel(data, keys).await {
         Ok(true) => say("all orders that open a position have ended"),
         Ok(false) => say("not all orders that open a position could be cancelled in time"),
-        Err(error) => say(&format!("could not cancel the orders: {error}")),
+        Err(error) => say(&format!("Keeper's orders could NOT be cancelled: {error}")),
     }
     let left = match left(data).await {
         Ok(left) => left,
@@ -128,14 +128,13 @@ async fn wind_down(data: &Data, keys: &AgentKeyStore) {
 async fn cancel(data: &Data, keys: &AgentKeyStore) -> Result<bool> {
     let store = data.store()?;
     let installation = store.installation()?.ok_or("there is no account")?;
+    // Without it, there is nothing to wait for.
+    let signer = keys.open(installation.agent, installation.network)?;
     let mut engine = Engine::open(store)?;
-    // First of all, and also if the rest cannot be done.
-    let _ = engine.engage_kill_switch(clock::now());
     let host = StrategyHost::new(Limits::LIVE)?;
     for (id, envelope) in engine.not_loaded()? {
         engine.load(&id, data.strategy(&host, &envelope)?)?;
     }
-    let signer = keys.open(installation.agent, installation.network)?;
     let client = Client::new(&Config::new(installation.network))?;
     let exchange = Hyperliquid::new(client, installation.account, signer);
     Ok(withdraw(engine, exchange, Box::new(say)).await?)

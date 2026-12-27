@@ -58,8 +58,8 @@ impl From<StoreError> for ResetError {
 /// be using the store.
 ///
 /// `withdraw` is the last chance to use the keys, and has to end by itself. It runs
-/// after the reset is written down, and again if the reset is interrupted before the
-/// link is dealt with.
+/// every time, after the reset is written down. If an earlier try has got far enough,
+/// the keys are gone already, and it has to cope with that.
 ///
 /// Ends the link at the relay if that can be reached, destroys all keys, and forgets
 /// all devices and everything that was approved. The ledger stays.
@@ -72,8 +72,8 @@ pub async fn reset(
 ) -> Result<(), ResetError> {
     // From here on, nothing but this uses the keys again.
     store.begin_reset(clock::now())?;
+    withdraw.await;
     if store.reset_stage()? == Some(ResetStage::Begun) {
-        withdraw.await;
         end_link(relay_url, keys, store, report).await?;
         store.set_unlinked(clock::now())?;
     }

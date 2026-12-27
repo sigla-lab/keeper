@@ -266,11 +266,13 @@ has agreed, in this order:
 
 1. K writes down that a reset has begun. From then on it does not connect, trade, pair
    or make keys until the reset is finished.
-2. K engages the kill switch and cancels its own unfilled orders that would open
+2. K opens nothing any more and cancels its own unfilled orders that would open
    something. Nobody can do that for the user once the agent key is gone. K waits at most
    30 seconds, goes on whatever came of it, and tells the user what is left at
    Hyperliquid: positions, orders that only reduce them, orders it could not cancel, and
-   orders of which it does not know. It does not touch orders placed by hand.
+   orders of which it does not know. It does not touch orders placed by hand. If the reset
+   was interrupted, K does this again as long as it has the key. The kill switch is not
+   part of this: it stays engaged if somebody had engaged it, and only then.
 3. K sends `RevokeLink` with its stored generation and waits for `LinkRevoked`, which
    the relay sends only after storing that the generation is over. A ticket refused with
    `LINK_REVOKED` means the same. If the relay cannot be reached within 20 seconds, K
@@ -287,8 +289,7 @@ and use the old agent key with the trust that a new Keeper has in its command li
 reset that is interrupted goes on with the step it was in when it is run again.
 
 Without an envelope nothing trades for a deployment. Afterwards K makes new keys, and
-the user pairs, approves the new agent, releases the kill switch and starts deployments
-again.
+the user pairs, approves the new agent and starts deployments again.
 
 ## The four cases
 

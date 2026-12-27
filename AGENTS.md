@@ -100,8 +100,8 @@ target/debug/keeperd check-key-leaks --data "$data" keeperd.log
 - `pause` and `kill-switch` also work while nothing runs. Nobody can undo them yet.
 - `reset` stops the `keeperd` that runs, tells the relay, and destroys **every** key
   under the service below, also those of other data directories. Afterwards `init` makes
-  new ones for the same account. Before that it engages the kill switch, which stays, and
-  tries for 30 seconds to cancel what opens a position. The rest stays at Hyperliquid.
+  new ones for the same account. Before that it tries for 30 seconds to cancel what opens
+  a position. The rest stays at Hyperliquid, and the kill switch stays as it was.
 - `start` refuses unless Hyperliquid lists the agent for this account, under the
   name `sigla-keeperd` and not expired. The end of the message is a code such as
   `[agent-expired]`.

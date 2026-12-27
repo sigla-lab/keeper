@@ -1,7 +1,7 @@
 //! "Reset" in `protocol/pairing.md`: what is left afterwards, and what happens if it
 //! is interrupted.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -175,14 +175,13 @@ async fn a_reset_that_is_interrupted_can_only_be_finished() {
     // It ends while the relay is asked.
     stage.relay.mute(true);
     let mut store = stage.store();
-    let withdrawn = Cell::new(0);
-    // The last moment at which orders can be cancelled.
+    // The last moment at which orders can be cancelled: how far the reset was then, and
+    // whether there was a key.
+    let withdrawn = RefCell::new(Vec::new());
     let withdraw = async || {
-        withdrawn.set(withdrawn.get() + 1);
-        let store = stage.store();
-        assert_eq!(store.reset_stage().unwrap(), Some(ResetStage::Begun));
-        assert!(keys.identity.lock().unwrap().is_some());
-        assert_ne!(stage.relay.link(), 0);
+        let stage = stage.store().reset_stage().unwrap().unwrap();
+        let has_key = keys.identity.lock().unwrap().is_some();
+        withdrawn.borrow_mut().push((stage, has_key));
     };
     let asked = reset(url, &keys, &mut store, withdraw(), &|_| {});
     let ended = timeout(Duration::from_millis(500), asked).await;
@@ -193,13 +192,16 @@ async fn a_reset_that_is_interrupted_can_only_be_finished() {
 
     // The relay ends the link, and then the keys cannot be destroyed.
     stage.relay.mute(false);
-    *keys.failures.lock().unwrap() = 1;
+    *keys.failures.lock().unwrap() = 2;
     let failed = reset(url, &keys, &mut store, withdraw(), &|_| {}).await;
-    assert_eq!(withdrawn.get(), 2);
     assert!(matches!(failed, Err(ResetError::Keys(_))), "{failed:?}");
     let mut store = stage.store();
     assert_eq!(store.reset_stage().unwrap(), Some(ResetStage::Unlinked));
     assert_still_paired(&store);
+
+    // The same again, now that the link is dealt with.
+    let failed = reset(url, &keys, &mut store, withdraw(), &|_| {}).await;
+    assert!(matches!(failed, Err(ResetError::Keys(_))), "{failed:?}");
 
     // It ends right after the keys are gone. The relay is not asked again, because
     // nobody could.
@@ -207,7 +209,13 @@ async fn a_reset_that_is_interrupted_can_only_be_finished() {
     let tickets = stage.relay.tickets().len();
     let done = reset(url, &keys, &mut store, withdraw(), &|_| {});
     done.await.unwrap();
-    assert_eq!(withdrawn.get(), 2, "there is no key for it any more");
+    let expected = [
+        (ResetStage::Begun, true),
+        (ResetStage::Begun, true),
+        (ResetStage::Unlinked, true),
+        (ResetStage::Unlinked, false),
+    ];
+    assert_eq!(*withdrawn.borrow(), expected);
     assert_reset(&store);
     assert_eq!(stage.relay.tickets().len(), tickets);
 }

@@ -9,11 +9,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use keeper_engine::{
-    Command, Durability, Engine, Envelope, Hash, Limits, Origin, Package, PauseReason, Store,
-    Strategy, StrategyHost, StrategyVersion, Tightening, Verdict,
+    Command, Durability, Engine, Envelope, Hash, Installation, Limits, Origin, Package,
+    PauseReason, Store, Strategy, StrategyHost, StrategyVersion, Tightening, Verdict,
 };
 use keeper_events::{Decimal, OrderStatus, Side, Timestamp};
-use keeper_hyperliquid::Action;
+use keeper_hyperliquid::{Action, HexBytes, Network};
 use keeper_hyperliquid_client::{FundsMode, Leverage, Role};
 use keeper_strategy_build::{Source, component};
 use serde_json::json;
@@ -1003,7 +1003,8 @@ async fn busy() -> Machine {
     machine
 }
 
-/// What a reset does first. Tells whether all was cancelled, and what is left.
+/// What a reset does first, whether or not a program was running before: it always has
+/// the ledger to itself. Tells whether all was cancelled, and what is left.
 async fn wind_down(machine: &Machine) -> (bool, Holdings) {
     let began = Instant::now();
     let venue = machine.venue.clone();
@@ -1045,7 +1046,7 @@ fn a_reset_cancels_what_opens_and_leaves_what_protects() {
         assert_kept(&left);
         assert_eq!((left.open.len(), left.unknown.len()), (1, 0));
         assert!(!left.to_string().contains("39000"));
-        assert!(machine.engine().is_kill_switch_engaged());
+        assert_eq!(machine.engine().kill_switch(), None);
         let venue = machine.venue.0.borrow();
         let schedules = |action: &&Action| matches!(action, Action::ScheduleCancel { .. });
         assert_eq!(venue.arrived.iter().filter(schedules).count(), 0);
@@ -1078,7 +1079,7 @@ fn a_reset_without_hyperliquid_says_that_nothing_is_known() {
         assert_kept(&left);
         assert_eq!((left.open.len(), left.unknown.len()), (0, 3));
         assert_eq!(left.to_string().matches("NOT KNOWN").count(), 3);
-        assert!(machine.engine().is_kill_switch_engaged());
+        assert_eq!(machine.engine().kill_switch(), None);
     });
 }
 
@@ -1138,6 +1139,66 @@ fn a_reset_that_is_killed_while_it_cancels_does_so_the_next_time() {
             assert!(is_done, "{moment}");
             assert_eq!(open_prices(&machine), [60_000, 39_000].map(Decimal::from));
             assert_kept(&left);
+        });
+    }
+}
+
+/// The rest of a reset, and new keys. Then tries to start a deployment.
+async fn begin_again(machine: &Machine) -> Result<(), LiveError> {
+    let mut store = machine.store();
+    store.finish_reset(T0).unwrap();
+    let installation = Installation {
+        network: Network::Testnet,
+        account: venue::ACCOUNT,
+        agent: AGENT,
+        identity: HexBytes([4; 32]),
+    };
+    assert!(store.set_installation(&installation).unwrap());
+    // The user has closed what was left.
+    machine.venue.by_hand(|venue| {
+        venue.orders.clear();
+        venue.position = Decimal::ZERO;
+    });
+    let new = NewDeployment {
+        id: "another".into(),
+        ..puppet(BUSY)
+    };
+    let mut program = machine.boot().await;
+    program.start(Origin::CommandLine, new).await
+}
+
+/// Nobody could take back a kill switch that only the reset has engaged.
+#[test]
+fn a_reset_leaves_the_kill_switch_as_the_user_had_it() {
+    // Also if it is killed on the way and run again.
+    for (is_engaged, is_killed) in [(false, false), (false, true), (true, false), (true, true)] {
+        on_a_made_up_clock(async move {
+            let machine = busy().await;
+            let before = is_engaged.then(|| {
+                let mut engine = machine.engine();
+                let _ = engine.engage_kill_switch(T0);
+                engine.kill_switch().unwrap()
+            });
+            machine.store().begin_reset(T0).unwrap();
+            if is_killed {
+                let venue = machine.venue.clone();
+                let work = withdraw_with_clock(machine.engine(), venue, report(), machine.wall());
+                let killed = tokio::time::timeout(Duration::from_millis(100), work).await;
+                assert!(killed.is_err());
+            }
+            let (is_done, _) = wind_down(&machine).await;
+            assert!(is_done);
+            assert_eq!(open_prices(&machine), [60_000, 39_000].map(Decimal::from));
+
+            let started = begin_again(&machine).await;
+            assert_eq!(machine.engine().kill_switch(), before);
+            match started {
+                Ok(()) => assert!(!is_engaged),
+                Err(error) => {
+                    assert!(is_engaged, "{error}");
+                    assert!(error.to_string().contains("kill switch"), "{error}");
+                }
+            }
         });
     }
 }

@@ -127,9 +127,11 @@ for the canceled status, including automatic cancellation when flat.
 
 The key is `cell-round-leg-attempt`. Cell indices start at zero, rounds and
 attempts at one. Legs are `open`, `stop`, `close` and `cancel`. A stop keeps
-the attempt of the order that supplied it. For resting legs, a request proved
-never to have reached the venue may use a new attempt, up to three per write.
-A lost answer is looked up by the engine.
+the attempt of the order that supplied it. Keeper looks up lost answers.
+If a resting leg or initial IOC never reached the venue, the grid can retry
+the same order with a new key, up to three attempts in all. An initial IOC
+keeps its original limit and a fresh attached stop. These retries do not
+consume the five top-ups.
 
 This example shows a two-cell long grid after one round at 100 → 110.
 

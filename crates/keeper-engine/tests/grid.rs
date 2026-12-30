@@ -580,6 +580,48 @@ fn only_a_definitely_lost_request_gets_a_new_attempt() {
 }
 
 #[test]
+fn a_lost_initial_ioc_can_retry_twice_at_the_original_limit_and_then_pauses() {
+    use keeper_engine::simulation::Fault;
+    for lost in [2, 3] {
+        let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+        deploy(&mut engine, &short(), market("115")).unwrap();
+        let mut venue = venue("115");
+        venue.inject(
+            [None, Some(Fault::RequestLost), None, None, None]
+                .into_iter()
+                .chain(std::iter::repeat_n(Some(Fault::RequestLost), lost - 1)),
+        );
+        let mut run = Simulation::new(engine, venue, START);
+        run.exchange().unwrap();
+        if lost == 2 {
+            assert_eq!(run.venue.arrived().len(), 5);
+            let order = &run.venue.arrived()[3].1;
+            assert_eq!(order.key.to_string(), "0-1-open-3");
+            assert_eq!(
+                order.attached_stop.as_ref().unwrap().key.to_string(),
+                "0-1-stop-3"
+            );
+            assert!(
+                matches!(&order.kind, OrderKind::Limit(limit) if limit.price == number("114.43"))
+            );
+            assert_eq!(run.venue.position("ETH"), -Decimal::ONE);
+            assert_eq!(
+                run.engine.deployment("grid").unwrap().status(),
+                keeper_engine::Status::Running
+            );
+        } else {
+            assert_eq!(
+                run.engine.deployment("grid").unwrap().status(),
+                keeper_engine::Status::Paused
+            );
+            assert_eq!(run.venue.arrived().len(), 3);
+            assert_eq!(run.venue.sent().len(), 10);
+            assert_eq!(run.venue.position("ETH"), Decimal::ZERO);
+        }
+    }
+}
+
+#[test]
 fn repeated_lost_requests_pause_instead_of_looping() {
     let mut run = start("140");
     run.venue.inject(std::iter::repeat_n(
@@ -627,10 +669,18 @@ fn replay_with_restart(cut: usize, scenario: &str) -> usize {
             1,
             7,
         ),
+        "short-gap" => (
+            short(),
+            "115",
+            ["141", "99", "141", "99"],
+            "84.48425",
+            8,
+            20,
+        ),
         _ => unreachable!(),
     };
     let mut venue = venue(mark);
-    if scenario != "resting" {
+    if matches!(scenario, "long" | "short") {
         venue.limit_next_fill_to(number("0.4"));
     }
     deploy(&mut engine, &params, market(mark)).unwrap();
@@ -687,6 +737,20 @@ fn replay_with_restart(cut: usize, scenario: &str) -> usize {
             checkpoint(&mut engine, &mut venue);
         }
     }
+    if scenario == "short-gap" {
+        let first = &venue
+            .arrived()
+            .iter()
+            .find(|(_, order)| order.key.as_str().starts_with("0-1-open-"))
+            .unwrap()
+            .1;
+        assert!(matches!(&first.kind, OrderKind::Limit(limit)
+            if limit.price == number("114.43") && limit.time_in_force == TimeInForce::Ioc));
+        assert_eq!(
+            first.attached_stop.as_ref().unwrap().trigger_price,
+            number("150")
+        );
+    }
     let deployment = engine.deployment("grid").unwrap();
     deployment.verify(engine.store()).unwrap();
     assert_eq!(
@@ -717,7 +781,7 @@ fn replay_with_restart(cut: usize, scenario: &str) -> usize {
 
 #[test]
 fn every_restart_boundary_preserves_both_legs_and_all_rounds() {
-    for scenario in ["resting", "long", "short"] {
+    for scenario in ["resting", "long", "short", "short-gap"] {
         let boundaries = replay_with_restart(0, scenario);
         assert!(boundaries > 40);
         for cut in 1..=boundaries {

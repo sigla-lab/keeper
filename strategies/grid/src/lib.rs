@@ -114,6 +114,11 @@ impl Cell {
         let Some(inventory) = &mut self.inventory else {
             return false;
         };
+        // A lost first request never tested liquidity. Retry at the approved
+        // limit under the same bound as a lost resting order.
+        if code == "never-arrived" && inventory.retries == 0 {
+            return false;
+        }
         inventory.ended = true;
         true
     }

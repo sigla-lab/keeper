@@ -948,6 +948,7 @@ impl Engine {
         for key in keys {
             if let Some(order) = ledger.orders.get_mut(key)
                 && order.awaiting_comparison
+                && order.missing.is_zero()
             {
                 order.awaiting_comparison = false;
                 order.terms.size = Decimal::ZERO;

@@ -1472,7 +1472,12 @@ impl<X: Exchange> Live<X> {
             Ok(endings) => endings,
             Err(error) => return self.trouble(&error.to_string()),
         };
-        if !endings.is_empty() {
+        let settling = self.engine.deployments().any(|id| {
+            self.engine.ledger(id).is_some_and(|ledger| {
+                is_ending(ledger) && ledger.awaiting_comparison().next().is_some()
+            })
+        });
+        if !endings.is_empty() || settling {
             self.compare_now();
         }
         if Instant::now() < self.comparison.next {
@@ -1636,9 +1641,22 @@ impl<X: Exchange> Live<X> {
             }
             let found = differences(ledger, snapshot).join("; ");
             let paused_for_difference = is_known_to_differ(ledger);
-            if found.is_empty()
+            // A hand trade can keep the positions different forever. After
+            // checking the venue's fills, release only untraded remainders.
+            let ending_with_difference = paused_for_difference
+                && is_ending(ledger)
+                && ledger
+                    .last_fill_at
+                    .is_none_or(|time| time <= snapshot.state.time);
+            if (found.is_empty() || ending_with_difference)
                 && self.unbound.is_empty()
                 && let Some(keys) = self.comparison.remainders.get(&id)
+                && keys.iter().all(|key| {
+                    snapshot
+                        .orders
+                        .iter()
+                        .all(|order| ledger.order_id(key) != Some(order.order_id))
+                })
                 && let Err(error) = self.engine.confirm_remainders(&id, now, keys)
             {
                 self.trouble(&error.to_string());
@@ -1703,7 +1721,17 @@ impl<X: Exchange> Live<X> {
         let orders = snapshot
             .orders
             .iter()
-            .filter_map(|order| Some((order.cloid?, order.remaining_size)))
+            .filter_map(|order| {
+                let cloid = order.cloid.or_else(|| {
+                    let (id, key) = self.engine.owner_by_id(order.order_id)?;
+                    self.engine
+                        .ledger(&id)?
+                        .open_orders()
+                        .find(|own| own.terms.key == key && own.terms.market == order.market)
+                        .map(|own| own.cloid)
+                })?;
+                Some((cloid, order.remaining_size))
+            })
             .collect();
         for check in std::mem::take(&mut self.comparison.endings) {
             let id = &check.deployment;
@@ -1837,6 +1865,12 @@ fn describe_verdict(what: &str, verdict: &Verdict) -> String {
             repeated: false, ..
         } => format!("{what} is in force"),
     }
+}
+
+fn is_ending(ledger: &Ledger) -> bool {
+    ledger
+        .end_receipt()
+        .is_some_and(|end| end.remaining.is_none())
 }
 
 /// Whether the deployment is paused because Hyperliquid has something else.

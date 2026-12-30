@@ -716,18 +716,15 @@ impl Ledger {
         let Some(order) = self.orders.get_mut(&update.order) else {
             return;
         };
-        if (update.status == OrderStatus::Filled
+        let activates = update.status == OrderStatus::Filled
             || (update.status == OrderStatus::Canceled
                 && update.remaining_size < order.terms.size
-                && !rests(&order.terms)))
-            && let Some(stop) = &order.terms.attached_stop
-            && let Some(child) = self.orders.get_mut(&stop.key)
-        {
-            child.waiting_for = None;
-        }
-        let Some(order) = self.orders.get_mut(&update.order) else {
-            return;
-        };
+                && !rests(&order.terms));
+        let child = order
+            .terms
+            .attached_stop
+            .as_ref()
+            .map(|stop| stop.key.clone());
         match update.status {
             OrderStatus::Open | OrderStatus::Triggered => {
                 // Otherwise the fills have shown more already.
@@ -751,6 +748,12 @@ impl Ledger {
                     self.orders.remove(&update.order);
                 }
             }
+        }
+        if activates
+            && let Some(key) = child
+            && let Some(stop) = self.orders.get_mut(&key)
+        {
+            stop.waiting_for = None;
         }
     }
 
@@ -779,19 +782,17 @@ impl Ledger {
                 &mut order.terms.size
             };
             *left = (*left - fill.size).max(Decimal::ZERO);
-            let activate = (order.terms.size.is_zero() || !rests(&order.terms))
-                .then(|| {
-                    order
-                        .terms
-                        .attached_stop
-                        .as_ref()
-                        .map(|stop| stop.key.clone())
-                })
-                .flatten();
+            let activates = order.terms.size.is_zero() || !rests(&order.terms);
+            let child = order
+                .terms
+                .attached_stop
+                .as_ref()
+                .map(|stop| stop.key.clone());
             if order.over && order.missing.is_zero() {
                 self.orders.remove(&fill.order);
             }
-            if let Some(key) = activate
+            if activates
+                && let Some(key) = child
                 && let Some(child) = self.orders.get_mut(&key)
             {
                 child.waiting_for = None;

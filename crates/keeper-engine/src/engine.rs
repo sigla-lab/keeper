@@ -666,6 +666,7 @@ impl Engine {
                 self.refresh(&id)?;
                 let kill_switch = self.is_stopped();
                 let account = self.account(&id)?;
+                let tag = account.tag;
                 let mut ledger = account.ledger.clone();
                 ledger.update_write(&mut write);
                 let is_time_right =
@@ -695,7 +696,7 @@ impl Engine {
                         ledger.mark_sent(&write);
                         let request = Request {
                             id: record.cloid,
-                            attached_cloid: attached_cloid(account.tag, &id, &write),
+                            attached_cloid: attached_cloid(tag, &id, &write),
                             write,
                             submitted_at: now,
                             nonce,

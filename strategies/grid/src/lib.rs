@@ -2,8 +2,8 @@
 
 use keeper_strategy_sdk::strategy::{
     AttachedStop, CancelOrder, Control, Event, EventPayload, Fill, Intent, IntentOutcome,
-    IntentResult, LimitOrder, MarketClass, OrderKind, OrderStatus, PlaceOrder, RejectedBy,
-    SetLeverage, Side, Start, StartCause, TimeInForce,
+    LimitOrder, MarketClass, OrderKind, OrderStatus, PlaceOrder, SetLeverage, Side, Start,
+    StartCause, TimeInForce,
 };
 use keeper_strategy_sdk::{
     Decimal, Effects, Strategy, decimal, decimal_text, decimal_to_text, notify, strategy,
@@ -96,42 +96,12 @@ struct Inventory {
     #[serde(with = "decimal_text")]
     limit: Decimal,
     stop_attempt: u64,
-    // Even a refused proposal consumes its key. Keep the last issued key apart
-    // from the opening order whose fills still belong to this cell.
-    issued: u64,
-    pending: bool,
     retries: u8,
     ended: bool,
-    #[serde(with = "decimal_text")]
-    unfilled: Decimal,
     placed_at: u64,
 }
 
 impl Cell {
-    fn settle_proposal(&mut self, index: usize, result: &IntentResult) -> bool {
-        let Some(inventory) = &mut self.inventory else {
-            return false;
-        };
-        let proposal = inventory.issued;
-        if !inventory.pending || result.key != format!("{index}-{}-open-{proposal}", self.round) {
-            return false;
-        }
-        inventory.pending = false;
-        if matches!(&result.outcome, IntentOutcome::Rejected(rejection)
-            if matches!(rejection.by, RejectedBy::Engine) && rejection.code == "ioc-unconfirmed")
-        {
-            return true;
-        }
-        self.opening_attempt = proposal;
-        if self.filled.is_zero() {
-            inventory.stop_attempt = proposal;
-        }
-        inventory.ended = false;
-        inventory.unfilled = Decimal::ZERO;
-        inventory.retries += 1;
-        false
-    }
-
     fn refused_inventory(&mut self, index: usize, key: &str, code: &str) -> bool {
         if self.phase != Phase::Opening
             || key != self.key(index, "open")
@@ -151,14 +121,13 @@ impl Cell {
         true
     }
 
-    fn pause_if_exhausted(&self, index: usize, size: Decimal, effects: &mut Effects) -> bool {
-        if self.phase != Phase::Opening
-            || !self
-                .inventory
-                .as_ref()
-                .is_some_and(|i| i.ended && i.retries == MAX_TOP_UPS)
+    fn pause_if_exhausted(&self, index: usize, size: Decimal, effects: &mut Effects) {
+        if !self
+            .inventory
+            .as_ref()
+            .is_some_and(|i| i.retries == MAX_TOP_UPS)
         {
-            return false;
+            return;
         }
         let gap = decimal_to_text(size - self.filled);
         let message = format!(
@@ -166,7 +135,6 @@ impl Cell {
         );
         effects.intents.push(notify("Grid paused", message.clone()));
         effects.control = Some(Control::Pause(message));
-        true
     }
 
     fn key(&self, index: usize, leg: &str) -> String {
@@ -192,7 +160,6 @@ impl Cell {
                     && self.filled.is_zero()
                 {
                     inventory.stop_attempt = self.opening_attempt;
-                    inventory.issued = self.opening_attempt;
                 }
                 Some(self.open(index, params, size))
             }
@@ -303,12 +270,8 @@ impl Cell {
             Some(inventory) => (inventory.limit, TimeInForce::Ioc),
             None => (resting_price, TimeInForce::Gtc),
         };
-        let attempt = self
-            .inventory
-            .as_ref()
-            .map_or(self.opening_attempt, |i| i.issued);
         Intent::PlaceOrder(PlaceOrder {
-            key: format!("{index}-{}-open-{attempt}", self.round),
+            key: self.key(index, "open"),
             market: params.market.clone(),
             side: if params.direction == Direction::Long {
                 Side::Buy
@@ -322,7 +285,7 @@ impl Cell {
             }),
             reduce_only: false,
             attached_stop: self.filled.is_zero().then(|| AttachedStop {
-                key: format!("{index}-{}-stop-{attempt}", self.round),
+                key: self.key(index, "stop"),
                 trigger_price: decimal_to_text(params.stop_loss),
             }),
         })
@@ -402,11 +365,8 @@ impl Strategy for Grid {
                         .then(|| Inventory {
                             limit: params.entry_limit(mark),
                             stop_attempt: 1,
-                            issued: 1,
-                            pending: false,
                             retries: 0,
                             ended: false,
-                            unfilled: Decimal::ZERO,
                             placed_at: event.time,
                         }),
                     })
@@ -418,14 +378,6 @@ impl Strategy for Grid {
                 state.leverage_attempt = 0;
             }
             EventPayload::IntentResult(result) if !state.paused => {
-                if state
-                    .cells
-                    .iter_mut()
-                    .enumerate()
-                    .any(|(index, cell)| cell.settle_proposal(index, result))
-                {
-                    return Ok(());
-                }
                 if let IntentOutcome::Rejected(rejection) = &result.outcome {
                     // A stop may already have been canceled on flattening. Only
                     // the stop update permits a new entry, even after this reply.
@@ -462,20 +414,20 @@ impl Strategy for Grid {
             }
             EventPayload::CandleClosed(candle) if !state.paused => {
                 for (index, cell) in state.cells.iter_mut().enumerate() {
-                    if cell.pause_if_exhausted(index, state.size, effects) {
-                        break;
-                    }
                     if cell.phase == Phase::Opening
                         && let Some(inventory) = &mut cell.inventory
                         && inventory.ended
-                        && !inventory.pending
+                        && inventory.retries < MAX_TOP_UPS
                         && candle.close_time > inventory.placed_at
                     {
                         inventory.limit = params.entry_limit(decimal(&candle.close)?);
                         inventory.placed_at = candle.close_time;
-                        // A new key even if the previous proposal never left Keeper.
-                        inventory.issued += 1;
-                        inventory.pending = true;
+                        inventory.ended = false;
+                        inventory.retries += 1;
+                        cell.opening_attempt += 1;
+                        if cell.filled.is_zero() {
+                            inventory.stop_attempt = cell.opening_attempt;
+                        }
                         effects.intents.push(cell.open(index, params, state.size));
                     }
                 }
@@ -486,9 +438,10 @@ impl Strategy for Grid {
                         && update.order == cell.key(index, "open")
                         && let Some(inventory) = &mut cell.inventory
                     {
+                        // Keeper has delivered all fills. A complete cell has
+                        // already moved on to its closing leg.
                         inventory.ended = true;
-                        inventory.unfilled = decimal(&update.remaining_size)?;
-                        if !state.paused && inventory.unfilled + cell.filled == state.size {
+                        if !state.paused {
                             cell.pause_if_exhausted(index, state.size, effects);
                         }
                     }
@@ -501,14 +454,6 @@ impl Strategy for Grid {
                     {
                         state.grid_profit += profit;
                         state.completed_rounds += 1;
-                    }
-                    if !state.paused
-                        && cell
-                            .inventory
-                            .as_ref()
-                            .is_some_and(|i| i.unfilled + cell.filled == state.size)
-                    {
-                        cell.pause_if_exhausted(index, state.size, effects);
                     }
                 }
             }

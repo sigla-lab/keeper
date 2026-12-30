@@ -393,6 +393,10 @@ pub struct Ledger {
     pub(crate) engagement: Option<StopId>,
     pub(crate) markets: BTreeMap<String, MarketState>,
     pub(crate) orders: BTreeMap<IntentKey, Order>,
+    /// Applied to the book already, but still owed to the strategy. The order
+    /// stays in the book until every fill or untraded remainder is accounted for.
+    #[serde(default)]
+    deferred_iocs: BTreeMap<IntentKey, OrderUpdate>,
     /// Retained after settlement so late fills can still be routed.
     #[serde(default)]
     pub(crate) order_ids: BTreeMap<IntentKey, u64>,
@@ -445,6 +449,7 @@ impl Ledger {
             engagement: None,
             markets: BTreeMap::new(),
             orders: BTreeMap::new(),
+            deferred_iocs: BTreeMap::new(),
             order_ids: BTreeMap::new(),
             address_requests: 0,
             pending_address_requests: 0,
@@ -695,7 +700,12 @@ impl Ledger {
             EventPayload::Quote(quote) => {
                 self.set_price(&quote.market, quote.mark_price, event.time);
             }
-            EventPayload::OrderUpdate(update) => self.order_update(update),
+            EventPayload::OrderUpdate(update) => {
+                if update.status.is_final() {
+                    self.deferred_iocs.remove(&update.order);
+                }
+                self.order_update(update);
+            }
             EventPayload::Fill(fill) => self.fill(fill),
             EventPayload::Funding(funding) => self.funding += funding.amount,
             EventPayload::Liquidation(exit) => {
@@ -780,6 +790,30 @@ impl Ledger {
                 self.realized_pnl += before - market.unrealized();
             }
         }
+    }
+
+    pub(crate) fn has_deferred_ioc(&self, key: &IntentKey) -> bool {
+        self.deferred_iocs.contains_key(key)
+    }
+
+    pub(crate) fn is_opening_ioc(&self, key: &IntentKey) -> bool {
+        self.orders.get(key).is_some_and(|order| {
+            !order.is_over() && !order.terms.reduce_only && !rests(&order.terms)
+        })
+    }
+
+    /// Keep the original report, including its exchange time and size. The
+    /// stop must become active immediately, even when the fills come later.
+    pub(crate) fn defer_ioc(&mut self, update: &OrderUpdate) {
+        self.order_update(update);
+        self.deferred_iocs
+            .insert(update.order.clone(), update.clone());
+    }
+
+    pub(crate) fn ready_ioc(&self) -> Option<&OrderUpdate> {
+        self.deferred_iocs
+            .values()
+            .find(|update| !self.orders.contains_key(&update.order))
     }
 
     fn order_update(&mut self, update: &OrderUpdate) {

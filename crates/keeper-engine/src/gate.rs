@@ -52,8 +52,6 @@ pub mod code {
     pub const CLOCK_NOT_TRUSTED: &str = "clock-not-trusted";
     /// The request got lost on its way and will not be carried out any more.
     pub const NEVER_ARRIVED: &str = "never-arrived";
-    /// A previous opening IOC still has fills to account for.
-    pub const IOC_UNCONFIRMED: &str = "ioc-unconfirmed";
 }
 
 pub(crate) fn refuse(code: &str, message: impl Into<String>) -> Rejection {
@@ -129,27 +127,6 @@ impl Standing {
             Ok(())
         }
     }
-}
-
-/// Some strategies calculate a shortfall from the fills seen so far. A terminal
-/// report alone cannot tell them how much to buy.
-pub(crate) fn check_candle(ledger: &Ledger, intent: &Intent) -> Result<(), Rejection> {
-    if let Intent::PlaceOrder(order) = intent
-        && !order.reduce_only
-        && !rests(order)
-        && ledger.orders.values().any(|previous| {
-            previous.terms.market == order.market
-                && !previous.terms.reduce_only
-                && !rests(&previous.terms)
-                && (previous.awaiting_comparison || !previous.missing.is_zero())
-        })
-    {
-        return Err(refuse(
-            code::IOC_UNCONFIRMED,
-            "the fills of an earlier opening IOC are not yet confirmed",
-        ));
-    }
-    Ok(())
 }
 
 /// Judges an intent that carries a key. `ledger` has everything that was allowed

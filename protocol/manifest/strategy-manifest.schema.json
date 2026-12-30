@@ -116,7 +116,7 @@
       "default": true
     },
     "wait_for_ioc_fills": {
-      "description": "Refuse opening IOC orders from a candle while an earlier opening IOC on that market has missing or unconfirmed fills.",
+      "description": "Deliver the filled update for an opening IOC after all its fills and any untraded remainder are accounted for.",
       "type": "boolean",
       "default": false
     },

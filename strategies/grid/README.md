@@ -115,13 +115,13 @@ An IOC rejected without a trade leaves no stop. Its replacement carries one.
 After five unsuccessful top-ups the grid pauses and reports the cell and
 missing size. A refusal such as insufficient margin pauses the grid at once.
 
-Only fills count toward the cell size. A terminal report may arrive first.
-Keeper delivers each close and rejects top-ups with `ioc-unconfirmed` while
-an opening IOC on this market still has fills to account for. The grid keeps
-the original order and stop keys for late reports. A refused proposal uses a
-key but leaves the five top-ups available. Only a newer close can propose
-another top-up, even after a restart. If the fifth result is ambiguous, the
-first fresh close after reconciliation can confirm the gap and pause.
+Only fills count toward the cell size. Keeper can hear that an IOC has ended
+before its last fill arrives. It activates the stop immediately and keeps the
+original report across restarts. The grid receives every close and waits for
+that report before topping up this cell. Keeper delivers it after all fills
+are accounted for, including a comparison with the venue if the remainder is
+uncertain. A full cell gets its exit on the last fill. A confirmed gap after
+the fifth top-up pauses the grid immediately.
 
 A full entry gets one reduce-only GTC exit at the opposite line. A full exit
 books the round and requests cancellation of the stop. The next entry waits

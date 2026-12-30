@@ -959,13 +959,110 @@ fn a_crossed_entry_uses_the_trade_price_and_signed_fee() {
 }
 
 fn partial_inventory() -> Simulation {
-    let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+    partial_inventory_with(Engine::open(Store::in_memory().unwrap()).unwrap())
+}
+
+fn partial_inventory_with(mut engine: Engine) -> Simulation {
     deploy(&mut engine, &params(), market("125")).unwrap();
     let mut venue = venue("125");
     venue.limit_next_fill_to(number("0.4"));
     let mut run = Simulation::new(engine, venue, START);
     run.exchange().unwrap();
     run
+}
+
+#[test]
+fn the_fifth_ioc_waits_for_its_last_fill_or_a_confirmed_shortfall() {
+    use keeper_engine::{Outcome, Status, Write};
+    use keeper_events::{EventPayload, Intent, OrderStatus};
+
+    for complete in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("keeper.db");
+        let mut run = partial_inventory_with(Engine::open(Store::open(&db).unwrap()).unwrap());
+        run.venue.limit_next_fill_to(number("0.2"));
+        candle(&mut run, "125");
+        for _ in 0..3 {
+            run.venue.limit_next_fill_to(number("0.1"));
+            candle(&mut run, "125");
+        }
+        assert_eq!(run.venue.position("ETH"), number("0.9"));
+        let next = flat(run.now(), "125");
+        let mut now = next.close_time;
+        let mut engine = run.engine;
+        let mut venue = run.venue;
+        engine
+            .handle("grid", now, EventPayload::CandleClosed(next))
+            .unwrap();
+        let request = engine.next_request(now).unwrap().unwrap();
+        assert!(matches!(&request.write, Write::Place(order) if order.size == number("0.1")));
+        if !complete {
+            venue.limit_next_fill_to(number("0.04"));
+        }
+        let answer = venue.send(&request, now);
+        engine.bind_order(now, request.id, 101).unwrap();
+        engine.answered(now, request.id, answer).unwrap();
+        let EventPayload::OrderUpdate(mut update) = venue.next_report().unwrap().payload else {
+            panic!("expected the IOC terminal report")
+        };
+        assert_eq!(update.status, OrderStatus::Filled);
+        // The live terminal report can say zero even for a partial IOC.
+        update.remaining_size = Decimal::ZERO;
+        let terminal = EventPayload::OrderUpdate(update.clone());
+        let fill = venue.next_report().unwrap().payload;
+        assert!(matches!(&fill, EventPayload::Fill(report) if report.order == update.order));
+        engine.handle("grid", now, terminal.clone()).unwrap();
+        drop(engine);
+        let mut engine = Engine::open(Store::open(&db).unwrap()).unwrap();
+        engine.load("grid", GRID.clone()).unwrap();
+        engine.handle("grid", now, terminal.clone()).unwrap();
+        let next = flat(now, "126");
+        now = next.close_time;
+        let steps = engine
+            .handle("grid", now, EventPayload::CandleClosed(next))
+            .unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(&step.event.payload, EventPayload::CandleClosed(_)))
+        );
+        assert_eq!(engine.deployment("grid").unwrap().status(), Status::Running);
+        assert!(engine.next_request(now).unwrap().is_none());
+
+        let mut steps = engine.handle("grid", now, fill.clone()).unwrap();
+        assert_eq!(engine.deployment("grid").unwrap().status(), Status::Running);
+        if !complete {
+            engine
+                .confirm_remainders("grid", now, std::slice::from_ref(&update.order))
+                .unwrap();
+            assert_eq!(engine.deployment("grid").unwrap().status(), Status::Paused);
+        }
+        steps.extend(engine.handle("grid", now, terminal.clone()).unwrap());
+        steps.extend(engine.handle("grid", now, fill).unwrap());
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| step.event.payload == terminal)
+                .count(),
+            1
+        );
+        assert_eq!(engine.ledger("grid").unwrap().fills, 6);
+        if complete {
+            assert_eq!(engine.deployment("grid").unwrap().status(), Status::Running);
+            let exit = engine.next_request(now).unwrap().unwrap();
+            assert!(
+                matches!(exit.write, Write::Place(order) if order.reduce_only && order.size == Decimal::ONE)
+            );
+        } else {
+            assert_eq!(engine.deployment("grid").unwrap().status(), Status::Paused);
+            assert!(steps.iter().any(|step| matches!(&step.outcome, Outcome::Controlled { intents, .. }
+                if matches!(intents.as_slice(), [Intent::Notify(note)] if note.body.contains("0.06") && note.body.contains("5")))));
+        }
+        // Pausing withdraws the other cells' resting entries.
+        while let Some(request) = engine.next_request(now).unwrap() {
+            assert!(!complete && matches!(request.write, Write::Cancel { .. }));
+        }
+    }
 }
 
 #[test]
@@ -1052,7 +1149,7 @@ fn the_fifth_gap_order_either_completes_the_cell_or_pauses_with_a_notice() {
 
 #[test]
 fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
-    use keeper_events::{CandleInterval, EventPayload, IntentOutcome, OrderStatus, RejectedBy};
+    use keeper_events::{CandleInterval, EventPayload, OrderStatus};
     for live in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("keeper.db");
@@ -1108,8 +1205,7 @@ fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
             Err(keeper_engine::Error::Unexpected(_))
         ));
         // Wait past the old eight-bit attempt counter, including a restart
-        // between the first refusal and the missing fill.
-        let mut refused = std::collections::BTreeSet::new();
+        // between the first close and the missing fill.
         for minute in 1..=if live { 260 } else { 1 } {
             let price = if minute == 1 { "126" } else { "127" };
             let candle = flat(now, price);
@@ -1119,16 +1215,8 @@ fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
                 .unwrap();
             assert!(steps.iter().any(|step| matches!(&step.event.payload,
                 EventPayload::CandleClosed(candle) if candle.close_time == now)));
-            let result = steps
-                .iter()
-                .find_map(|step| match &step.event.payload {
-                    EventPayload::IntentResult(result) => Some(result),
-                    _ => None,
-                })
-                .unwrap();
-            assert!(matches!(&result.outcome, IntentOutcome::Rejected(rejection)
-                if rejection.by == RejectedBy::Engine && rejection.code == "ioc-unconfirmed"));
-            assert!(refused.insert(result.key.clone()));
+            assert!(steps.iter().all(|step| matches!(&step.outcome,
+                keeper_engine::Outcome::Evaluated(intents) if intents.is_empty())));
             assert_eq!(
                 engine.ledger("grid").unwrap().markets()["ETH"].price,
                 Some(number(price))
@@ -1165,7 +1253,7 @@ fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
         let keeper_engine::Write::Place(gap) = request.write else {
             panic!("expected an order")
         };
-        assert!(!refused.contains(&gap.key));
+        assert_eq!(gap.key.to_string(), "3-1-open-2");
         assert_eq!(gap.size, number("0.6"));
         assert!(gap.attached_stop.is_none());
         assert!(matches!(gap.kind, OrderKind::Limit(limit) if limit.price == number("128.64")));

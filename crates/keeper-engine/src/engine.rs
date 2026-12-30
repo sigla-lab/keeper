@@ -560,6 +560,20 @@ impl Engine {
                 if !self.settle_by_evidence(id, now, &update.order, update.time, Some(update))? {
                     return self.work(id, now, |_, _| Ok(()));
                 }
+                let account = self.account(id)?;
+                if account.deployment.manifest().wait_for_ioc_fills && update.status.is_final() {
+                    if account.ledger.has_deferred_ioc(&update.order) {
+                        return self.work(id, now, |_, _| Ok(()));
+                    }
+                    if update.status == OrderStatus::Filled
+                        && account.ledger.is_opening_ioc(&update.order)
+                    {
+                        let mut ledger = account.ledger.clone();
+                        ledger.defer_ioc(update);
+                        self.advance(id, now, ledger, &Progress::default())?;
+                        return self.work(id, now, |_, _| Ok(()));
+                    }
+                }
             }
             EventPayload::Fill(fill) => {
                 if !self.settle_by_evidence(id, now, &fill.order, fill.time, None)? {
@@ -972,7 +986,11 @@ impl Engine {
                 }
             }
         }
-        self.advance(id, now, ledger, &Progress::default())
+        self.advance(id, now, ledger, &Progress::default())?;
+        if self.account(id)?.ledger.ready_ioc().is_some() {
+            self.absorb(id, now)?;
+        }
+        Ok(())
     }
 
     /// The deployment a request belongs to.
@@ -1434,6 +1452,13 @@ impl Engine {
                 account.deployment.handle(&mut self.store, now, stop)?;
                 continue;
             }
+            // The log acknowledges delivery when read_log applies this event.
+            // A restart between recording and applying it uses the same identity.
+            if let Some(update) = account.ledger.ready_ioc() {
+                let payload = EventPayload::OrderUpdate(update.clone());
+                account.deployment.handle(&mut self.store, now, payload)?;
+                continue;
+            }
             self.withdraw_orders(id, now)?;
             if self.account(id)?.ledger.ending.is_some() {
                 return self.advance_end(id, now);
@@ -1479,8 +1504,6 @@ impl Engine {
             let Some(outcome) = entry.outcome else { break };
             let account = self.account(id)?;
             let (tag, envelope) = (account.tag, account.envelope.clone());
-            let wait_for_fills = account.deployment.manifest().wait_for_ioc_fills
-                && matches!(entry.event.payload, EventPayload::CandleClosed(_));
             let mut ledger = account.ledger.clone();
             let mut step = Progress::default();
 
@@ -1537,14 +1560,8 @@ impl Engine {
                             step.attached.push((stop.key.clone(), child, cloid));
                             child
                         });
-                        let verdict = if wait_for_fills {
-                            gate::check_candle(&ledger, intent)
-                        } else {
-                            Ok(())
-                        }
-                        .and_then(|()| {
-                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, child, intent)
-                        });
+                        let verdict =
+                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, child, intent);
                         let (state, write, rejection) = match verdict {
                             Ok(write) => (WriteState::Pending, Some(write), None),
                             Err(rejection) => (WriteState::Settled, None, Some(rejection)),

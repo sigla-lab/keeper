@@ -47,11 +47,12 @@ every manifest in `strategies/`.
   refuses a resume with `POSITION_MISMATCH` after a position mismatch, even if
   the user accepts the change. This applies also when the position has since
   been restored. An ordinary pause can still be resumed.
-- **`wait_for_ioc_fills`**: defaults to `false`. With `true`, Keeper still delivers
-  each subscribed candle. It rejects opening IOC orders from that candle with
-  `ioc-unconfirmed` while an earlier opening IOC in the same deployment and
-  market has missing fills or awaits comparison with the position. Nothing is
-  sent for a rejected key. Use a new key to try again on a later close.
+- **`wait_for_ioc_fills`**: defaults to `false`. With `true`, Keeper records a
+  `filled` update for an opening IOC immediately, including activation of its
+  attached stop. The strategy receives the original update once all fills have
+  arrived and any untraded remainder is accounted for. A live partial IOC may
+  require a comparison with the venue first. Candles, timers and other orders'
+  reports continue independently. Use the fills to calculate the traded size.
 - **`builder_fee`**: a tier, not a rate, so that a change of rates needs no new
   package. The rate never exceeds the maximum the user approved. Per side,
   `standard` is 0.05% and `reduced` is 0.01% (10 tenths of a basis point).

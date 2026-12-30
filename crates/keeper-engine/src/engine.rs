@@ -270,6 +270,11 @@ pub enum Answer {
         /// For people.
         message: String,
     },
+    /// The adapter refused it before sending it.
+    NotSent {
+        code: String,
+        message: String,
+    },
     /// It was not carried out and never will be. For a write that may still be on
     /// its way, this is `Unknown`.
     NeverArrived,
@@ -809,6 +814,7 @@ impl Engine {
                 code,
                 message,
             }),
+            Answer::NotSent { code, message } => Some(gate::refuse(&code, message)),
             Answer::NeverArrived => Some(gate::refuse(
                 code::NEVER_ARRIVED,
                 "the request did not reach Hyperliquid",
@@ -842,6 +848,115 @@ impl Engine {
             // A write that was refused has no order, but the same key.
             matches!(record.write, Some(Write::Place(_))).then_some((id, record.key?))
         }))
+    }
+
+    /// The same ownership by venue id, even after the order has left the book.
+    #[must_use]
+    pub fn owner_by_id(&self, oid: u64) -> Option<(String, IntentKey)> {
+        self.accounts.iter().find_map(|(id, account)| {
+            account
+                .ledger
+                .order_ids
+                .iter()
+                .find(|(_, known)| **known == oid)
+                .map(|(key, _)| (id.clone(), key.clone()))
+        })
+    }
+
+    /// Bind the venue id before processing any reports that might refer to it alone.
+    pub fn bind_order(&mut self, now: Timestamp, cloid: Cloid, oid: u64) -> Result<(), Error> {
+        let Some((id, key)) = self.owner(cloid)? else {
+            return Ok(());
+        };
+        self.refresh(&id)?;
+        let known = self.account(&id)?.ledger.order_id(&key);
+        if known == Some(oid) {
+            return Ok(());
+        }
+        if known.is_some() || self.owner_by_id(oid).is_some() {
+            return Err(Error::Unexpected(format!(
+                "conflicting order ids for {key} and {oid}"
+            )));
+        }
+        let mut ledger = self.account(&id)?.ledger.clone();
+        ledger.order_ids.insert(key, oid);
+        self.advance(&id, now, ledger, &Progress::default())
+    }
+
+    /// A waitingForTrigger reply means the stop is active even if the fill
+    /// report is still on its way. Only the fill itself changes the position.
+    pub fn activate_stop(&mut self, now: Timestamp, child: Cloid) -> Result<(), Error> {
+        let Some((id, key)) = self.store.attached_owner(child)? else {
+            return Ok(());
+        };
+        self.refresh(&id)?;
+        let mut ledger = self.account(&id)?.ledger.clone();
+        if let Some(stop) = ledger.orders.get_mut(&key)
+            && stop.waiting_for_parent()
+        {
+            stop.activate();
+            self.advance(&id, now, ledger, &Progress::default())?;
+        }
+        Ok(())
+    }
+
+    /// Remember an open order's actual remainder. A late snapshot can never
+    /// restore size, and an absent fill is still reserved until it arrives.
+    pub fn observe_open(
+        &mut self,
+        now: Timestamp,
+        oid: u64,
+        remaining: Decimal,
+    ) -> Result<(), Error> {
+        let Some((id, key)) = self.owner_by_id(oid) else {
+            return Ok(());
+        };
+        self.refresh(&id)?;
+        let ledger = &self.account(&id)?.ledger;
+        if !ledger
+            .orders
+            .get(&key)
+            .is_some_and(|order| order.terms.size > remaining && !order.is_over())
+        {
+            return Ok(());
+        }
+        bounds::check_number("size", remaining).map_err(Error::ImplausibleNumber)?;
+        let mut ledger = ledger.clone();
+        ledger.orders.get_mut(&key).unwrap().observe_size(remaining);
+        self.advance(&id, now, ledger, &Progress::default())
+    }
+
+    /// When an order was handed out. This bounds the history needed to check
+    /// its fills, even after the deployment has been running for a long time.
+    pub fn submitted_at(&self, id: &str, key: &IntentKey) -> Result<Option<Timestamp>, Error> {
+        Ok(self
+            .store
+            .write_of_key(id, key)?
+            .and_then(|record| record.submitted_at))
+    }
+
+    /// Release the untraded remainder of orders already recorded when
+    /// a matching comparison began. A known gap still needs the actual fills.
+    pub fn confirm_remainders(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        keys: &[IntentKey],
+    ) -> Result<(), Error> {
+        self.refresh(id)?;
+        let mut ledger = self.account(id)?.ledger.clone();
+        for key in keys {
+            if let Some(order) = ledger.orders.get_mut(key)
+                && order.awaiting_comparison
+            {
+                order.awaiting_comparison = false;
+                order.terms.size = Decimal::ZERO;
+                if order.accounted_for() {
+                    ledger.orders.remove(key);
+                }
+            }
+        }
+        self.advance(id, now, ledger, &Progress::default())
     }
 
     /// The deployment a request belongs to.

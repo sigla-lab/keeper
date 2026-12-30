@@ -117,8 +117,8 @@ impl From<NotReady> for LiveError {
 
 /// Something that was waited for.
 enum Done {
-    Sent(Cloid, Result<Vec<Status>, SendError>),
-    LookedUp(Cloid, Result<Answer, String>),
+    Sent(Request, Result<Vec<Status>, SendError>),
+    LookedUp(Cloid, Result<outcome::Lookup, String>),
     Clock(Reading),
     NoClock(ReadError),
     Compared(Result<Snapshot, ReadError>),
@@ -167,6 +167,8 @@ struct Comparison {
     suspicions: BTreeMap<String, Suspicion>,
     /// The attempts already waiting for a fresh read when it began.
     endings: Vec<EndCheck>,
+    /// Only orders already ended when the read began can be confirmed by it.
+    remainders: BTreeMap<String, Vec<IntentKey>>,
 }
 
 /// A deployment that may differ from what Hyperliquid has.
@@ -202,7 +204,7 @@ pub struct Live<X: Exchange> {
     is_reading_clock: bool,
     next_reading: Instant,
     /// The numbers that actions name markets by.
-    assets: BTreeMap<String, u32>,
+    assets: BTreeMap<String, (u32, u32)>,
     feed: Option<X::Events>,
     /// Whether the feed is connected and has delivered everything up to now.
     is_live: bool,
@@ -214,6 +216,9 @@ pub struct Live<X: Exchange> {
     /// Reports about orders of which it could not be told whose they are, because
     /// the store did not work.
     unsorted: VecDeque<Event>,
+    /// A fill can beat the reply that names its venue id. Hold it until
+    /// the reply, another update or the next comparison binds that id.
+    unbound: BTreeMap<u64, Vec<Event>>,
     /// What the engine was not told yet.
     events: VecDeque<News>,
     answers: VecDeque<(Cloid, Answer)>,
@@ -310,6 +315,7 @@ impl<X: Exchange> Live<X> {
             is_feed_doubtful: false,
             last_candles: BTreeMap::new(),
             unsorted: VecDeque::new(),
+            unbound: BTreeMap::new(),
             events: VecDeque::new(),
             answers: VecDeque::new(),
             prices: BTreeMap::new(),
@@ -325,6 +331,7 @@ impl<X: Exchange> Live<X> {
                 earliest: now,
                 suspicions: BTreeMap::new(),
                 endings: Vec::new(),
+                remainders: BTreeMap::new(),
             },
             approved_fee: None,
             is_reading_fee: false,
@@ -335,7 +342,7 @@ impl<X: Exchange> Live<X> {
         live.assets.extend(
             markets
                 .into_iter()
-                .map(|market| (market.name, market.asset)),
+                .map(|market| (market.name, (market.asset, market.size_decimals))),
         );
         live.listen()?;
         live.read_approval();
@@ -555,8 +562,13 @@ impl<X: Exchange> Live<X> {
 
     fn is_quiet_about(&self, id: &str) -> Result<bool, Error> {
         Ok(self.engine.open_writes(id)? == OpenWrites::default()
+            && self
+                .engine
+                .ledger(id)
+                .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
             && self.events.iter().all(|news| news.deployment != id)
             && self.unsorted.is_empty()
+            && self.unbound.is_empty()
             && self.answers.is_empty())
     }
 
@@ -756,12 +768,24 @@ impl<X: Exchange> Live<X> {
             }
             Event::Fill(fill) => {
                 // The parts of a TWAP order have no key: Keeper places none.
-                let order = fill.cloid.filter(|_| fill.twap_id.is_none());
-                let Ok(owner) = self.owner(order, &fill.market) else {
+                if fill.twap_id.is_some() {
+                    self.compare_now();
+                    return;
+                }
+                let order = fill.cloid;
+                let Ok(owner) = self.owner(order, fill.order_id, &fill.market, fill.time) else {
                     self.unsorted.push_back(Event::Fill(fill));
                     return;
                 };
-                let Some((id, key)) = owner else { return };
+                let Some((id, key)) = owner else {
+                    if order.is_none() {
+                        self.unbound
+                            .entry(fill.order_id)
+                            .or_default()
+                            .push(Event::Fill(fill));
+                    }
+                    return;
+                };
                 let line = format!(
                     "fill {} of order {} ({key}): {:?} {} {} at {}, fee {} {}",
                     fill.trade_id,
@@ -793,11 +817,21 @@ impl<X: Exchange> Live<X> {
                 });
             }
             Event::OrderUpdate(update) => {
-                let Ok(owner) = self.owner(update.cloid, &update.market) else {
+                let Ok(owner) =
+                    self.owner(update.cloid, update.order_id, &update.market, update.time)
+                else {
                     self.unsorted.push_back(Event::OrderUpdate(update));
                     return;
                 };
-                let Some((id, key)) = owner else { return };
+                let Some((id, key)) = owner else {
+                    if update.cloid.is_none() {
+                        self.unbound
+                            .entry(update.order_id)
+                            .or_default()
+                            .push(Event::OrderUpdate(update));
+                    }
+                    return;
+                };
                 let line = format!("order {} ({key}) is {}", update.order_id, update.detail);
                 // A name that is new to this version. The comparison finds out what
                 // it means for the position.
@@ -806,6 +840,9 @@ impl<X: Exchange> Live<X> {
                     self.compare_now();
                     return;
                 };
+                if status.is_final() {
+                    self.compare_now();
+                }
                 let update = OrderUpdate {
                     order: key,
                     market: update.market,
@@ -879,14 +916,31 @@ impl<X: Exchange> Live<X> {
     fn owner(
         &mut self,
         order: Option<Cloid>,
+        oid: u64,
         market: &str,
+        time: Timestamp,
     ) -> Result<Option<(String, IntentKey)>, Error> {
-        let owner = order.map(|order| self.engine.owner(order)).transpose();
-        let owner = owner.inspect_err(|error| {
-            self.trouble(&format!("cannot tell whose order it is: {error}"));
-        })?;
-        if let Some(owner) = owner.flatten() {
-            return Ok(Some(owner));
+        let owner = match order {
+            Some(cloid) => self.engine.owner(cloid)?,
+            None => self.engine.owner_by_id(oid),
+        };
+        if let Some((id, key)) = owner {
+            // Another installation can have used this client id earlier.
+            if self.engine.ledger(&id).is_some_and(|ledger| {
+                time.saturating_add(crate::MAX_SKEW_MS) < ledger.deployed_at()
+            }) {
+                return Ok(None);
+            }
+            if let Some(cloid) = order {
+                match self.bind(cloid, oid) {
+                    Err(error @ Error::Unexpected(_)) => {
+                        self.trouble(&error.to_string());
+                        return Ok(None);
+                    }
+                    result => result?,
+                }
+            }
+            return Ok(Some((id, key)));
         }
         // One that is paused for that already does not have to be compared again.
         let is_in_use = self.engine.deployments().any(|id| {
@@ -900,16 +954,63 @@ impl<X: Exchange> Live<X> {
         Ok(None)
     }
 
+    fn bind(&mut self, cloid: Cloid, oid: u64) -> Result<(), Error> {
+        let now = (self.wall)();
+        if let Err(error) = self.engine.bind_order(now, cloid, oid) {
+            if matches!(error, Error::Unexpected(_))
+                && let Some((id, _)) = self.engine.owner(cloid)?
+            {
+                let _ = self.engine.pause(
+                    &id,
+                    now,
+                    PauseReason::PositionMismatch,
+                    &error.to_string(),
+                )?;
+            }
+            return Err(error);
+        }
+        if self.unbound.contains_key(&oid)
+            && self.engine.owner_by_id(oid).is_some()
+            && let Some(events) = self.unbound.remove(&oid)
+        {
+            for event in events {
+                self.hear(event);
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self, done: Done) {
         match done {
-            Done::Sent(id, result) => {
+            Done::Sent(request, result) => {
+                let id = request.id;
+                if let Ok(statuses) = &result {
+                    if let (Some(child), [Status::Filled { .. }, Status::WaitingForTrigger]) =
+                        (request.attached_cloid, statuses.as_slice())
+                        && let Err(error) = self.engine.activate_stop((self.wall)(), child)
+                    {
+                        self.trouble(&error.to_string());
+                        self.compare_now();
+                    }
+                    for (cloid, status) in std::iter::once(id)
+                        .chain(request.attached_cloid)
+                        .zip(statuses)
+                    {
+                        if let Status::Resting { oid } | Status::Filled { oid, .. } = status
+                            && let Err(error) = self.bind(cloid, *oid)
+                        {
+                            self.trouble(&error.to_string());
+                            self.compare_now();
+                        }
+                    }
+                }
                 self.in_flight -= 1;
                 self.log(&match &result {
                     Ok(statuses) if statuses.is_empty() => format!("{id}: accepted"),
                     Ok(statuses) => format!("{id}: {statuses:?}"),
                     Err(error) => format!("{id}: {error}"),
                 });
-                let answer = outcome::read(result);
+                let answer = outcome::read(&request, result);
                 if matches!(&answer, Answer::Rejected { code, .. } if code == outcome::NO_BUILDER_FEE)
                 {
                     self.approved_fee = Some(0);
@@ -922,12 +1023,19 @@ impl<X: Exchange> Live<X> {
                     search.is_running = false;
                 }
                 match result {
-                    // It is looked up again.
-                    Ok(Answer::Unknown) => {}
-                    Ok(answer) => {
-                        self.log(&format!("{id}: looked up, {answer:?}"));
-                        self.searches.remove(&id);
-                        self.answers.push_back((id, answer));
+                    Ok(lookup) => {
+                        if let Err(error) = self.observe_open(&lookup.open) {
+                            self.trouble(&error.to_string());
+                            return;
+                        }
+                        if lookup.answer != Answer::Unknown {
+                            self.log(&format!("{id}: looked up, {:?}", lookup.answer));
+                            self.searches.remove(&id);
+                            self.answers.push_back((id, lookup.answer));
+                            for update in lookup.ended {
+                                self.hear_ended(update);
+                            }
+                        }
                     }
                     Err(error) => self.trouble(&format!("cannot look {id} up: {error}")),
                 }
@@ -1191,14 +1299,20 @@ impl<X: Exchange> Live<X> {
                 Err(error) => return self.trouble(&error.to_string()),
             };
             let builder = self.builder_of(&request);
-            let action = self
-                .asset_of(&request.write)
-                .and_then(|asset| action::action(request.id, &request.write, asset, builder));
+            let action = self.asset_of(&request.write).and_then(|asset| {
+                action::action(
+                    request.id,
+                    &request.write,
+                    request.attached_cloid,
+                    asset,
+                    builder,
+                )
+            });
             let action = match action {
                 Ok(action) => action,
                 Err(message) => {
                     self.log(&format!("{}: not sent, {message}", request.id));
-                    let answer = Answer::Rejected {
+                    let answer = Answer::NotSent {
                         code: "not-supported".into(),
                         message,
                     };
@@ -1229,14 +1343,14 @@ impl<X: Exchange> Live<X> {
                     let result = exchange
                         .send(action, request.nonce, expires_after, is_wanted)
                         .await;
-                    Done::Sent(request.id, result)
+                    Done::Sent(request, result)
                 }
                 .boxed_local(),
             );
         }
     }
 
-    fn asset_of(&self, write: &Write) -> Result<u32, String> {
+    fn asset_of(&self, write: &Write) -> Result<(u32, u32), String> {
         let market = match write {
             Write::Place(order) | Write::Modify { to: order, .. } => &order.market,
             Write::Cancel { market, .. } | Write::SetLeverage { market, .. } => market,
@@ -1313,7 +1427,14 @@ impl<X: Exchange> Live<X> {
 
     /// While everything is quiet, there is nothing to make up for.
     fn note_progress(&mut self, now: Timestamp) {
-        let is_all_told = self.events.is_empty() && self.unsorted.is_empty();
+        let is_all_told = self.events.is_empty()
+            && self.unsorted.is_empty()
+            && self.unbound.is_empty()
+            && self.engine.deployments().all(|id| {
+                self.engine
+                    .ledger(id)
+                    .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
+            });
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
             self.next_progress = Instant::now() + NOTE_PROGRESS_EVERY;
             let until = now.saturating_sub(LATE_REPORTS_MS);
@@ -1358,6 +1479,14 @@ impl<X: Exchange> Live<X> {
             return;
         }
         self.comparison.endings = endings;
+        let remainders = match self.remainders() {
+            Ok(orders) => orders,
+            Err(error) => {
+                self.trouble(&error.to_string());
+                self.comparison.next = Instant::now() + RETRY;
+                return;
+            }
+        };
         self.comparison.is_running = true;
         let mut markets: Vec<_> = self
             .engine
@@ -1368,10 +1497,83 @@ impl<X: Exchange> Live<X> {
             .map(|(name, _)| name.clone())
             .collect();
         markets.dedup();
+        let known = self
+            .engine
+            .deployments()
+            .filter_map(|id| self.engine.ledger(id))
+            .flat_map(|ledger| {
+                ledger
+                    .sent_orders()
+                    .filter(|order| order.is_placed())
+                    .map(|order| (order.cloid, ledger.order_id(&order.terms.key)))
+            })
+            .collect();
         let exchange = self.exchange.clone();
         self.work.push(
-            async move { Done::Compared(Snapshot::take(&*exchange, markets).await) }.boxed_local(),
+            async move {
+                Done::Compared(Snapshot::compare(&*exchange, markets, known, remainders).await)
+            }
+            .boxed_local(),
         );
+    }
+
+    fn remainders(&mut self) -> Result<BTreeMap<u64, Timestamp>, Error> {
+        let mut orders = BTreeMap::new();
+        self.comparison.remainders.clear();
+        for id in self.engine.deployments() {
+            let Some(ledger) = self.engine.ledger(id) else {
+                continue;
+            };
+            for key in ledger.awaiting_comparison() {
+                let Some(oid) = ledger.order_id(key) else {
+                    continue;
+                };
+                let since = self
+                    .engine
+                    .submitted_at(id, key)?
+                    .unwrap_or(ledger.deployed_at());
+                orders.insert(oid, since.saturating_sub(crate::MAX_SKEW_MS));
+                self.comparison
+                    .remainders
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        Ok(orders)
+    }
+
+    fn observe_open(
+        &mut self,
+        orders: &[keeper_hyperliquid_client::OpenOrder],
+    ) -> Result<(), Error> {
+        let now = (self.wall)();
+        for open in orders {
+            if let Some(cloid) = open.cloid {
+                self.bind(cloid, open.order_id)?;
+            }
+            self.engine
+                .observe_open(now, open.order_id, open.remaining_size)?;
+        }
+        Ok(())
+    }
+
+    fn hear_ended(&mut self, mut update: keeper_hyperliquid_client::OrderUpdate) {
+        // A lookup supplies the terminal detail, not the quantity traded.
+        // It may also be the first time we hear of the oid. Both lookup paths
+        // supply the cloid they asked for, even if the response omitted it.
+        update.remaining_size = self
+            .engine
+            .deployments()
+            .filter_map(|id| self.engine.ledger(id))
+            .flat_map(|ledger| ledger.sent_orders())
+            .find(|order| Some(order.cloid) == update.cloid)
+            .map(|order| order.terms.size)
+            .unwrap_or_default();
+        if update.status == Some(keeper_events::OrderStatus::Filled) {
+            update.remaining_size = Decimal::ZERO;
+        }
+        self.hear(Event::OrderUpdate(update));
     }
 
     fn compare_with(&mut self, snapshot: &Snapshot) {
@@ -1380,6 +1582,45 @@ impl<X: Exchange> Live<X> {
             self.comparison.next = Instant::now() + RETRY;
             return;
         };
+        if let Err(error) = self.observe_open(&snapshot.orders) {
+            self.trouble(&error.to_string());
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
+        if !snapshot.ended.is_empty() {
+            for update in &snapshot.ended {
+                self.hear_ended(update.clone());
+            }
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
+        // A waiting stop has no oid in the submission reply. Even after the
+        // answer, a fill without a cloid may be its first report. Keep the
+        // replay cursor behind it until all possible owners have been bound.
+        let awaiting_ids = self.engine.deployments().any(|id| {
+            self.engine.ledger(id).is_some_and(|ledger| {
+                ledger
+                    .sent_orders()
+                    .any(|order| ledger.order_id(&order.terms.key).is_none())
+            })
+        });
+        if self.searches.is_empty() && self.in_flight == 0 && !awaiting_ids {
+            self.unbound.clear();
+        }
+        if !self.events.is_empty() {
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
+        // Count even fills missed by the feed. The engine deduplicates them
+        // against the log before the position is compared.
+        for fill in &snapshot.fills {
+            self.hear(Event::Fill(fill.clone()));
+        }
+        self.tell_events(now);
+        if !self.events.is_empty() || !self.unsorted.is_empty() {
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
         let ids: Vec<_> = self.engine.deployments().map(str::to_owned).collect();
         for id in ids {
             let Some(ledger) = self.engine.ledger(&id) else {
@@ -1394,7 +1635,17 @@ impl<X: Exchange> Live<X> {
                 continue;
             }
             let found = differences(ledger, snapshot).join("; ");
-            if found.is_empty() || is_known_to_differ(ledger) {
+            let paused_for_difference = is_known_to_differ(ledger);
+            if found.is_empty()
+                && self.unbound.is_empty()
+                && let Some(keys) = self.comparison.remainders.get(&id)
+                && let Err(error) = self.engine.confirm_remainders(&id, now, keys)
+            {
+                self.trouble(&error.to_string());
+                self.comparison.next = Instant::now() + RETRY;
+                return;
+            }
+            if found.is_empty() || paused_for_difference {
                 self.comparison.suspicions.remove(&id);
                 continue;
             }
@@ -1421,7 +1672,12 @@ impl<X: Exchange> Live<X> {
             }
         }
         self.confirm_endings(now, snapshot);
-        if self.comparison.suspicions.is_empty() {
+        let needs_comparison = self.engine.deployments().any(|id| {
+            self.engine.ledger(id).is_some_and(|ledger| {
+                !is_known_to_differ(ledger) && ledger.awaiting_comparison().next().is_some()
+            })
+        });
+        if self.comparison.suspicions.is_empty() && self.unbound.is_empty() && !needs_comparison {
             self.comparison.next = Instant::now() + RECONCILE_EVERY;
             self.comparison.earliest = Instant::now() + RECONCILE_AT_MOST_EVERY;
             if !self.comparison.is_done_once {

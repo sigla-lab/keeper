@@ -137,6 +137,8 @@ pub struct OpenOrder {
 /// An order as it was when it last changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderState {
+    /// The status and its detail. The size in this response can be stale.
+    /// Use the open orders list for the actual remainder.
     pub update: OrderUpdate,
     pub limit_price: Decimal,
     /// The size it was placed with, or was given when it was last modified.

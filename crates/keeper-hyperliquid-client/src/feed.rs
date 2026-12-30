@@ -58,6 +58,22 @@ pub struct Feed {
 }
 
 impl Client {
+    /// Read the account's fills since an order was sent, for reconciliation
+    /// after a terminal report. Refuse to infer a remainder from a cut history.
+    pub async fn fills_since(
+        &self,
+        user: Address,
+        since: Timestamp,
+    ) -> Result<Vec<Fill>, ReadError> {
+        let (fills, cut) = all_pages(since, |start| self.0.fills(user, start)).await?;
+        if cut || Fills::new(since).is_cut_off(&fills) {
+            return Err(ReadError::Connection(
+                "the fill history is incomplete".into(),
+            ));
+        }
+        Ok(Fills::new(since).add(fills))
+    }
+
     /// Starts a feed. If all of [`Config::websockets`](crate::Config::websockets)
     /// are in use, it stays silent until another feed is dropped.
     ///

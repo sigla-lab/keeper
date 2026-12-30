@@ -181,7 +181,7 @@ impl Holding {
         realized
     }
 
-    fn unrealized(&self, price: Decimal) -> Decimal {
+    pub(crate) fn unrealized(&self, price: Decimal) -> Decimal {
         if self.size.is_sign_negative() {
             self.cost + self.size * price
         } else {
@@ -409,6 +409,11 @@ pub struct Ledger {
     /// Positive if more was received than paid.
     #[serde(with = "decimal")]
     pub funding: Decimal,
+    /// Simulated backstop settlements, separate from strategy fills.
+    #[serde(default)]
+    pub liquidations: u64,
+    #[serde(default, with = "decimal")]
+    pub forfeited_margin: Decimal,
     /// Sum of price times size over all fills.
     #[serde(with = "decimal")]
     pub traded: Decimal,
@@ -446,6 +451,8 @@ impl Ledger {
             realized_pnl: Decimal::ZERO,
             fees: Decimal::ZERO,
             funding: Decimal::ZERO,
+            liquidations: 0,
+            forfeited_margin: Decimal::ZERO,
             traded: Decimal::ZERO,
             fills: 0,
             last_fill_at: None,
@@ -575,7 +582,8 @@ impl Ledger {
     #[must_use]
     pub fn equity(&self, allocated: Decimal) -> Decimal {
         let unrealized: Decimal = self.markets.values().map(MarketState::unrealized).sum();
-        allocated + self.realized_pnl - self.fees + self.funding + unrealized
+        allocated + self.realized_pnl - self.fees + self.funding - self.forfeited_margin
+            + unrealized
     }
 
     /// Follows the equity and tells whether it has just fallen to the limit.
@@ -690,6 +698,20 @@ impl Ledger {
             EventPayload::OrderUpdate(update) => self.order_update(update),
             EventPayload::Fill(fill) => self.fill(fill),
             EventPayload::Funding(funding) => self.funding += funding.amount,
+            EventPayload::Liquidation(exit) => {
+                if let Some(market) = self.markets.get_mut(&exit.market) {
+                    market.holding = Holding::default();
+                    self.realized_pnl += exit.gross_pnl;
+                    self.forfeited_margin += exit.forfeited_margin;
+                    self.liquidations += 1;
+                    self.add_pause(
+                        event.seq,
+                        event.time,
+                        PauseReason::PositionMismatch,
+                        format!("{} was liquidated. The position is now flat.", exit.market),
+                    );
+                }
+            }
             EventPayload::Stop(_)
             | EventPayload::IntentResult(_)
             | EventPayload::TimerFired(_)

@@ -5,6 +5,9 @@
 //! - `{"event":{"time":…,"payload":{"candle-closed":{…}}}}` is something that
 //!   happened. The payload is an [`EventPayload`]. Timers are not in the file:
 //!   the strategy sets them and they go off by themselves.
+//! - `{"funding-rate":{"time":…,"market":"BTC","oracle_price":"88000","rate":"0.0000125"}}`
+//!   settles an hourly rate in a simulation. A settled payment still uses
+//!   `event` with a `funding` payload.
 //! - `{"offline":{"from":…,"until":…}}` is a time in which Keeper was not
 //!   running, or the machine was asleep.
 //!
@@ -12,7 +15,7 @@
 
 use std::fmt;
 
-use keeper_events::{EventPayload, Timestamp};
+use keeper_events::{Decimal, EventPayload, Timestamp, decimal};
 use serde::Deserialize;
 
 use crate::deployment::{Deployment, Error, Step};
@@ -25,6 +28,14 @@ pub enum Input {
     Event {
         time: Timestamp,
         payload: EventPayload,
+    },
+    FundingRate {
+        time: Timestamp,
+        market: String,
+        #[serde(with = "decimal")]
+        oracle_price: Decimal,
+        #[serde(with = "decimal")]
+        rate: Decimal,
     },
     Offline {
         from: Timestamp,
@@ -95,6 +106,9 @@ impl Replay {
                 steps.extend(deployment.handle(store, time, payload)?);
                 Ok(steps)
             }
+            Input::FundingRate { .. } => Err(ReplayError::Deployment(Error::Unexpected(
+                "a funding rate needs a simulated position".into(),
+            ))),
             Input::Offline { from, until } => {
                 let mut steps = self.run_until(deployment, store, from)?;
                 self.set(until)?;

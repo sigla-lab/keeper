@@ -767,3 +767,207 @@ fn a_partial_fill_keeps_its_place_ahead_of_a_later_order() {
     assert_eq!(exchange.filled("first"), "60");
     assert_eq!(exchange.filled("second"), "100");
 }
+
+#[test]
+fn isolated_orders_reserve_margin_until_canceled() {
+    let mut exchange = Exchange::new("ADA", "0.125");
+    exchange.venue = exchange
+        .venue
+        .with_isolated_margin(number(&json!("89.431237")));
+    assert_eq!(
+        exchange.send(
+            "leverage",
+            Write::SetLeverage {
+                market: "ADA".into(),
+                leverage: 3
+            }
+        ),
+        Answer::Accepted
+    );
+    let mut place = |key: &str| {
+        exchange.limit(
+            key,
+            Side::Buy,
+            &json!("1054"),
+            "0.11453",
+            TimeInForce::Gtc,
+            Role::Protected(&json!("0.11")),
+        )
+    };
+    assert_eq!(place("first"), Answer::Accepted);
+    assert_eq!(place("second"), Answer::Accepted);
+    for key in ["third", "fourth"] {
+        assert_eq!(
+            place(key),
+            Answer::Rejected {
+                code: "perpMarginRejected".into(),
+                message: "Insufficient margin to place order.".into(),
+            }
+        );
+    }
+    assert_eq!(exchange.venue.open_orders().count(), 4);
+    assert_eq!(
+        exchange.venue.available().unwrap().round_dp(6).to_string(),
+        "8.954824"
+    );
+    assert_eq!(
+        exchange.send(
+            "cancel",
+            Write::Cancel {
+                market: "ADA".into(),
+                order: id("first"),
+                key: "first".parse().unwrap()
+            }
+        ),
+        Answer::Accepted
+    );
+    // The observed 49.193031 differs by one unit of display precision.
+    // Keep the exact starting balance and the unrounded reservation.
+    assert_eq!(
+        exchange.venue.available().unwrap().round_dp(6).to_string(),
+        "49.193030"
+    );
+}
+
+#[test]
+fn a_partial_fill_keeps_only_the_unfilled_reservation() {
+    let mut exchange = Exchange::new("ADA", "0.125");
+    exchange.venue = exchange.venue.with_isolated_margin(number(&json!("12.4")));
+    assert_eq!(
+        exchange.limit(
+            "buy",
+            Side::Buy,
+            &json!("100"),
+            "0.124",
+            TimeInForce::Gtc,
+            Role::Entry
+        ),
+        Answer::Accepted
+    );
+    exchange.venue.limit_next_fill_to(number(&json!("40")));
+    exchange.candle("0.123");
+    assert_eq!(exchange.venue.available(), Some(Decimal::ZERO));
+    assert_eq!(
+        exchange
+            .venue
+            .isolated_margin("ADA")
+            .unwrap()
+            .normalize()
+            .to_string(),
+        "4.959256"
+    );
+    assert_eq!(
+        exchange.send(
+            "cancel",
+            Write::Cancel {
+                order: id("buy"),
+                key: "buy".parse().unwrap(),
+                market: "ADA".into()
+            }
+        ),
+        Answer::Accepted
+    );
+    assert_eq!(exchange.venue.available(), Some(number(&json!("7.44"))));
+    exchange.candle("0.13");
+    assert_eq!(
+        exchange.limit(
+            "close",
+            Side::Sell,
+            &json!("40"),
+            "0.25",
+            TimeInForce::Gtc,
+            Role::Close
+        ),
+        Answer::Accepted
+    );
+    exchange.candle("0.26");
+    assert_eq!(
+        exchange.venue.available(),
+        Some(number(&json!("17.437756")))
+    );
+}
+
+#[test]
+fn margin_checks_cover_changes_and_taker_short_prices() {
+    let mut exchange = Exchange::new("ADA", "0.125");
+    exchange.venue = exchange.venue.with_isolated_margin(number(&json!("12")));
+    assert_eq!(
+        exchange.limit(
+            "old",
+            Side::Buy,
+            &json!("100"),
+            "0.119",
+            TimeInForce::Gtc,
+            Role::Entry
+        ),
+        Answer::Accepted
+    );
+    let mut to = exchange.venue.open_orders().next().unwrap().clone();
+    to.size = number(&json!("102"));
+    let rejected = Answer::Rejected {
+        code: "perpMarginRejected".into(),
+        message: "Insufficient margin to place order.".into(),
+    };
+    assert_eq!(
+        exchange.send(
+            "bigger",
+            Write::Modify {
+                order: id("old"),
+                to: to.clone()
+            }
+        ),
+        rejected
+    );
+    assert_eq!(exchange.venue.available(), Some(number(&json!("0.1"))));
+    to.size = number(&json!("101"));
+    let OrderKind::Limit(limit) = &mut to.kind else {
+        unreachable!()
+    };
+    limit.price = number(&json!("0.1188"));
+    assert_eq!(
+        exchange.send(
+            "smaller",
+            Write::Modify {
+                order: id("old"),
+                to
+            }
+        ),
+        Answer::Accepted
+    );
+    assert_eq!(exchange.venue.available(), Some(number(&json!("0.0012"))));
+    assert_eq!(
+        exchange.limit(
+            "short",
+            Side::Sell,
+            &json!("100"),
+            "0.119",
+            TimeInForce::Ioc,
+            Role::Entry
+        ),
+        rejected
+    );
+    assert_eq!(exchange.venue.position("ADA"), Decimal::ZERO);
+    assert_eq!(exchange.venue.open_orders().count(), 1);
+}
+
+#[test]
+fn a_taker_short_needs_margin_for_the_actual_fill() {
+    let mut exchange = Exchange::new("ADA", "0.125");
+    exchange.venue = exchange.venue.with_isolated_margin(number(&json!("12")));
+    assert_eq!(
+        exchange.limit(
+            "short",
+            Side::Sell,
+            &json!("100"),
+            "0.119",
+            TimeInForce::Ioc,
+            Role::Entry
+        ),
+        Answer::Rejected {
+            code: "perpMarginRejected".into(),
+            message: "Insufficient margin to place order.".into()
+        }
+    );
+    assert_eq!(exchange.venue.position("ADA"), Decimal::ZERO);
+    assert_eq!(exchange.venue.available(), Some(number(&json!("12"))));
+}

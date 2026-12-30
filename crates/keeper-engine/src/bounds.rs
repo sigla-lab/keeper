@@ -36,10 +36,18 @@ pub fn check(payload: &EventPayload) -> Result<(), String> {
         EventPayload::OrderUpdate(update) => check_number("size", update.remaining_size),
         EventPayload::Fill(fill) => {
             check_product(("price", fill.price), ("size", fill.size))?;
+            if fill.fee_token == "USDC" {
+                return check_amount("fee", fill.fee);
+            }
             // Spot fees can be in the coin.
             check_product(("price", fill.price), ("fee", fill.fee))
         }
-        EventPayload::Funding(funding) => check_number("funding", funding.amount),
+        EventPayload::Funding(funding) => check_amount("funding", funding.amount),
+        EventPayload::Liquidation(exit) => {
+            check_product(("price", exit.price), ("size", exit.size))?;
+            check_amount("gross profit", exit.gross_pnl)?;
+            check_amount("forfeited margin", exit.forfeited_margin)
+        }
         EventPayload::Stop(_)
         | EventPayload::IntentResult(_)
         | EventPayload::TimerFired(_)
@@ -54,6 +62,15 @@ pub fn check_positions(positions: &[Position]) -> Result<(), String> {
             ("position", position.size),
         )
     })
+}
+
+// Products of size, price and a rate may have more than twelve decimal places.
+fn check_amount(name: &str, number: Decimal) -> Result<(), String> {
+    if number.abs() <= LARGEST {
+        Ok(())
+    } else {
+        Err(format!("{name} {number}"))
+    }
 }
 
 pub fn check_number(name: &str, number: Decimal) -> Result<(), String> {

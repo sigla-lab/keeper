@@ -344,7 +344,21 @@ impl Deployment {
         now: Timestamp,
         payload: EventPayload,
     ) -> Result<Vec<Step>, Error> {
+        if matches!(payload, EventPayload::Liquidation(_)) {
+            return Err(Error::Unexpected(
+                "liquidations come from the simulated exchange".into(),
+            ));
+        }
         self.take_in(store, now, payload, None)
+    }
+
+    pub(crate) fn liquidate(
+        &mut self,
+        store: &mut Store,
+        now: Timestamp,
+        exit: keeper_events::Liquidation,
+    ) -> Result<Vec<Step>, Error> {
+        self.take_in(store, now, EventPayload::Liquidation(exit), None)
     }
 
     /// Takes in a start that ends a pause. `command` is what asked for it, and is noted
@@ -583,7 +597,8 @@ impl Deployment {
                 && store
                     .ledger(&self.id)?
                     .is_some_and(|(_, _, ledger)| ledger.ending.is_some());
-            if ending
+            if matches!(event.payload, EventPayload::Liquidation(_))
+                || ending
                 || self.status == Status::Ended
                     && !matches!(event.payload, EventPayload::Stop(StopCause::Ended))
             {
@@ -688,6 +703,9 @@ fn identity(payload: &EventPayload) -> Option<String> {
         // The order is part of it because a strategy can trade with itself, and
         // then both sides have the same trade id.
         EventPayload::Fill(fill) => Some(format!("fill {} {}", fill.order, fill.trade_id)),
+        EventPayload::Liquidation(exit) => {
+            Some(format!("liquidation {} {}", exit.market, exit.trade_id))
+        }
         EventPayload::Funding(funding) => {
             Some(format!("funding {} {}", funding.market, funding.time))
         }

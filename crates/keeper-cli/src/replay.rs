@@ -72,9 +72,15 @@ enum Line<'a> {
     },
 }
 
+#[derive(Default)]
+struct Batch {
+    steps: Vec<Step>,
+    generated_funding: bool,
+}
+
 /// Runs one line of the file after the other.
 trait Runner {
-    fn line(&mut self, line: &str) -> Result<Vec<Step>, Box<dyn Error>>;
+    fn line(&mut self, line: &str) -> Result<Batch, Box<dyn Error>>;
     /// The final state and the ledger.
     fn end(&self) -> (&[u8], Option<&Ledger>);
 }
@@ -87,10 +93,13 @@ struct IntentsOnly {
 }
 
 impl Runner for IntentsOnly {
-    fn line(&mut self, line: &str) -> Result<Vec<Step>, Box<dyn Error>> {
-        Ok(self
-            .clock
-            .line(&mut self.deployment, &mut self.store, line)?)
+    fn line(&mut self, line: &str) -> Result<Batch, Box<dyn Error>> {
+        Ok(Batch {
+            steps: self
+                .clock
+                .line(&mut self.deployment, &mut self.store, line)?,
+            ..Batch::default()
+        })
     }
 
     fn end(&self) -> (&[u8], Option<&Ledger>) {
@@ -108,13 +117,16 @@ struct Simulated {
 }
 
 impl Runner for Simulated {
-    fn line(&mut self, line: &str) -> Result<Vec<Step>, Box<dyn Error>> {
+    fn line(&mut self, line: &str) -> Result<Batch, Box<dyn Error>> {
         if line.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok(Batch::default());
         }
         let input = serde_json::from_str(line)?;
         if let Some(simulation) = &mut self.simulation {
-            return Ok(simulation.input(ID, input)?);
+            return Ok(Batch {
+                generated_funding: matches!(input, Input::FundingRate { .. }),
+                steps: simulation.input(ID, input)?,
+            });
         }
         let Input::Event {
             time,
@@ -140,7 +152,10 @@ impl Runner for Simulated {
         )?;
         let simulation = self.simulation.insert(Simulation::new(engine, venue, time));
         steps.extend(simulation.exchange()?);
-        Ok(steps)
+        Ok(Batch {
+            steps,
+            ..Batch::default()
+        })
     }
 
     fn end(&self) -> (&[u8], Option<&Ledger>) {
@@ -188,25 +203,26 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
     };
     let mut count = 0;
     for (index, line) in BufReader::new(events).lines().enumerate() {
-        let steps = line
+        let batch = line
             .map_err(Box::<dyn Error>::from)
             .and_then(|line| runner.line(&line))
             .map_err(|error| {
                 let path = arguments.events.display();
                 format!("{path}:{}: {error}", index + 1)
             })?;
-        for Step { event, outcome } in &steps {
+        for Step { event, outcome } in &batch.steps {
             count += 1;
             let (seq, time, payload) = (event.seq, event.time, &event.payload);
             // Whatever is not in the file.
             if simulated
-                && matches!(
+                && (matches!(
                     payload,
                     EventPayload::IntentResult(_)
                         | EventPayload::OrderUpdate(_)
                         | EventPayload::Fill(_)
                         | EventPayload::Stop(_)
-                )
+                        | EventPayload::Liquidation(_)
+                ) || batch.generated_funding && matches!(payload, EventPayload::Funding(_)))
             {
                 print(&Line::Event { seq, time, payload })?;
             }

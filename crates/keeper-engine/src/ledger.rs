@@ -312,6 +312,10 @@ impl Order {
         self.waiting_for.is_some()
     }
 
+    pub(crate) fn activate(&mut self) {
+        self.waiting_for = None;
+    }
+
     pub(crate) const fn is_over(&self) -> bool {
         self.over
     }
@@ -333,6 +337,12 @@ impl Order {
             retry_at: 0,
             stray: false,
         }
+    }
+
+    pub(crate) fn observe_size(&mut self, now: Timestamp, remaining: Decimal) {
+        self.expect_fills(self.terms.size - remaining, now);
+        self.terms.size = remaining;
+        self.as_of = self.as_of.max(now);
     }
 
     fn expect_fills(&mut self, size: Decimal, now: Timestamp) {
@@ -757,10 +767,13 @@ impl Ledger {
         match update.status {
             OrderStatus::Open | OrderStatus::Triggered => {
                 // Otherwise the fills have shown more already.
-                if update.time > order.last_fill {
+                if update.time > order.last_fill && update.remaining_size < order.terms.size {
                     order.expect_fills(order.terms.size - update.remaining_size, now);
                     order.terms.size = update.remaining_size;
                     order.as_of = update.time;
+                }
+                if order.is_over() || order.stage == Stage::Triggered {
+                    return;
                 }
                 order.stage = if update.status == OrderStatus::Triggered {
                     Stage::Triggered
@@ -782,7 +795,7 @@ impl Ledger {
             && let Some(key) = child
             && let Some(stop) = self.orders.get_mut(&key)
         {
-            stop.waiting_for = None;
+            stop.activate();
         }
     }
 
@@ -824,7 +837,7 @@ impl Ledger {
                 && let Some(key) = child
                 && let Some(child) = self.orders.get_mut(&key)
             {
-                child.waiting_for = None;
+                child.activate();
             }
         }
     }

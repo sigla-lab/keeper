@@ -846,16 +846,64 @@ impl Engine {
             return Ok(());
         };
         self.refresh(&id)?;
-        let mut ledger = self.account(&id)?.ledger.clone();
-        if ledger.order_id(&key) == Some(oid) {
+        let known = self.account(&id)?.ledger.order_id(&key);
+        if known == Some(oid) {
             return Ok(());
         }
-        if ledger.order_id(&key).is_some() || self.owner_by_id(oid).is_some() {
+        if known.is_some() || self.owner_by_id(oid).is_some() {
             return Err(Error::Unexpected(format!(
                 "conflicting order ids for {key} and {oid}"
             )));
         }
+        let mut ledger = self.account(&id)?.ledger.clone();
         ledger.order_ids.insert(key, oid);
+        self.advance(&id, now, ledger, &Progress::default())
+    }
+
+    /// A waitingForTrigger reply means the stop is active even if the fill
+    /// report is still on its way. Only the fill itself changes the position.
+    pub fn activate_stop(&mut self, now: Timestamp, child: Cloid) -> Result<(), Error> {
+        let Some((id, key)) = self.store.attached_owner(child)? else {
+            return Ok(());
+        };
+        self.refresh(&id)?;
+        let mut ledger = self.account(&id)?.ledger.clone();
+        if let Some(stop) = ledger.orders.get_mut(&key)
+            && stop.waiting_for_parent()
+        {
+            stop.activate();
+            self.advance(&id, now, ledger, &Progress::default())?;
+        }
+        Ok(())
+    }
+
+    /// Remember an open order's actual remainder. A late snapshot can never
+    /// restore size, and an absent fill is still reserved until it arrives.
+    pub fn observe_open(
+        &mut self,
+        now: Timestamp,
+        oid: u64,
+        remaining: Decimal,
+    ) -> Result<(), Error> {
+        let Some((id, key)) = self.owner_by_id(oid) else {
+            return Ok(());
+        };
+        self.refresh(&id)?;
+        let ledger = &self.account(&id)?.ledger;
+        if !ledger
+            .orders
+            .get(&key)
+            .is_some_and(|order| order.terms.size > remaining && !order.is_over())
+        {
+            return Ok(());
+        }
+        bounds::check_number("size", remaining).map_err(Error::ImplausibleNumber)?;
+        let mut ledger = ledger.clone();
+        ledger
+            .orders
+            .get_mut(&key)
+            .unwrap()
+            .observe_size(now, remaining);
         self.advance(&id, now, ledger, &Progress::default())
     }
 

@@ -118,7 +118,7 @@ impl From<NotReady> for LiveError {
 /// Something that was waited for.
 enum Done {
     Sent(Request, Result<Vec<Status>, SendError>),
-    LookedUp(Cloid, Result<Answer, String>),
+    LookedUp(Cloid, Result<outcome::Lookup, String>),
     Clock(Reading),
     NoClock(ReadError),
     Compared(Result<Snapshot, ReadError>),
@@ -903,6 +903,13 @@ impl<X: Exchange> Live<X> {
             Done::Sent(request, result) => {
                 let id = request.id;
                 if let Ok(statuses) = &result {
+                    if let (Some(child), [Status::Filled { .. }, Status::WaitingForTrigger]) =
+                        (request.attached_cloid, statuses.as_slice())
+                        && let Err(error) = self.engine.activate_stop((self.wall)(), child)
+                    {
+                        self.trouble(&error.to_string());
+                        self.compare_now();
+                    }
                     for (cloid, status) in std::iter::once(id)
                         .chain(request.attached_cloid)
                         .zip(statuses)
@@ -921,7 +928,7 @@ impl<X: Exchange> Live<X> {
                     Ok(statuses) => format!("{id}: {statuses:?}"),
                     Err(error) => format!("{id}: {error}"),
                 });
-                let answer = outcome::read(result);
+                let answer = outcome::read(&request, result);
                 if matches!(&answer, Answer::Rejected { code, .. } if code == outcome::NO_BUILDER_FEE)
                 {
                     self.approved_fee = Some(0);
@@ -934,12 +941,19 @@ impl<X: Exchange> Live<X> {
                     search.is_running = false;
                 }
                 match result {
-                    // It is looked up again.
-                    Ok(Answer::Unknown) => {}
-                    Ok(answer) => {
-                        self.log(&format!("{id}: looked up, {answer:?}"));
-                        self.searches.remove(&id);
-                        self.answers.push_back((id, answer));
+                    Ok(lookup) => {
+                        if let Err(error) = self.observe_open(&lookup.open) {
+                            self.trouble(&error.to_string());
+                            return;
+                        }
+                        if lookup.answer != Answer::Unknown {
+                            self.log(&format!("{id}: looked up, {:?}", lookup.answer));
+                            self.searches.remove(&id);
+                            self.answers.push_back((id, lookup.answer));
+                            for update in lookup.ended {
+                                self.hear_ended(update);
+                            }
+                        }
                     }
                     Err(error) => self.trouble(&format!("cannot look {id} up: {error}")),
                 }
@@ -1379,10 +1393,56 @@ impl<X: Exchange> Live<X> {
             .map(|(name, _)| name.clone())
             .collect();
         markets.dedup();
+        let known = self
+            .engine
+            .deployments()
+            .filter_map(|id| self.engine.ledger(id))
+            .flat_map(|ledger| {
+                ledger
+                    .sent_orders()
+                    .filter(|order| order.is_placed())
+                    .map(|order| (order.cloid, ledger.order_id(&order.terms.key)))
+            })
+            .collect();
         let exchange = self.exchange.clone();
         self.work.push(
-            async move { Done::Compared(Snapshot::take(&*exchange, markets).await) }.boxed_local(),
+            async move { Done::Compared(Snapshot::compare(&*exchange, markets, known).await) }
+                .boxed_local(),
         );
+    }
+
+    fn observe_open(
+        &mut self,
+        orders: &[keeper_hyperliquid_client::OpenOrder],
+    ) -> Result<(), Error> {
+        let now = (self.wall)();
+        for open in orders {
+            if let Some(cloid) = open.cloid {
+                self.engine.bind_order(now, cloid, open.order_id)?;
+            }
+            self.engine
+                .observe_open(now, open.order_id, open.remaining_size)?;
+        }
+        Ok(())
+    }
+
+    fn hear_ended(&mut self, mut update: keeper_hyperliquid_client::OrderUpdate) {
+        // A lookup supplies the terminal detail, not the quantity traded.
+        update.remaining_size = self
+            .engine
+            .owner_by_id(update.order_id)
+            .and_then(|(id, key)| {
+                self.engine
+                    .ledger(&id)?
+                    .sent_orders()
+                    .find(|order| order.terms.key == key)
+                    .map(|order| order.terms.size)
+            })
+            .unwrap_or_default();
+        if update.status == Some(keeper_events::OrderStatus::Filled) {
+            update.remaining_size = Decimal::ZERO;
+        }
+        self.hear(Event::OrderUpdate(update));
     }
 
     fn compare_with(&mut self, snapshot: &Snapshot) {
@@ -1391,6 +1451,18 @@ impl<X: Exchange> Live<X> {
             self.comparison.next = Instant::now() + RETRY;
             return;
         };
+        if let Err(error) = self.observe_open(&snapshot.orders) {
+            self.trouble(&error.to_string());
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
+        if !snapshot.ended.is_empty() {
+            for update in &snapshot.ended {
+                self.hear_ended(update.clone());
+            }
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
         let ids: Vec<_> = self.engine.deployments().map(str::to_owned).collect();
         for id in ids {
             let Some(ledger) = self.engine.ledger(&id) else {

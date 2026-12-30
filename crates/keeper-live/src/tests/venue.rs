@@ -48,6 +48,7 @@ pub struct Venue {
     asleep: u64,
     pub price: Decimal,
     pub position: Decimal,
+    pub liquidity: Option<Decimal>,
     pub leverage: Leverage,
     pub perp: Decimal,
     pub spot: Decimal,
@@ -74,6 +75,7 @@ pub struct Venue {
     listener: Option<UnboundedSender<Event>>,
     /// Nothing can be read.
     pub is_offline: bool,
+    pub silent: bool,
     pub is_fee_unreadable: bool,
     /// The agent is not approved any more.
     pub is_agent_gone: bool,
@@ -89,6 +91,7 @@ impl Fake {
             asleep: 0,
             price: Decimal::from(50_000),
             position: Decimal::ZERO,
+            liquidity: None,
             leverage: Leverage {
                 is_isolated: false,
                 value: 20,
@@ -114,6 +117,7 @@ impl Fake {
             history: Vec::new(),
             listener: None,
             is_offline: false,
+            silent: false,
             is_fee_unreadable: false,
             is_agent_gone: false,
         })))
@@ -172,6 +176,9 @@ impl Venue {
     }
 
     fn report(&mut self, event: Event) {
+        if self.silent {
+            return;
+        }
         self.history.push((self.now(), event.clone()));
         self.tell(event);
     }
@@ -315,14 +322,24 @@ impl Venue {
         });
         match status {
             OrderStatus::Filled => {
-                self.position += if order.is_buy { size } else { -size };
+                let total_size = if is_ioc {
+                    self.liquidity.take().unwrap_or(size).min(size)
+                } else {
+                    size
+                };
+                self.position += if order.is_buy {
+                    total_size
+                } else {
+                    -total_size
+                };
                 let state = &self.orders.last().unwrap().state;
-                let fill = fill(state, side, self.price, time);
+                let mut fill = fill(state, side, self.price, time);
+                fill.size = total_size;
                 self.report(Event::Fill(fill));
                 self.report(Event::OrderUpdate(update));
                 Status::Filled {
                     oid,
-                    total_size: size,
+                    total_size,
                     average_price: self.price,
                 }
             }

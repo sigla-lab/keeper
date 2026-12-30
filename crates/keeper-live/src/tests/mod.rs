@@ -402,6 +402,120 @@ fn an_attached_stop_has_its_own_order_id_and_waits_for_the_parent() {
     });
 }
 
+#[test]
+fn restarting_at_either_side_of_the_send_never_places_the_stop_twice() {
+    for arrived in [false, true] {
+        let new = puppet(PROTECTED);
+        on_a_made_up_clock(async move {
+            let machine = Machine::new(&new.strategy);
+            machine.venue.by_hand(|venue| {
+                venue.faults = [None, Some(Fault::AnswerLost)].into();
+                venue.silent = true;
+            });
+            let mut program = machine.boot().await;
+            program.start(Origin::CommandLine, new).await.unwrap();
+            for _ in 0..100 {
+                program.step().await.unwrap();
+                if !arrived && !machine.venue.0.borrow().arrived.is_empty() {
+                    machine
+                        .venue
+                        .by_hand(|venue| venue.queue = Duration::from_secs(120));
+                }
+                let submitted = program
+                    .engine()
+                    .ledger("test")
+                    .unwrap()
+                    .pending_address_requests()
+                    == 2;
+                if submitted && (!arrived || !machine.venue.0.borrow().orders.is_empty()) {
+                    break;
+                }
+            }
+            drop(program);
+            let disk = machine.engine();
+            let writes = disk.unresolved().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert!(writes[0].attached_cloid.is_some());
+            assert_eq!(disk.ledger("test").unwrap().pending_address_requests(), 2);
+            let mut program = machine.boot().await;
+            machine.run(&mut program, 60).await;
+            let ledger = program.engine().ledger("test").unwrap();
+            assert_eq!(ledger.pending_address_requests(), 0);
+            assert_eq!(ledger.address_requests(), if arrived { 2 } else { 0 });
+            assert_eq!(ledger.open_orders().count(), if arrived { 2 } else { 0 });
+            let venue = machine.venue.0.borrow();
+            assert_eq!(
+                venue
+                    .sent
+                    .iter()
+                    .filter(|(action, ..)| matches!(action, Action::Order { .. }))
+                    .count(),
+                usize::from(arrived)
+            );
+            for order in ledger.open_orders() {
+                assert!(ledger.order_id(&order.terms.key).is_some());
+            }
+        });
+    }
+}
+
+#[test]
+fn comparison_uses_book_sizes_and_recovers_the_unreported_end_of_a_stop() {
+    let new = puppet(PROTECTED);
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&new.strategy);
+        let mut program = machine.boot().await;
+        program.start(Origin::CommandLine, new).await.unwrap();
+        machine.run(&mut program, 10).await;
+        drop(program);
+        machine.venue.by_hand(|venue| {
+            venue.orders[0].state.update.remaining_size = number("0.0006");
+            venue.orders[1].state.update.status = Some(OrderStatus::Canceled);
+            venue.orders[1].state.update.detail = "selfTradeCanceled".into();
+        });
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 15).await;
+        let ledger = program.engine().ledger("test").unwrap();
+        assert_eq!(ledger.open_orders().count(), 1);
+        assert_eq!(
+            ledger.open_orders().next().unwrap().terms.size,
+            number("0.0006")
+        );
+        assert!(pause_reasons(&program).is_empty());
+        let state = program.engine().deployment("test").unwrap().state();
+        assert!(
+            std::str::from_utf8(state)
+                .unwrap()
+                .contains("guard-selfTradeCanceled")
+        );
+    });
+}
+
+#[test]
+fn an_ioc_partial_fill_activates_the_full_stop_even_before_the_feed_catches_up() {
+    let new = puppet(
+        "start leverage l 1
+l-accepted place entry buy 0.001 51000 ioc stop guard 35000",
+    );
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&new.strategy);
+        machine.venue.by_hand(|venue| {
+            venue.silent = true;
+            venue.liquidity = Some(number("0.0004"));
+        });
+        let mut program = machine.boot().await;
+        program.start(Origin::CommandLine, new).await.unwrap();
+        machine.run(&mut program, 5).await;
+        let ledger = program.engine().ledger("test").unwrap();
+        let child = ledger.open_orders().next().unwrap();
+        assert!(!child.waiting_for_parent());
+        assert_eq!(child.terms.size, number("0.001"));
+        assert_eq!(machine.venue.0.borrow().position, number("0.0004"));
+        assert_eq!(ledger.address_requests(), 2);
+        assert_eq!(ledger.fills, 0);
+    });
+}
+
 const RESTING: &str = "start leverage l 1
 l-accepted place low buy 0.001 40000 gtc";
 

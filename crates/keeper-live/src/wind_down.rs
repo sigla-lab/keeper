@@ -113,7 +113,10 @@ impl Holdings {
                 }
             }
             for order in ledger.sent_orders() {
-                if orders.iter().any(|open| open.cloid == Some(order.cloid)) {
+                if orders
+                    .iter()
+                    .any(|open| crate::reconcile::matches(ledger, order, open))
+                {
                     found.open.push(describe(order));
                 } else {
                     // It has ended and nobody said how, or it is still on its way.

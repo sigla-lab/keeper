@@ -74,6 +74,10 @@ fn dca() -> NewDeployment {
 
 /// Follows `examples/puppet.rs` in the strategy SDK.
 fn puppet(script: &str) -> NewDeployment {
+    puppet_with_tier(script, "standard")
+}
+
+fn puppet_with_tier(script: &str, tier: &str) -> NewDeployment {
     let manifest = json!({
         "manifest_version": 1,
         "id": "puppet",
@@ -81,7 +85,7 @@ fn puppet(script: &str) -> NewDeployment {
         "publisher": "test",
         "title": "Puppet",
         "description": "Follows a script.",
-        "interface": "sigla:strategy@0.1.0",
+        "interface": "sigla:strategy@0.2.0",
         "markets": [{
             "market": { "param": "market" },
             "channels": [{ "type": "candle", "interval": "1m" }]
@@ -97,7 +101,7 @@ fn puppet(script: &str) -> NewDeployment {
             }
         ],
         "backtest": { "fidelity": "none" },
-        "builder_fee": { "tier": "standard" }
+        "builder_fee": { "tier": tier }
     });
     let params = json!({ "market": "BTC", "script": script }).to_string();
     deployment(compile(&manifest.to_string(), PUPPET.clone()), &params)
@@ -222,6 +226,23 @@ fn assert_bought_four_times(machine: &Machine, program: &Program) {
 }
 
 #[test]
+fn a_start_reads_the_mark_before_the_first_candle() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        machine
+            .venue
+            .by_hand(|venue| venue.price = number("50123.4"));
+        program.start(Origin::CommandLine, dca()).await.unwrap();
+        let events = program.engine().store().log("test", 0).unwrap();
+        let keeper_events::EventPayload::Start(start) = &events[0].event.payload else {
+            panic!("expected a start");
+        };
+        assert_eq!(start.markets[0].mark_price, Some(number("50123.4")));
+    });
+}
+
+#[test]
 fn dca_buys_with_an_expiry_and_a_builder_fee() {
     on_a_made_up_clock(async {
         let machine = Machine::new(&DCA);
@@ -239,6 +260,23 @@ fn dca_buys_with_an_expiry_and_a_builder_fee() {
         for (_, nonce, expires_after) in &venue.sent {
             assert_eq!(*expires_after, Some(nonce + 30_000));
         }
+    });
+}
+
+#[test]
+fn a_reduced_tier_strategy_starts_and_pays_one_basis_point() {
+    on_a_made_up_clock(async {
+        let new = puppet_with_tier(
+            "start leverage l 1\ncandle-1 place buy buy 0.001 91000 ioc",
+            "reduced",
+        );
+        let machine = Machine::new(&new.strategy);
+        let mut program = machine.boot().await;
+        program.start(Origin::CommandLine, new).await.unwrap();
+        machine.run(&mut program, 120).await;
+        let venue = machine.venue.0.borrow();
+        assert_eq!(venue.orders.len(), 1);
+        assert_eq!(venue.orders[0].builder_fee, Some(10));
     });
 }
 

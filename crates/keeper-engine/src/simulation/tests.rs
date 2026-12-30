@@ -38,6 +38,7 @@ fn markets() -> Vec<MarketInfo> {
         class: MarketClass::Perp,
         size_decimals: 5,
         max_leverage: Some(40),
+        mark_price: None,
     }]
 }
 
@@ -440,6 +441,10 @@ static PUPPET: LazyLock<Vec<u8>> = LazyLock::new(|| {
 
 /// A strategy that follows `examples/puppet.rs`, with its parameters.
 fn puppet(script: &str) -> (Arc<Strategy>, String) {
+    puppet_with_recovery(script, true)
+}
+
+fn puppet_with_recovery(script: &str, resume: bool) -> (Arc<Strategy>, String) {
     let manifest = json!({
         "manifest_version": 1,
         "id": "puppet",
@@ -447,7 +452,7 @@ fn puppet(script: &str) -> (Arc<Strategy>, String) {
         "publisher": "test",
         "title": "Puppet",
         "description": "Follows a script.",
-        "interface": "sigla:strategy@0.1.0",
+        "interface": "sigla:strategy@0.2.0",
         "markets": [{
             "market": { "param": "market" },
             "channels": [{ "type": "candle", "interval": "1m" }]
@@ -463,7 +468,8 @@ fn puppet(script: &str) -> (Arc<Strategy>, String) {
             }
         ],
         "backtest": { "fidelity": "none" },
-        "builder_fee": { "tier": "standard" }
+        "builder_fee": { "tier": "standard" },
+        "resume_after_position_change": resume
     });
     let params = json!({ "market": "BTC", "script": script }).to_string();
     (compile(&manifest.to_string(), PUPPET.clone()), params)
@@ -611,6 +617,130 @@ fn refused(result: Result<(), Error>) -> Refusal {
 const HOLD: &str = "start leverage l 1
 candle-1 place hold buy 0.001 91000 ioc
 ";
+
+#[test]
+fn unsupported_stops_are_refused_without_opening_an_unprotected_position() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+         candle-1 place entry buy 0.001 91000 ioc stop guard 80000
+         candle-1 position-stop exit 80000",
+    );
+    stage.flat("90000");
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    assert_eq!(
+        rejections(&stage.simulation, "test"),
+        [
+            ("exit".into(), "not-simulated".into()),
+            ("entry".into(), "not-simulated".into()),
+        ]
+    );
+    let orders = stage.simulation.venue.arrived();
+    let entry = orders
+        .iter()
+        .find(|(_, order)| order.key.as_str() == "entry")
+        .unwrap();
+    let stop = entry.1.attached_stop.as_ref().unwrap();
+    assert_eq!(stop.key.as_str(), "guard");
+    assert_eq!(stop.trigger_price, number("80000"));
+    let exit = orders
+        .iter()
+        .find(|(_, order)| order.key.as_str() == "exit")
+        .unwrap();
+    assert!(exit.1.reduce_only && exit.1.size.is_zero());
+    assert!(
+        matches!(&exit.1.kind, keeper_events::OrderKind::Trigger(trigger) if trigger.position_level)
+    );
+}
+
+#[test]
+fn a_strategy_sees_the_starting_mark_before_the_first_candle() {
+    let (strategy, params) = puppet("start view-mark");
+    let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+    let mut markets = markets();
+    markets[0].mark_price = Some(number("87654.32"));
+    engine
+        .start(
+            Origin::Phone,
+            "test",
+            START,
+            strategy.clone(),
+            envelope(&strategy, &params),
+            &params,
+            markets,
+            vec![],
+        )
+        .unwrap();
+    let deployment = engine.deployment("test").unwrap();
+    assert_eq!(deployment.view(), Some(r#"{"mark":"87654.32"}"#));
+    assert_eq!(
+        engine.ledger("test").unwrap().markets()["BTC"].price,
+        Some(number("87654.32"))
+    );
+}
+
+#[test]
+fn bad_views_do_not_change_writes_or_the_last_valid_view() {
+    let view = r#"{ "rounds": 1 }"#;
+    let large = format!(r#"{{"value":"{}"}}"#, "x".repeat(16 * 1024));
+    let mut stage = Stage::new(&format!(
+        "{HOLD}
+        start view {view}
+        candle-1 view {{broken
+        candle-2 view {large}
+        candle-2 place next buy 0.001 80000 gtc"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["next"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    assert!(stage.pause_reasons().is_empty());
+    let stage = stage.restart();
+    let deployment = stage.engine_ref().deployment("test").unwrap();
+    assert_eq!(deployment.view(), Some(view));
+    deployment.verify(stage.engine_ref().store()).unwrap();
+}
+
+#[test]
+fn the_strategy_can_end_and_release_its_market() {
+    let mut stage = Stage::new(
+        "start timer next 1
+start end
+candle-1 fail
+next-fired fail",
+    );
+    stage.flat("90000");
+    let stage = stage.restart();
+    let deployment = stage.engine_ref().deployment("test").unwrap();
+    assert_eq!(deployment.status(), Status::Ended);
+    assert_eq!(stage.heard(), ["start"]);
+    assert!(!stage.engine_ref().may_open("test"));
+    deployment.verify(stage.engine_ref().store()).unwrap();
+    let mut stage = stage;
+    start_unknown(&mut stage).unwrap();
+}
+
+#[test]
+fn the_strategy_can_pause_and_keep_its_protection() {
+    let mut stage = Stage::new(&format!(
+        "{HOLD}
+        candle-2 place opening buy 0.001 80000 gtc
+        candle-2 place protection sell 0.001 99000 gtc reduce-only
+        candle-3 pause shortfall
+        candle-3 place more buy 0.001 91000 ioc"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["protection"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    let stage = stage.restart();
+    let engine = stage.engine_ref();
+    assert_eq!(engine.deployment("test").unwrap().status(), Status::Paused);
+    let pause = engine.ledger("test").unwrap().pause().unwrap();
+    assert_eq!(pause.causes[0].message, "shortfall");
+    assert_eq!(pause.causes[0].reason, PauseReason::StrategyRequested);
+    assert!(!engine.may_open("test"));
+}
 
 // ---- The kill switch ----
 
@@ -1241,6 +1371,44 @@ fn circumstances() -> Circumstances {
         markets: markets(),
         ..Circumstances::default()
     }
+}
+
+#[test]
+fn a_phone_cannot_override_the_manifest_after_a_position_change() {
+    let files = tempfile::tempdir().unwrap();
+    let mut engine = paired(&files.path().join("store"));
+    let (strategy, params) = puppet_with_recovery("start pause ready", false);
+    let envelope = envelope(&strategy, &params);
+    engine.install(strategy);
+    let start = Loosening::Start {
+        deployment: "test".into(),
+        envelope: envelope.clone(),
+        params,
+    };
+    let command = approved(1, &engine, start);
+    assert_eq!(
+        engine.loosen(START, &command, circumstances()).unwrap().0,
+        Verdict::Accepted(Durability::Stored)
+    );
+    assert_eq!(
+        engine
+            .pause("test", START, PauseReason::PositionMismatch, "changed")
+            .unwrap(),
+        Durability::Stored
+    );
+    let pause = engine.ledger("test").unwrap().pause().unwrap().id;
+    let resume = Loosening::Resume {
+        deployment: "test".into(),
+        envelope,
+        pause,
+        accept_changed_positions: true,
+    };
+    let command = approved(2, &engine, resume);
+    assert_eq!(
+        engine.loosen(START, &command, circumstances()).unwrap().0,
+        Verdict::Refused(Refusal::PositionMismatch)
+    );
+    assert_eq!(engine.deployment("test").unwrap().status(), Status::Paused);
 }
 
 /// The program ends after every single write in turn, with the write done, or the disk

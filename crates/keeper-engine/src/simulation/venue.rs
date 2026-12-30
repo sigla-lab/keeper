@@ -332,6 +332,12 @@ impl SimulatedVenue {
             .markets
             .get(&order.market)
             .ok_or(("unknown-market", "There is no such market."))?;
+        if order.attached_stop.is_some() {
+            return Err((
+                "not-simulated",
+                "The simulated exchange has no attached stops.",
+            ));
+        }
         let OrderKind::Limit(limit) = &order.kind else {
             return Err((
                 "not-simulated",

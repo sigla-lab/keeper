@@ -3,8 +3,8 @@
 //! Implement [`Strategy`] and hand the type to [`strategy!`]:
 //!
 //! ```
-//! use keeper_strategy_sdk::{Strategy, info, strategy};
-//! use keeper_strategy_sdk::strategy::{Event, EventPayload, Intent};
+//! use keeper_strategy_sdk::{Effects, Strategy, info, strategy};
+//! use keeper_strategy_sdk::strategy::{Event, EventPayload};
 //!
 //! struct Counter;
 //!
@@ -21,11 +21,11 @@
 //!         params: &Params,
 //!         candles: &mut u64,
 //!         event: &Event,
-//!         intents: &mut Vec<Intent>,
+//!         effects: &mut Effects,
 //!     ) -> Result<(), String> {
 //!         if let EventPayload::CandleClosed(_) = event.payload {
 //!             *candles += 1;
-//!             intents.push(info(format!("{}, candle {candles}", params.greeting)));
+//!             effects.intents.push(info(format!("{}, candle {candles}", params.greeting)));
 //!         }
 //!         Ok(())
 //!     }
@@ -66,8 +66,15 @@ pub use rust_decimal::serde::str as decimal_text;
 use serde::{Serialize, de::DeserializeOwned};
 use strategy::{Event, Intent, LogEntry, LogLevel, Notification};
 
-/// A strategy: a function from its state and an event to a new state and a list
-/// of intents.
+/// What a strategy returns alongside its state.
+#[derive(Default)]
+pub struct Effects {
+    pub intents: Vec<Intent>,
+    pub control: Option<strategy::Control>,
+    pub view: Option<String>,
+}
+
+/// A strategy: a function from its state and an event to a new state and effects.
 pub trait Strategy {
     /// The parameters of the manifest. The engine has checked them against it.
     type Params: DeserializeOwned;
@@ -81,13 +88,13 @@ pub trait Strategy {
         Ok(())
     }
 
-    /// Changes the state and adds to the intents. After an error, both are as if
+    /// Changes the state and sets the effects. After an error, both are as if
     /// the event had never happened.
     fn evaluate(
         params: &Self::Params,
         state: &mut Self::State,
         event: &Event,
-        intents: &mut Vec<Intent>,
+        effects: &mut Effects,
     ) -> Result<(), String>;
 }
 

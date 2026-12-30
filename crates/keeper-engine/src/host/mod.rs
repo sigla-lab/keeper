@@ -94,11 +94,21 @@ impl fmt::Display for Failure {
     }
 }
 
+/// A strategy's request about its own deployment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Control {
+    Pause(String),
+    End { close_position: bool },
+}
+
 /// What a successful evaluation gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Output {
     pub state: Vec<u8>,
     pub intents: Vec<Intent>,
+    pub control: Option<Control>,
+    pub view: Option<String>,
 }
 
 /// The sandbox itself does not work, for example because the machine is out of
@@ -242,6 +252,25 @@ impl Strategy {
             Ok(Output {
                 state: output.state,
                 intents,
+                control: match output.control {
+                    Some(wit::Control::Pause(reason))
+                        if reason.is_empty() || reason.len() > 256 =>
+                    {
+                        return Err(Stopped::Failed(
+                            FailureKind::InvalidOutput,
+                            "a pause reason needs 1 to 256 bytes".into(),
+                        ));
+                    }
+                    Some(wit::Control::Pause(reason)) => Some(Control::Pause(reason)),
+                    Some(wit::Control::End(close_position)) => {
+                        Some(Control::End { close_position })
+                    }
+                    None => None,
+                },
+                view: output.view.filter(|text| {
+                    text.len() <= 16 * 1024
+                        && serde_json::from_str::<serde_json::Value>(text).is_ok()
+                }),
             })
         });
         run.finish(result)

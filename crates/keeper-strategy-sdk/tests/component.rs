@@ -43,7 +43,7 @@ fn an_empty_strategy_imports_nothing() {
     assert_eq!(imports, [""; 0], "no WASI and nothing else either");
 
     let exports: Vec<_> = ty.exports(&engine).map(|(name, _)| name).collect();
-    assert_eq!(exports, ["sigla:strategy/strategy@0.1.0"]);
+    assert_eq!(exports, ["sigla:strategy/strategy@0.2.0"]);
 }
 
 #[test]
@@ -76,6 +76,7 @@ fn an_empty_strategy_runs_in_wasmtime() {
                 class: MarketClass::Perp,
                 size_decimals: 5,
                 max_leverage: Some(40),
+                mark_price: None,
             }],
             positions: Vec::new(),
         }),

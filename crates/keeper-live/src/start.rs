@@ -1,9 +1,10 @@
 //! What has to be right before a new deployment starts.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use keeper_engine::manifest::{Channel, FeeTier};
+use keeper_engine::manifest::Channel;
 use keeper_engine::{Envelope, Strategy};
 use keeper_events::{Decimal, IntentKind, MarketClass, MarketInfo, Position, Timestamp};
 use keeper_hyperliquid::Address;
@@ -199,13 +200,13 @@ pub struct Readings {
 }
 
 impl Readings {
-    pub async fn read(exchange: &impl Exchange) -> Result<Self, ReadError> {
+    pub async fn read(exchange: &impl Exchange, markets: &[String]) -> Result<Self, ReadError> {
         let approval = Approval::read(exchange).await?;
         let approved_fee = match builder::address(exchange.network()) {
             Some(builder) => Some(exchange.max_builder_fee(builder).await?),
             None => None,
         };
-        let facts = Facts::read(exchange).await?;
+        let facts = Facts::read(exchange, markets).await?;
         Ok(Self {
             approval,
             facts,
@@ -218,14 +219,30 @@ impl Readings {
 pub struct Facts {
     snapshot: Snapshot,
     markets: Vec<Market>,
+    marks: BTreeMap<String, Decimal>,
     mode: FundsMode,
     spot_usdc: Decimal,
 }
 
 impl Facts {
-    pub async fn read(exchange: &impl Exchange) -> Result<Self, ReadError> {
+    pub async fn read(exchange: &impl Exchange, names: &[String]) -> Result<Self, ReadError> {
+        let markets = exchange.markets().await?;
+        let mut marks = BTreeMap::new();
+        for market in &markets {
+            if !market.is_delisted && names.contains(&market.name) {
+                let mark = exchange.mark_price(&market.name).await?;
+                if mark <= Decimal::ZERO {
+                    return Err(ReadError::Unreadable {
+                        body: mark.to_string(),
+                        reason: format!("non-positive mark for {}", market.name),
+                    });
+                }
+                marks.insert(market.name.clone(), mark);
+            }
+        }
         Ok(Self {
-            markets: exchange.markets().await?,
+            markets,
+            marks,
             mode: exchange.funds_mode().await?,
             spot_usdc: exchange.spot_usdc().await?,
             // Last, because it is what changes most.
@@ -256,6 +273,12 @@ impl Facts {
                 class: MarketClass::Perp,
                 size_decimals: market.size_decimals,
                 max_leverage: Some(market.max_leverage),
+                mark_price: Some(
+                    *self
+                        .marks
+                        .get(name)
+                        .ok_or_else(|| NotReady::NoSuchMarket(name.clone()))?,
+                ),
             });
         }
         Ok(infos)
@@ -318,10 +341,6 @@ impl Facts {
 
 fn supported(new: &NewDeployment) -> Result<(), NotReady> {
     let manifest = &new.strategy.manifest();
-    let fee: FeeTier = manifest.builder_fee.tier;
-    if builder::rate(fee).is_none() {
-        return Err(NotReady::NotSupported("a builder fee that is not set yet"));
-    }
     // The engine reads the same parameters again and refuses those that are wrong.
     let Ok(declared) = manifest.declared(&new.params) else {
         return Ok(());

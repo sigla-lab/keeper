@@ -1434,7 +1434,8 @@ impl<X: Exchange> Live<X> {
                 Outcome::Failed(failure) => {
                     self.say(id, &format!("the strategy failed: {failure}"));
                 }
-                Outcome::Evaluated(intents) => {
+                Outcome::Skipped => {}
+                Outcome::Evaluated(intents) | Outcome::Controlled { intents, .. } => {
                     for intent in intents {
                         match intent {
                             Intent::Log(entry) => {

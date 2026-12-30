@@ -25,6 +25,7 @@ fn order(market: &str) -> PlaceOrder {
             time_in_force: TimeInForce::Gtc,
         }),
         reduce_only: false,
+        attached_stop: None,
     }
 }
 
@@ -51,14 +52,14 @@ impl Strategy for Faulty {
         params: &Params,
         events: &mut u64,
         event: &Event,
-        intents: &mut Vec<Intent>,
+        effects: &mut keeper_strategy_sdk::Effects,
     ) -> Result<(), String> {
         *events += 1;
-        intents.push(info(format!("event {events}")));
+        effects.intents.push(info(format!("event {events}")));
         let EventPayload::OrderUpdate(update) = &event.payload else {
             return Ok(());
         };
-        intents.push(match update.detail.as_str() {
+        effects.intents.push(match update.detail.as_str() {
             "spin" => loop {
                 std::hint::black_box(());
             },

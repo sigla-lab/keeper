@@ -22,19 +22,18 @@ pub const fn address(network: Network) -> Option<Address> {
     }
 }
 
-/// In tenths of a basis point, so 50 is 0.05%. `None` for a tier whose rate is not
-/// decided yet. Strategies with such a tier cannot be started.
+/// In tenths of a basis point, so 50 is 0.05% and 10 is 0.01%.
 #[must_use]
-pub const fn rate(tier: FeeTier) -> Option<u32> {
+pub const fn rate(tier: FeeTier) -> u32 {
     match tier {
-        FeeTier::Standard => Some(50),
-        FeeTier::Reduced => None,
+        FeeTier::Standard => 50,
+        FeeTier::Reduced => 10,
     }
 }
 
 /// What goes into an order: the rate of the tier, but never more than `approved`.
 pub(crate) fn of_order(network: Network, tier: FeeTier, approved: u32) -> Option<Builder> {
-    let fee = rate(tier)?.min(approved);
+    let fee = rate(tier).min(approved);
     let address = address(network)?;
     (fee > 0).then_some(Builder { address, fee })
 }

@@ -13,6 +13,8 @@ impl Guest for Empty {
         Ok(Output {
             state,
             intents: Vec::new(),
+            control: None,
+            view: None,
         })
     }
 }

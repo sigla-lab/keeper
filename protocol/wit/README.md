@@ -3,7 +3,7 @@
 `strategy.wit` is the interface between Keeper's strategy host and a strategy
 component. The WIT file says what the types are; this file says what they mean.
 
-A strategy is a pure function: `(state, event) -> (new state, intents)`. It
+A strategy is a pure function: `(state, event) -> (new state, intents, control, view)`. It
 returns what it wants done and learns the outcome from a later event.
 
 The component imports nothing: no WASI, and no functions from the host either.
@@ -23,8 +23,24 @@ key or Hyperliquid. Time comes from `event.time` only.
 - **`state` is opaque to the engine.** It is whatever the last successful
   `evaluate` returned, and empty for the first event of a deployment.
 - **Nothing happens before it is on disk.** The engine stores the event, calls
-  `evaluate`, stores the new state and the intents in one transaction, and only
+  `evaluate`, stores the state, intents, control and view in one transaction, and only
   then carries the intents out. Replaying the log carries nothing out again.
+- **`control`** is optional and concerns the deployment itself. It takes effect
+  before the gate judges the intents of the same evaluation. Neither control
+  nor a view needs an intent declaration.
+  - `pause(reason)` pauses the deployment as a user request would. The reason
+    is 1 to 256 UTF-8 bytes and goes into status. Opening orders are withdrawn.
+    Reduce-only orders and stops stay. A paired phone must sign a resume.
+  - `end(false)` ends the deployment and releases its markets. The engine
+    withdraws opening orders and leaves the position alone. The strategy
+    receives no further events. Late reports can still update the ledger.
+  - `end(true)` asks to close the position too. Until closing is supported,
+    Keeper pauses with a reason instead of claiming the deployment ended.
+- **`view`** is optional JSON for a device. Keeper keeps the latest valid
+  text exactly as returned, including whitespace. Missing, malformed or
+  larger than 16 KiB (16,384 UTF-8 bytes) leaves the previous view in place.
+  A discarded view has no effect on the state, intents, gate or ledger.
+  The usual sandbox limits still apply to the whole call.
 - **Scripts.** A component that runs scripts gets the script in `setup.script`
   and installs it in `init`. A strategy package gets `none` and ignores it.
 
@@ -35,7 +51,7 @@ All of these are a *failed evaluation*:
 - `init` or `evaluate` returns an error;
 - the component traps, runs out of fuel or exceeds its memory limit;
 - the output breaks a rule of this interface: a malformed decimal, key or timer
-  id; a size, price or leverage that is not positive; a `modify-order` that
+  id; a price, leverage or ordinary size that is not positive; a `modify-order` that
   changes nothing; a timer that is not in the future; a kind of intent or a
   market that the [manifest](../manifest/README.md) does not declare.
 
@@ -69,7 +85,7 @@ evaluation. It is answered with [`intent-result`](#intent-result).
 `event.time` is when the engine recorded the event. Records that come from
 Hyperliquid also have their own time.
 
-The deployment's own affairs (`start`, `stop`, `intent-result`, `order-update`,
+Until it ends, the deployment's own affairs (`start`, `stop`, `intent-result`, `order-update`,
 `fill`, `funding`) are always delivered, exactly once. If they happened while
 Keeper was not running, they are delivered when it is back, before any new market
 data. Market data and timers are different: what was missed is not made up for.
@@ -78,7 +94,9 @@ data. Market data and timers are different: what was missed is not made up for.
 
 The deployment begins (`deployed`) or continues after a pause (`resumed`).
 
-- `markets` has the current limits of every market of the deployment.
+- `markets` has the current limits and the mark price of every market of the
+  deployment. `mark-price` may be absent in replays recorded before this field
+  was added. The strategy has it before the first candle or quote.
 - `positions` is what Hyperliquid reported at that moment. After `resumed` it
   replaces whatever the strategy had worked out, because the user may have traded
   in between.
@@ -182,6 +200,13 @@ Places one order. Answered with `intent-result`.
   [mark price](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/take-profit-and-stop-loss-orders-tp-sl)
   reaches `trigger-price`. It rests at Hyperliquid, so it works while Keeper is
   offline.
+- A limit order opening a position can carry an `attached-stop` with a positive
+  trigger price and a separate key in the same namespace. The stop is
+  reduce-only. Its updates and fills use its own key.
+- A `position-level` trigger must be reduce-only with size zero. It closes the
+  whole position as it stands at the time of the trigger.
+- The current live and simulated exchanges refuse both new forms. In particular,
+  an order with an attached stop is rejected as a whole.
 - `reduce-only` orders can only shrink a position. The engine lets them through
   when it blocks others.
 - The engine does not round. A price or size that does not follow the
@@ -245,4 +270,5 @@ anything depend on it.
 
 A component only fits a host that has the same types. A new field or a new case is
 therefore a breaking change and needs a new package version, unlike in protobuf.
-Until a `protocol-v*` tag contains it, `0.1.0` may still change in place.
+Version `0.2.0` adds the start mark, the two forms of protection, control
+and the view. Rebuild components against this version before installing them.

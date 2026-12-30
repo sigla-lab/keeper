@@ -64,6 +64,7 @@ impl Test {
             class,
             size_decimals: 5,
             max_leverage,
+            mark_price: None,
         }];
         let positions = Vec::new();
         self.event(

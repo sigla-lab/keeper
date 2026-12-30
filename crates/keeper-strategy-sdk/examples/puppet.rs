@@ -84,6 +84,27 @@ fn intent(market: &str, now: u64, words: &[&str]) -> Option<Intent> {
                 },
             }),
             reduce_only: rest == ["reduce-only"],
+            attached_stop: match rest {
+                ["stop", key, price] => Some(strategy::AttachedStop {
+                    key: (*key).into(),
+                    trigger_price: (*price).into(),
+                }),
+                _ => None,
+            },
+        }),
+        ["position-stop", key, price] => Intent::PlaceOrder(PlaceOrder {
+            key: key.into(),
+            market: market.into(),
+            side: Side::Sell,
+            size: "0".into(),
+            kind: OrderKind::Trigger(strategy::TriggerOrder {
+                trigger_price: price.into(),
+                direction: strategy::TriggerDirection::StopLoss,
+                limit_price: None,
+                position_level: true,
+            }),
+            reduce_only: true,
+            attached_stop: None,
         }),
         ["modify", key, order, size, price] => Intent::ModifyOrder(ModifyOrder {
             key: key.into(),
@@ -117,7 +138,7 @@ impl Strategy for Puppet {
         params: &Params,
         state: &mut State,
         event: &Event,
-        intents: &mut Vec<Intent>,
+        effects: &mut keeper_strategy_sdk::Effects,
     ) -> Result<(), String> {
         let name = name(&event.payload, &mut state.candles);
         state.heard.push(name.clone());
@@ -132,11 +153,36 @@ impl Strategy for Puppet {
             if *when != name && !(*when == "rejected" && name.contains("-rejected:")) {
                 continue;
             }
+            match what {
+                ["view-mark"] => {
+                    let EventPayload::Start(start) = &event.payload else {
+                        return Err("no start".into());
+                    };
+                    effects.view =
+                        Some(serde_json::json!({"mark": start.markets[0].mark_price}).to_string());
+                    continue;
+                }
+                ["view", ..] => {
+                    effects.view = line.split_once("view ").map(|(_, json)| json.to_owned());
+                    continue;
+                }
+                ["pause", reason] => {
+                    effects.control = Some(strategy::Control::Pause((*reason).into()));
+                    continue;
+                }
+                ["end"] | ["end-close"] => {
+                    effects.control = Some(strategy::Control::End(what == ["end-close"]));
+                    continue;
+                }
+                _ => {}
+            }
             if what == ["fail"] {
                 return Err(format!("the script says so at {name}"));
             }
             let intent = intent(&params.market, event.time, what);
-            intents.push(intent.ok_or_else(|| format!("no idea how to {line}"))?);
+            effects
+                .intents
+                .push(intent.ok_or_else(|| format!("no idea how to {line}"))?);
         }
         Ok(())
     }

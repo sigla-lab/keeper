@@ -5,7 +5,7 @@
   "publisher": "sigla",
   "title": "Dollar-cost averaging",
   "description": "Buys a fixed amount at a fixed interval until the total is spent. A purchase missed while Keeper was not running is skipped, not made up for.",
-  "interface": "sigla:strategy@0.1.0",
+  "interface": "sigla:strategy@0.2.0",
   "markets": [
     {
       "market": { "param": "market" },

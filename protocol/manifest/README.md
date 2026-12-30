@@ -38,11 +38,18 @@ every manifest in `strategies/`.
   about the strategy's own orders, funding and timers need no declaration.
 - **`intents`**: returning any other kind is a failed evaluation.
 - **`params`**: a parameter without a `default` must be filled in. `setup.params`
-  holds a value for every parameter, defaults included.
+  holds a value for every parameter, defaults included. A direction can use
+  `choice` with the values `long` and `short`. A count of grid intervals can
+  use `integer` with inclusive bounds.
 - **`backtest`**: with `candles`, a strategy must not depend on `quote`, because a
   replay of candles has none. `none` means that no result should be shown.
+- **`resume_after_position_change`**: defaults to `true`. With `false`, Keeper
+  refuses a resume with `POSITION_MISMATCH` after a position mismatch, even if
+  the user accepts the change. This applies also when the position has since
+  been restored. An ordinary pause can still be resumed.
 - **`builder_fee`**: a tier, not a rate, so that a change of rates needs no new
-  package. The rate never exceeds the maximum the user approved.
+  package. The rate never exceeds the maximum the user approved. Per side,
+  `standard` is 0.05% and `reduced` is 0.01% (10 tenths of a basis point).
 - **`publisher`**: a claim, not a proof. The signature on the package is the proof.
 
 The hash of the component is not in the manifest. It belongs to the package that

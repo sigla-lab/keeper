@@ -34,7 +34,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::engine::Refusal;
-use crate::host::Failure;
+use crate::host::{Control, Failure};
 use crate::package::Hash;
 
 mod commands;
@@ -64,7 +64,7 @@ const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// Kept in `PRAGMA user_version`. No program that wrote an earlier version was
 /// ever released, so there is no way from there to here.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -76,7 +76,8 @@ CREATE TABLE deployments (
   -- Time of the latest start. Timers from before it were missed.
   running_since  INTEGER NOT NULL,
   -- What the latest successful evaluation returned.
-  state          BLOB NOT NULL
+  state          BLOB NOT NULL,
+  view           TEXT
 ) STRICT;
 
 CREATE TABLE events (
@@ -218,9 +219,45 @@ type Result<T, E = StoreError> = std::result::Result<T, E>;
 pub enum Outcome {
     /// The state was replaced. These are the intents, in order.
     Evaluated(Vec<Intent>),
+    /// The strategy also requested a change of status.
+    Controlled {
+        intents: Vec<Intent>,
+        control: Control,
+    },
+    /// A late report belongs to the ledger alone.
+    Skipped,
     /// The deployment is at fault. The state stayed as it was and there are no
     /// intents.
     Failed(Failure),
+}
+
+impl Outcome {
+    pub(crate) fn intents(&self) -> &[Intent] {
+        match self {
+            Self::Evaluated(intents) | Self::Controlled { intents, .. } => intents,
+            Self::Skipped | Self::Failed(_) => &[],
+        }
+    }
+
+    pub(crate) fn control(&self) -> Option<&Control> {
+        match self {
+            Self::Controlled { control, .. } => Some(control),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<Status> {
+        match self {
+            Self::Controlled {
+                control: Control::End {
+                    close_position: false,
+                },
+                ..
+            } => Some(Status::Ended),
+            Self::Controlled { .. } => Some(Status::Paused),
+            _ => None,
+        }
+    }
 }
 
 /// Where a deployment is in its life.
@@ -243,6 +280,7 @@ pub(crate) struct Record {
     pub status: Status,
     pub running_since: Timestamp,
     pub state: Vec<u8>,
+    pub view: Option<String>,
 }
 
 /// One entry of the log.
@@ -356,7 +394,7 @@ impl Store {
         let row = self
             .connection
             .query_row(
-                "SELECT component_hash, manifest_hash, params, status, running_since, state
+                "SELECT component_hash, manifest_hash, params, status, running_since, state, view
                  FROM deployments WHERE id = ?1",
                 [id],
                 |row| {
@@ -367,11 +405,12 @@ impl Store {
                         row.get::<_, String>(3)?,
                         row.get(4)?,
                         row.get(5)?,
+                        row.get(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((component, manifest, params, status, running_since, state)) = row else {
+        let Some((component, manifest, params, status, running_since, state, view)) = row else {
             return Ok(None);
         };
         let hash = |text: String| Hash::try_from(text).map_err(|error| corrupt(&error));
@@ -382,6 +421,7 @@ impl Store {
             status: from_json(&status)?,
             running_since: from_sql(running_since)?,
             state,
+            view,
         }))
     }
 
@@ -481,22 +521,27 @@ impl Store {
         event: &Event,
         outcome: &Outcome,
         state: Option<&[u8]>,
+        view: Option<&str>,
     ) -> Result<()> {
         let seq = to_sql(event.seq)?;
         let json = to_json(outcome)?;
-        let intents = match outcome {
-            Outcome::Evaluated(intents) => intents.as_slice(),
-            Outcome::Failed(_) => &[],
-        };
-        let sync = intents.iter().any(Intent::is_outward);
+        let intents = outcome.intents();
+        let status = outcome.status();
+        let sync = status.is_some() || intents.iter().any(Intent::is_outward);
         self.commit(event.time, sync, |transaction| {
             transaction
                 .prepare_cached("INSERT INTO outcomes VALUES (?1, ?2, ?3)")?
                 .execute(params![id, seq, json])?;
             if let Some(state) = state {
                 transaction
-                    .prepare_cached("UPDATE deployments SET state = ?2 WHERE id = ?1")?
-                    .execute(params![id, state])?;
+                    .prepare_cached("UPDATE deployments SET state = ?2, view = coalesce(?3, view) WHERE id = ?1")?
+                    .execute(params![id, state, view])?;
+            }
+            if let Some(status) = status {
+                transaction.execute(
+                    "UPDATE deployments SET status = ?2 WHERE id = ?1",
+                    params![id, to_json(&status)?],
+                )?;
             }
             for intent in intents {
                 match intent {
@@ -568,7 +613,7 @@ impl Store {
 fn insert_deployment(connection: &Connection, id: &str, record: &Record) -> Result<bool> {
     let inserted = connection.execute(
         "INSERT INTO deployments VALUES
-         (:id, :component_hash, :manifest_hash, :params, :status, :running_since, :state)
+         (:id, :component_hash, :manifest_hash, :params, :status, :running_since, :state, :view)
          ON CONFLICT DO NOTHING",
         named_params! {
             ":id": id,
@@ -578,6 +623,7 @@ fn insert_deployment(connection: &Connection, id: &str, record: &Record) -> Resu
             ":status": to_json(&record.status)?,
             ":running_since": to_sql(record.running_since)?,
             ":state": record.state,
+            ":view": record.view,
         },
     )?;
     Ok(inserted == 1)
@@ -625,6 +671,7 @@ mod tests {
             status: Status::Running,
             running_since: 0,
             state: Vec::new(),
+            view: None,
         };
         assert!(store.create("test", &record).unwrap());
         let event = Event {
@@ -646,7 +693,13 @@ mod tests {
         append(&mut store, &event);
         assert_eq!(store.synced, Some(1000), "an event can wait");
         store
-            .settle("test", &event, &Outcome::Evaluated(intents), Some(b"state"))
+            .settle(
+                "test",
+                &event,
+                &Outcome::Evaluated(intents),
+                Some(b"state"),
+                None,
+            )
             .unwrap();
         store.synced == Some(event.time)
     }

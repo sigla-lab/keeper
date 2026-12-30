@@ -119,14 +119,14 @@ impl Strategy for Dca {
         params: &Params,
         state: &mut State,
         event: &Event,
-        intents: &mut Vec<Intent>,
+        effects: &mut keeper_strategy_sdk::Effects,
     ) -> Result<(), String> {
         let mut run = Run {
             params,
             state,
             seq: event.seq,
             now: event.time,
-            intents,
+            intents: &mut effects.intents,
         };
         match &event.payload {
             EventPayload::Start(start) => run.start(start),
@@ -320,6 +320,7 @@ impl Run<'_> {
                 time_in_force: TimeInForce::Ioc,
             }),
             reduce_only: false,
+            attached_stop: None,
         }));
         self.state.open.insert(key, OpenOrder { size });
         self.state.due = None;

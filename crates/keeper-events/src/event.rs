@@ -78,6 +78,13 @@ pub struct MarketInfo {
     /// `None` where the market has no leverage.
     #[serde(default)]
     pub max_leverage: Option<u32>,
+    /// The mark at start, absent in older replays.
+    #[serde(
+        default,
+        with = "crate::decimal::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mark_price: Option<Decimal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

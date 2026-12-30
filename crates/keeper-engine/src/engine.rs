@@ -967,6 +967,9 @@ impl Engine {
         self.absorb(id, now)?;
         let kill_switch = self.is_stopped();
         let account = self.account(id)?;
+        if account.deployment.status() == Status::Ended {
+            return Err(Refusal::WrongState.into());
+        }
         Standing::of(&account.ledger, kill_switch).may_resume()?;
         let mismatch = account.ledger.pause().is_some_and(|pause| {
             pause
@@ -981,7 +984,10 @@ impl Engine {
                 .sum();
             market.holding.size != reported
         });
-        if mismatch && !accept_changed_positions {
+        if mismatch
+            && (!accept_changed_positions
+                || !account.deployment.manifest().resume_after_position_change)
+        {
             return Err(Refusal::PositionMismatch.into());
         }
         if let Some(obstacle) = obstacle {
@@ -1109,7 +1115,7 @@ impl Engine {
         let kill_switch = self.is_stopped();
         self.accounts.get(id).is_some_and(|account| {
             let standing = Standing::of(&account.ledger, kill_switch);
-            standing.may_open().is_ok()
+            account.deployment.status() == Status::Running && standing.may_open().is_ok()
         })
     }
 
@@ -1310,7 +1316,11 @@ impl Engine {
                     let after = ledger.cursor;
                     ledger.add_pause(after, now, PauseReason::StrategyFailed, message);
                 }
-                Outcome::Evaluated(intents) => {
+                Outcome::Skipped => {}
+                Outcome::Evaluated(intents) | Outcome::Controlled { intents, .. } => {
+                    if let Some(control) = outcome.control() {
+                        ledger.control(control, now);
+                    }
                     for intent in intents {
                         let Some(key) = intent.key() else { continue };
                         let used = |record: &WriteRecord| record.key.as_ref() == Some(key);

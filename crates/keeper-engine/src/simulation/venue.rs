@@ -3,17 +3,20 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use keeper_events::{
-    Candle, Decimal, EventPayload, Fill, Liquidity, MarketClass, MarketInfo, OrderKind,
-    OrderStatus, OrderUpdate, PlaceOrder, Side, TimeInForce, Timestamp, TriggerDirection,
+    Candle, Decimal, EventPayload, Fill, Funding, Liquidation, Liquidity, MarketClass, MarketInfo,
+    OrderKind, OrderStatus, OrderUpdate, PlaceOrder, Side, TimeInForce, Timestamp,
+    TriggerDirection,
 };
 use keeper_hyperliquid::Cloid;
 
+use super::margin::Tier;
 use crate::engine::{Answer, Request};
 use crate::ledger::{Holding, Write};
 
 /// The smallest order, in USDC.
 /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses>
 const MIN_VALUE: Decimal = Decimal::TEN;
+const INSUFFICIENT: (&str, &str) = ("perpMarginRejected", "Insufficient margin to place order.");
 
 /// What goes wrong with a request. The sender cannot tell the two apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +45,8 @@ impl Default for Fees {
     }
 }
 
-/// What the exchange reports about an order, apart from its answers.
+/// What the exchange reports apart from its answers. A liquidation uses the
+/// last fill's order id solely to route the settlement to its deployment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub order: Cloid,
@@ -51,9 +55,50 @@ pub struct Report {
 
 struct Market {
     info: MarketInfo,
-    /// The close of the latest candle.
+    /// The latest trade price, with the initial mark as a fallback.
     price: Option<Decimal>,
+    mark: Option<Decimal>,
     holding: Holding,
+    leverage: u32,
+    collateral: Decimal,
+    payments: BTreeMap<Timestamp, Funding>,
+    tiers: Vec<Tier>,
+    last_fill: Option<Cloid>,
+    filled_at: Timestamp,
+}
+
+impl Market {
+    fn initial_margin(&self) -> Decimal {
+        self.holding.cost / Decimal::from(self.leverage)
+    }
+
+    fn trade(
+        &mut self,
+        side: Side,
+        size: Decimal,
+        price: Decimal,
+        fee: Decimal,
+        cash: &mut Option<Decimal>,
+    ) -> Decimal {
+        let previous = self.holding.size;
+        let initial = self.initial_margin();
+        let gross = self.holding.trade(side, size, price);
+        let current = self.holding.size;
+        let before = self.collateral;
+        let change = if current.is_zero() {
+            -before
+        } else if previous * current < Decimal::ZERO {
+            // A flip releases the previous collateral before opening again.
+            self.initial_margin() - fee - before
+        } else {
+            self.initial_margin() - initial - fee
+        };
+        self.collateral += change;
+        if let Some(cash) = cash {
+            *cash += gross - fee - change;
+        }
+        gross
+    }
 }
 
 /// An order on the book.
@@ -83,8 +128,9 @@ struct Resting {
 ///   book order. A stop armed inside the candle can only see its close.
 ///
 /// The book has unlimited depth unless explicitly bounded. A limit that trades
-/// at once does so at the latest close without a spread. Margin, liquidations
-/// and funding are left out.
+/// at once does so at the latest close without a spread. The initial mark
+/// supplies that price before the first candle. A funded venue reserves isolated
+/// margin and settles backstop liquidations. See `tests/data/isolated.md`.
 pub struct SimulatedVenue {
     markets: BTreeMap<String, Market>,
     /// Oldest first.
@@ -100,6 +146,9 @@ pub struct SimulatedVenue {
     taken: usize,
     faults: VecDeque<Option<Fault>>,
     fees: Fees,
+    exact_fees: bool,
+    /// Cash outside isolated positions, including reservations.
+    cash: Option<Decimal>,
     trades: u64,
     next_depth: Option<Decimal>,
 }
@@ -112,8 +161,18 @@ impl SimulatedVenue {
                 .into_iter()
                 .map(|info| {
                     let market = Market {
+                        price: info.mark_price,
+                        mark: info.mark_price,
+                        tiers: info
+                            .max_leverage
+                            .filter(|max| *max > 0)
+                            .map_or_else(Vec::new, |max| vec![Tier::single(max)]),
+                        last_fill: None,
+                        filled_at: 0,
                         info,
-                        price: None,
+                        leverage: 1,
+                        collateral: Decimal::ZERO,
+                        payments: BTreeMap::new(),
                         holding: Holding::default(),
                     };
                     (market.info.market.clone(), market)
@@ -127,9 +186,148 @@ impl SimulatedVenue {
             taken: 0,
             faults: VecDeque::new(),
             fees,
+            exact_fees: false,
+            cash: None,
             trades: 0,
             next_depth: None,
         }
+    }
+
+    pub(super) fn fund(&mut self, balance: Decimal) {
+        self.cash.get_or_insert(balance);
+    }
+
+    /// Settles a historical hourly rate on the signed position at the oracle price.
+    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/trading/funding>
+    pub fn funding(
+        &mut self,
+        market: &str,
+        time: Timestamp,
+        oracle_price: Decimal,
+        rate: Decimal,
+    ) -> Option<Funding> {
+        let position_size = self.position(market);
+        if position_size.is_zero() {
+            return None;
+        }
+        let payment = Funding {
+            market: market.into(),
+            position_size,
+            amount: -position_size * oracle_price * rate,
+            rate,
+            time,
+        };
+        Some(self.settle(payment))
+    }
+
+    pub(super) fn settle(&mut self, payment: Funding) -> Funding {
+        let Some(market) = self.markets.get_mut(&payment.market) else {
+            return payment;
+        };
+        if let Some(previous) = market.payments.get(&payment.time) {
+            return previous.clone();
+        }
+        market.payments.insert(payment.time, payment.clone());
+        if !market.holding.size.is_zero() {
+            market.collateral += payment.amount;
+        }
+        if let Some(price) = market.mark
+            && self.breached(&payment.market, price)
+        {
+            self.liquidate(&payment.market, price, payment.time);
+        }
+        payment
+    }
+
+    /// Retains the full fee for historical backtests. Ordinary simulations
+    /// report fees to the nearest millionth of a USDC.
+    #[must_use]
+    pub fn with_exact_fees(mut self) -> Self {
+        self.exact_fees = true;
+        self
+    }
+
+    /// Sets the starting USDC balance for a standalone simulation.
+    /// A simulation with an engine defaults to the combined allocations.
+    #[must_use]
+    pub fn with_isolated_margin(mut self, balance: Decimal) -> Self {
+        self.cash = Some(balance);
+        self
+    }
+
+    /// Supplies the market's ascending (lower notional, maximum leverage) table.
+    /// Without one, the market's maximum leverage applies to every notional.
+    pub fn set_margin_tiers(
+        &mut self,
+        market: &str,
+        entries: &[(Decimal, u32)],
+    ) -> Result<(), &'static str> {
+        let market = self.markets.get_mut(market).ok_or("unknown market")?;
+        let max = market.info.max_leverage.ok_or("market has no leverage")?;
+        market.tiers = Tier::table(entries, max).ok_or("invalid margin tiers")?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn maintenance_margin(&self, market: &str, price: Decimal) -> Option<Decimal> {
+        let market = self.markets.get(market)?;
+        Tier::maintenance(&market.tiers, market.holding.size.abs() * price)
+    }
+
+    #[must_use]
+    pub fn liquidation_price(&self, market: &str) -> Option<Decimal> {
+        let market = self.markets.get(market)?;
+        Tier::liquidation_price(&market.tiers, &market.holding, market.collateral)
+    }
+
+    /// The collateral at entry prices, after fees and funding.
+    #[must_use]
+    pub fn isolated_margin(&self, market: &str) -> Option<Decimal> {
+        self.markets.get(market).map(|market| market.collateral)
+    }
+
+    /// Cash still available for opening orders. The book itself owns the
+    /// reservations, so cancellations and partial fills release them once.
+    #[must_use]
+    pub fn available(&self) -> Option<Decimal> {
+        self.cash.map(|cash| {
+            cash - self
+                .book
+                .iter()
+                .map(|order| self.reserved(&order.terms))
+                .sum::<Decimal>()
+        })
+    }
+
+    fn reserved(&self, order: &PlaceOrder) -> Decimal {
+        match &order.kind {
+            OrderKind::Limit(limit) if !order.reduce_only => {
+                order.size * limit.price / Decimal::from(self.markets[&order.market].leverage)
+            }
+            _ => Decimal::ZERO,
+        }
+    }
+
+    fn check_margin(
+        &self,
+        order: &PlaceOrder,
+        replaced: Option<&PlaceOrder>,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if let Some(available) = self.available() {
+            let mut needed = self.reserved(order);
+            if !order.reduce_only
+                && let OrderKind::Limit(limit) = &order.kind
+                && let Some(price) = self.crosses(order, limit.price)
+            {
+                // A short that crosses can cost more than its limit.
+                let leverage = self.markets[&order.market].leverage;
+                needed = needed.max(order.size * price / Decimal::from(leverage));
+            }
+            if needed > available + replaced.map_or(Decimal::ZERO, |old| self.reserved(old)) {
+                return Err(INSUFFICIENT);
+            }
+        }
+        Ok(())
     }
 
     /// Bounds the next fill, for a replay with known available liquidity.
@@ -222,8 +420,66 @@ impl SimulatedVenue {
         self.taken = 0;
     }
 
+    fn breached(&self, name: &str, price: Decimal) -> bool {
+        let Some(market) = self.markets.get(name) else {
+            return false;
+        };
+        self.cash.is_some()
+            && !market.holding.size.is_zero()
+            && self
+                .maintenance_margin(name, price)
+                .is_some_and(|maintenance| {
+                    market.collateral + market.holding.unrealized(price) <= maintenance
+                })
+    }
+
+    fn liquidate(&mut self, name: &str, price: Decimal, time: Timestamp) {
+        let market = self.markets.get_mut(name).expect("checked on breach");
+        let order = market.last_fill.expect("a position has a fill");
+        let size = market.holding.size.abs();
+        let side = if market.holding.size.is_sign_positive() {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        let price = round_exit(price, &market.info, side);
+        let gross_pnl = market.holding.trade(side, size, price);
+        let forfeited_margin = std::mem::take(&mut market.collateral) + gross_pnl;
+        self.trades += 1;
+        self.reports.push(Report {
+            order,
+            payload: EventPayload::Liquidation(Liquidation {
+                market: name.into(),
+                side,
+                size,
+                price,
+                gross_pnl,
+                forfeited_margin,
+                time,
+                trade_id: self.trades,
+            }),
+        });
+        self.cancel_reductions(name, time);
+    }
+
+    fn cancel_reductions(&mut self, name: &str, time: Timestamp) {
+        while let Some(index) = self.book.iter().position(|other| {
+            other.terms.market == name && other.terms.reduce_only && other.waiting_for.is_none()
+        }) {
+            self.cancel(index, "reduceOnlyCanceled", time);
+        }
+    }
+
     /// A mark moves stops, independently of the trade prices that move limits.
     pub fn mark(&mut self, market: &str, price: Decimal, now: Timestamp) {
+        let Some(state) = self.markets.get_mut(market) else {
+            return;
+        };
+        state.mark = Some(price);
+        if self.breached(market, price) {
+            self.liquidate(market, price, now);
+            return;
+        }
         for id in self.orders_in(market) {
             if let Some(index) = self.find(id) {
                 self.trigger(index, price, now);
@@ -245,6 +501,10 @@ impl SimulatedVenue {
             return;
         };
         market.price = Some(candle.close);
+        market.mark = Some(candle.close);
+        if self.risk_first(candle) {
+            return;
+        }
 
         // A fill may remove siblings or activate a child. Check each surviving
         // order once, using only prices that can follow activation.
@@ -280,6 +540,59 @@ impl SimulatedVenue {
                 );
             }
         }
+    }
+
+    // A gap is settled at the open. On an intrabar crossing only a stop
+    // already active and strictly ahead of liquidation can intervene.
+    fn risk_first(&mut self, candle: &Candle) -> bool {
+        let name = &candle.market;
+        let market = &self.markets[name];
+        if market.filled_at > candle.open_time {
+            return false;
+        }
+        if self.breached(name, candle.open) {
+            self.liquidate(name, candle.open, candle.close_time);
+            return true;
+        }
+        let long = market.holding.size > Decimal::ZERO;
+        let adverse = if long { candle.low } else { candle.high };
+        while self.breached(name, adverse) {
+            let threshold = self.liquidation_price(name).unwrap_or(adverse);
+            let earlier = self
+                .book
+                .iter()
+                .enumerate()
+                .filter_map(|(index, order)| {
+                    let OrderKind::Trigger(trigger) = &order.terms.kind else {
+                        return None;
+                    };
+                    if order.terms.market != *name
+                        || order.waiting_for.is_some()
+                        || order.since > candle.open_time
+                    {
+                        return None;
+                    }
+                    let price = trigger.trigger_price;
+                    let ahead = if long {
+                        price > threshold
+                    } else {
+                        price < threshold
+                    };
+                    (ahead && !self.reducible(&order.terms).is_zero()).then_some((index, price))
+                })
+                .max_by_key(|&(_, price)| if long { price } else { -price });
+            let Some((index, price)) = earlier else {
+                self.liquidate(name, threshold, candle.close_time);
+                return true;
+            };
+            let price = if long {
+                price.min(candle.open)
+            } else {
+                price.max(candle.open)
+            };
+            self.trigger(index, price, candle.close_time);
+        }
+        false
     }
 
     fn trigger(&mut self, index: usize, price: Decimal, now: Timestamp) {
@@ -371,6 +684,7 @@ impl SimulatedVenue {
                         "Post only order would have immediately matched.",
                     ));
                 }
+                self.check_margin(to, Some(&self.book[index].terms))?;
                 self.book[index] = Resting {
                     id: *order,
                     terms: to.clone(),
@@ -385,18 +699,42 @@ impl SimulatedVenue {
                 self.cancel(index, "canceled", now);
                 Ok(())
             }
-            Write::SetLeverage { market, leverage } => {
-                let max = self
-                    .markets
-                    .get(market)
-                    .and_then(|market| market.info.max_leverage);
-                if max.is_some_and(|max| *leverage <= max) {
-                    Ok(())
-                } else {
-                    Err(("invalid-leverage", "Invalid leverage value"))
-                }
+            Write::SetLeverage { market, leverage } => self.set_leverage(market, *leverage),
+        }
+    }
+
+    fn set_leverage(
+        &mut self,
+        name: &str,
+        leverage: u32,
+    ) -> Result<(), (&'static str, &'static str)> {
+        let invalid = ("invalid-leverage", "Invalid leverage value");
+        let market = self.markets.get(name).ok_or(invalid)?;
+        if leverage == 0 || market.info.max_leverage.is_none_or(|max| leverage > max) {
+            return Err(invalid);
+        }
+        let previous = market.initial_margin();
+        let next = market.holding.cost / Decimal::from(leverage);
+        let change = next - previous;
+        if let Some(available) = self.available() {
+            let reserved = self
+                .book
+                .iter()
+                .filter(|order| order.terms.market == name)
+                .map(|order| self.reserved(&order.terms))
+                .sum::<Decimal>();
+            let updated = reserved * Decimal::from(market.leverage) / Decimal::from(leverage);
+            if change + updated > available + reserved {
+                return Err(INSUFFICIENT);
             }
         }
+        let market = self.markets.get_mut(name).expect("checked above");
+        market.leverage = leverage;
+        market.collateral += change;
+        if let Some(cash) = &mut self.cash {
+            *cash -= change;
+        }
+        Ok(())
     }
 
     fn find(&self, order: Cloid) -> Option<usize> {
@@ -457,6 +795,7 @@ impl SimulatedVenue {
         let OrderKind::Limit(kind) = &order.kind else {
             unreachable!("checked above")
         };
+        self.check_margin(order, None)?;
         // The same account can't trade with itself. Cancel the maker and its
         // dormant child before considering any synthetic liquidity.
         let own = |resting: &Resting| {
@@ -523,6 +862,9 @@ impl SimulatedVenue {
         if order.reduce_only && self.reducible(order).is_zero() {
             return Err(("reduce-only", "Reduce only order would increase position."));
         }
+        if order.size <= Decimal::ZERO || order.size.checked_mul(limit.price).is_none() {
+            return Err(("lot-size", "Order has invalid size."));
+        }
         if order.size * limit.price < MIN_VALUE {
             let code = if order.reduce_only {
                 "minTradeNtlRejected"
@@ -580,12 +922,20 @@ impl SimulatedVenue {
             .markets
             .get_mut(&order.market)
             .expect("checked on placement");
-        let closed_pnl = market.holding.trade(order.side, size, price);
         let (liquidity, rate) = if maker.is_some() {
             (Liquidity::Maker, self.fees.maker)
         } else {
             (Liquidity::Taker, self.fees.taker)
         };
+        let fee = size * price * rate;
+        let fee = if self.exact_fees {
+            fee
+        } else {
+            fee.round_dp(6)
+        };
+        market.last_fill = Some(id);
+        market.filled_at = time;
+        let closed_pnl = market.trade(order.side, size, price, fee, &mut self.cash);
         self.trades += 1;
         let fill = Fill {
             order: order.key.clone(),
@@ -593,7 +943,7 @@ impl SimulatedVenue {
             side: order.side,
             price,
             size,
-            fee: (size * price * rate).round_dp(6),
+            fee,
             fee_token: "USDC".into(),
             closed_pnl,
             liquidity,
@@ -628,13 +978,7 @@ impl SimulatedVenue {
             child.since = time;
         }
         if self.position(&order.market).is_zero() {
-            while let Some(index) = self.book.iter().position(|other| {
-                other.terms.market == order.market
-                    && other.terms.reduce_only
-                    && other.waiting_for.is_none()
-            }) {
-                self.cancel(index, "reduceOnlyCanceled", time);
-            }
+            self.cancel_reductions(&order.market, time);
         } else {
             self.prune_closing_limits(&order.market, time);
         }
@@ -684,8 +1028,27 @@ impl SimulatedVenue {
 }
 
 /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size>
+fn round_exit(price: Decimal, info: &MarketInfo, side: Side) -> Decimal {
+    let mut places = 6_u32.saturating_sub(info.size_decimals);
+    let mut unit = Decimal::new(1, places);
+    while places > 0 && price >= unit * Decimal::from(100_000) {
+        unit *= Decimal::TEN;
+        places -= 1;
+    }
+    let units = price / unit;
+    let rounded = match side {
+        Side::Buy => units.ceil(),
+        Side::Sell => units.floor(),
+    };
+    (rounded * unit).normalize()
+}
+
+/// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size>
 fn check_tick(price: Decimal, info: &MarketInfo) -> Result<(), (&'static str, &'static str)> {
     let price = price.normalize();
+    if price <= Decimal::ZERO {
+        return Err(("tick", "Price must be divisible by tick size."));
+    }
     let max_decimals: u32 = match info.class {
         MarketClass::Perp => 6,
         MarketClass::Spot => 8,

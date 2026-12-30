@@ -579,9 +579,25 @@ impl Engine {
                 }
             }
             EventPayload::Funding(_) => {}
+            EventPayload::Liquidation(_) => {
+                return Err(Error::Unexpected(
+                    "liquidations come from the simulated exchange".into(),
+                ));
+            }
         }
         self.work(id, now, |store, deployment| {
             deployment.handle(store, now, payload).map(drop)
+        })
+    }
+
+    pub(crate) fn liquidate(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        exit: keeper_events::Liquidation,
+    ) -> Result<Vec<Step>, Error> {
+        self.work(id, now, |store, deployment| {
+            deployment.liquidate(store, now, exit).map(drop)
         })
     }
 

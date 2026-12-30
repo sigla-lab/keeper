@@ -35,6 +35,8 @@ pub enum EventPayload {
     OrderUpdate(OrderUpdate),
     Fill(Fill),
     Funding(Funding),
+    /// A simulated backstop settlement, recorded by the engine alone.
+    Liquidation(Liquidation),
     TimerFired(Timer),
     TimerMissed(Timer),
 }
@@ -352,6 +354,24 @@ pub struct Fill {
 pub enum Liquidity {
     Maker,
     Taker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Liquidation {
+    pub market: String,
+    pub side: Side,
+    #[serde(with = "crate::decimal")]
+    pub price: Decimal,
+    #[serde(with = "crate::decimal")]
+    pub size: Decimal,
+    #[serde(with = "crate::decimal")]
+    pub gross_pnl: Decimal,
+    /// Can be negative when the market gaps beyond bankruptcy.
+    #[serde(with = "crate::decimal")]
+    pub forfeited_margin: Decimal,
+    pub trade_id: u64,
+    pub time: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1945,6 +1945,63 @@ fn a_cancel_ack_is_not_a_close_and_a_late_fill_counts() {
 }
 
 #[test]
+fn a_fresh_close_needs_two_matching_reads_after_a_position_mismatch() {
+    let mut stage = end_stage(HOLD);
+    let now = stage.now();
+    let read = |stage: &mut Stage, size: &str| {
+        let check = stage.engine().end_checks().unwrap().pop().unwrap();
+        let positions = [("BTC".to_owned(), number(size))].into();
+        stage
+            .engine()
+            .confirm_end(now, &check, &positions, &Default::default())
+            .unwrap();
+        check
+    };
+    let _ = stage
+        .engine()
+        .pause("test", now, PauseReason::PositionMismatch, "changed")
+        .unwrap();
+    for id in [1, 2] {
+        let close = signed_close(&stage, id);
+        stage
+            .engine()
+            .loosen(now, &close, Circumstances::default())
+            .unwrap();
+        stage.engine().poll(now).unwrap();
+        read(&mut stage, "0.002");
+        assert!(stage.engine().next_request(now).unwrap().is_none());
+        if id == 1 {
+            let ledger = stage.engine_ref().ledger("test").unwrap();
+            assert_eq!(
+                ledger.end_receipt().unwrap().error.as_deref(),
+                Some("position-mismatch")
+            );
+        }
+    }
+    read(&mut stage, "0.003");
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+    stage = stage.restart();
+    stage.engine().poll(now).unwrap();
+    let check = read(&mut stage, "0.003");
+    // Replaying the same read cannot confirm the new size.
+    let changed = [("BTC".to_owned(), number("0.003"))].into();
+    stage
+        .engine()
+        .confirm_end(now, &check, &changed, &Default::default())
+        .unwrap();
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+    read(&mut stage, "0.003");
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    let Write::Place(order) = request.write else {
+        panic!("expected a close")
+    };
+    assert_eq!(order.size, number("0.003"));
+    assert_eq!(order.side, keeper_events::Side::Sell);
+    assert!(order.reduce_only);
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+}
+
+#[test]
 fn a_close_that_never_arrived_is_not_sent_again() {
     let mut stage = end_stage(HOLD);
     let close = signed_close(&stage, 1);

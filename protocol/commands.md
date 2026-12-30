@@ -68,6 +68,10 @@ cancellation answer alone is no proof that nothing filled.
   without a trade. If a nonzero position still differs from the ledger after
   reconciliation, Keeper reports `position-mismatch` without sizing an IOC
   from the old position.
+  A fresh signed Close after that failure authorizes one attempt against the
+  actual positions. Keeper requires two matching account reads after all
+  outstanding writes and fills settle. A restart requires both reads again.
+  The ledger keeps its original history.
 - **One attempt per command.** Keeper records each close order before sending
   it. After a restart it looks up an uncertain write. A partial or refused close
   leaves the deployment paused, with protection for the remaining position.

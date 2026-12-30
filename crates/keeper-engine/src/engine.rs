@@ -283,6 +283,9 @@ struct Account {
     envelope: Envelope,
     tag: Tag,
     ledger: Ledger,
+    /// A second, independent read is needed to close a changed position.
+    /// This evidence expires on restart.
+    close_read: Option<(EndCheck, BTreeMap<String, Decimal>)>,
     /// Steps that were not returned yet.
     done: Vec<Step>,
     /// There was an error, so the store may have more than `ledger`.
@@ -387,6 +390,7 @@ impl Engine {
                 envelope,
                 tag,
                 ledger,
+                close_read: None,
                 done: Vec::new(),
                 stale: false,
             },
@@ -470,6 +474,7 @@ impl Engine {
                 envelope,
                 tag,
                 ledger,
+                close_read: None,
                 done: Vec::new(),
                 stale: false,
             },

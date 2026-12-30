@@ -64,6 +64,7 @@ pub struct EndCheck {
     seq: u64,
     cursor: u64,
     closing: bool,
+    read: u64,
 }
 
 impl Account {
@@ -88,6 +89,7 @@ impl Account {
             seq: end.seq,
             cursor: ledger.cursor,
             closing: end.closing,
+            read: self.close_read.as_ref().map_or(0, |(next, _)| next.read),
         })
     }
 
@@ -146,6 +148,7 @@ impl Engine {
             return Ok(());
         }
         let mut ledger = account.ledger.clone();
+        let previous = account.close_read.take();
         for cloid in orders.keys() {
             if !ledger.orders.values().any(|order| order.cloid == *cloid)
                 && self.owner(*cloid)?.is_some_and(|(owner, _)| owner == *id)
@@ -192,8 +195,33 @@ impl Engine {
             // Wait for the venue to remove the stops on the flat account.
             return Ok(());
         }
-        if end.receipt.close && !mismatch && has_position && !end.closing {
-            self.close_positions(id, &mut ledger, &mut step)?;
+        let retry = end.receipt.command.is_some()
+            && ledger
+                .previous_ends
+                .last()
+                .is_some_and(|receipt| receipt.error.as_deref() == Some("position-mismatch"));
+        if end.receipt.close && has_position && !end.closing && (!mismatch || retry) {
+            if retry {
+                let current: BTreeMap<_, _> = ledger
+                    .markets
+                    .keys()
+                    .map(|market| {
+                        (
+                            market.clone(),
+                            positions.get(market).copied().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                if !previous.is_some_and(|(expected, last)| expected == *check && last == current) {
+                    let next = EndCheck {
+                        read: check.read + 1,
+                        ..check.clone()
+                    };
+                    self.account(id)?.close_read = Some((next, current));
+                    return Ok(());
+                }
+            }
+            self.close_positions(id, &mut ledger, &mut step, positions)?;
         } else {
             let receipt = &mut ledger.ending.as_mut().unwrap().receipt;
             if receipt.close && has_position {
@@ -226,6 +254,7 @@ impl Engine {
         id: &str,
         ledger: &mut Ledger,
         step: &mut Progress,
+        positions: &BTreeMap<String, Decimal>,
     ) -> Result<(), Error> {
         let account = &self.accounts[id];
         let end = ledger.ending.as_mut().unwrap();
@@ -236,7 +265,7 @@ impl Engine {
         );
         let mut places = Vec::new();
         for (market, state) in &ledger.markets {
-            let size = state.holding.size;
+            let size = positions.get(market).copied().unwrap_or_default();
             if size.is_zero() {
                 continue;
             }

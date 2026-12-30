@@ -257,7 +257,19 @@ impl Venue {
                         "Builder fee has not been approved.".into(),
                     )]);
                 }
-                vec![self.place(&orders[0], fee)]
+                let parent = self.place(&orders[0], fee);
+                if let Some(stop) = orders.get(1) {
+                    let waiting = matches!(parent, Status::Resting { .. });
+                    self.place(stop, fee);
+                    let child = if waiting {
+                        Status::WaitingForFill
+                    } else {
+                        Status::WaitingForTrigger
+                    };
+                    vec![parent, child]
+                } else {
+                    vec![parent]
+                }
             }
             Action::CancelByCloid { cancels, .. } => vec![self.cancel(cancels[0].cloid)],
             other => panic!("Keeper does not send {other:?}"),
@@ -266,7 +278,10 @@ impl Venue {
 
     fn place(&mut self, order: &keeper_hyperliquid::Order, builder_fee: Option<u32>) -> Status {
         let (price, size) = (Decimal::from(order.price), Decimal::from(order.size));
-        let matches = if order.is_buy {
+        let trigger = matches!(order.order_type, OrderType::Trigger { .. });
+        let matches = if trigger {
+            false
+        } else if order.is_buy {
             price >= self.price
         } else {
             price <= self.price
@@ -313,7 +328,11 @@ impl Venue {
             }
             OrderStatus::Open => {
                 self.report(Event::OrderUpdate(update));
-                Status::Resting { oid }
+                if trigger {
+                    Status::WaitingForTrigger
+                } else {
+                    Status::Resting { oid }
+                }
             }
             _ => Status::Error(
                 "Order could not immediately match against any resting orders. asset=0".into(),

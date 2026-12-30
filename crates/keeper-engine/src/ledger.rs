@@ -384,6 +384,13 @@ pub struct Ledger {
     pub(crate) engagement: Option<StopId>,
     pub(crate) markets: BTreeMap<String, MarketState>,
     pub(crate) orders: BTreeMap<IntentKey, Order>,
+    /// Retained after settlement so late fills can still be routed.
+    #[serde(default)]
+    pub(crate) order_ids: BTreeMap<IntentKey, u64>,
+    #[serde(default)]
+    address_requests: u64,
+    #[serde(default)]
+    pending_address_requests: u64,
     /// Before fees and funding.
     #[serde(with = "decimal")]
     pub realized_pnl: Decimal,
@@ -422,6 +429,9 @@ impl Ledger {
             engagement: None,
             markets: BTreeMap::new(),
             orders: BTreeMap::new(),
+            order_ids: BTreeMap::new(),
+            address_requests: 0,
+            pending_address_requests: 0,
             realized_pnl: Decimal::ZERO,
             fees: Decimal::ZERO,
             funding: Decimal::ZERO,
@@ -476,6 +486,25 @@ impl Ledger {
     #[must_use]
     pub const fn markets(&self) -> &BTreeMap<String, MarketState> {
         &self.markets
+    }
+
+    /// The venue's id, including for a finished order.
+    #[must_use]
+    pub fn order_id(&self, key: &IntentKey) -> Option<u64> {
+        self.order_ids.get(key).copied()
+    }
+
+    /// Address quota used by this deployment's confirmed order submissions.
+    /// One per leg, including orders Hyperliquid refused.
+    #[must_use]
+    pub const fn address_requests(&self) -> u64 {
+        self.address_requests
+    }
+
+    /// Orders handed out whose arrival is still uncertain.
+    #[must_use]
+    pub const fn pending_address_requests(&self) -> u64 {
+        self.pending_address_requests
     }
 
     /// Orders that are open at Hyperliquid, or may be.
@@ -853,6 +882,7 @@ impl Ledger {
 
     pub(crate) fn mark_sent(&mut self, write: &Write) {
         if let Write::Place(terms) = write {
+            self.pending_address_requests += 1 + u64::from(terms.attached_stop.is_some());
             for key in terms.order_keys() {
                 if let Some(order) = self.orders.get_mut(key) {
                     order.stage = Stage::Sent;
@@ -893,6 +923,18 @@ impl Ledger {
     ) {
         match write {
             Write::Place(terms) => {
+                if self
+                    .orders
+                    .get(&terms.key)
+                    .is_some_and(|order| order.stage == Stage::Sent)
+                {
+                    let legs = 1 + u64::from(terms.attached_stop.is_some());
+                    self.pending_address_requests =
+                        self.pending_address_requests.saturating_sub(legs);
+                    if rejection.is_none_or(|why| why.by == RejectedBy::Venue) {
+                        self.address_requests += legs;
+                    }
+                }
                 for key in terms.order_keys() {
                     if rejection.is_some() {
                         self.orders.remove(key);

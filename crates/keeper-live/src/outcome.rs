@@ -53,9 +53,12 @@ pub fn read(result: Result<Vec<Status>, SendError>) -> Answer {
             // Only acknowledged, like a change of the leverage.
             None => Answer::Accepted,
             Some(Status::Error(message)) => refused(message),
-            Some(Status::Success | Status::Resting { .. } | Status::Filled { .. }) => {
-                Answer::Accepted
-            }
+            Some(
+                Status::Success
+                | Status::Resting { .. }
+                | Status::Filled { .. }
+                | Status::WaitingForTrigger,
+            ) => Answer::Accepted,
             Some(_) => Answer::Unknown,
         },
         // Every request has a nonce of its own, so it was this one that used it.

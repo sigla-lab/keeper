@@ -334,6 +334,44 @@ fn l1_cases() -> BTreeMap<&'static str, L1Request> {
         cloid: Some(cloid()),
         ..limit()
     });
+    let stop = Order {
+        price: parse("1350"),
+        cloid: Some(parse("0xabcdef1234567890abcdef1234567890")),
+        ..exit(Tpsl::Sl, "1500", true)
+    };
+    let builder = Some(Builder {
+        address: builder(),
+        fee: 50,
+    });
+    add(
+        "position_stop",
+        Action::Order {
+            orders: vec![Order {
+                size: parse("0"),
+                ..stop.clone()
+            }],
+            grouping: Grouping::PositionTpsl,
+            builder,
+        },
+        None,
+        None,
+    );
+    add(
+        "attached_stop",
+        Action::Order {
+            orders: vec![
+                Order {
+                    cloid: Some(cloid()),
+                    ..limit()
+                },
+                stop,
+            ],
+            grouping: Grouping::NormalTpsl,
+            builder,
+        },
+        None,
+        Some(EXPIRES),
+    );
     add("limit_expires", orders(vec![limit()]), None, Some(EXPIRES));
     add("limit_vault", orders(vec![limit()]), Some(vault()), None);
     add("limit_everything", everything, Some(vault()), Some(EXPIRES));
@@ -472,12 +510,12 @@ fn check(file: &str) -> usize {
 
 #[test]
 fn matches_nktkas_sdk() {
-    assert_eq!(check(include_str!("../vectors/nktkas.json")), 88);
+    assert_eq!(check(include_str!("../vectors/nktkas.json")), 92);
 }
 
 #[test]
 fn matches_official_python_sdk() {
-    assert_eq!(check(include_str!("../vectors/python.json")), 88);
+    assert_eq!(check(include_str!("../vectors/python.json")), 92);
 }
 
 /// Constants from `tests/signing_test.py` of the official Python SDK. The

@@ -263,6 +263,11 @@ pub enum Answer {
         /// For people.
         message: String,
     },
+    /// The adapter refused it before sending it.
+    NotSent {
+        code: String,
+        message: String,
+    },
     /// It was not carried out and never will be. For a write that may still be on
     /// its way, this is `Unknown`.
     NeverArrived,
@@ -786,6 +791,7 @@ impl Engine {
                 code,
                 message,
             }),
+            Answer::NotSent { code, message } => Some(gate::refuse(&code, message)),
             Answer::NeverArrived => Some(gate::refuse(
                 code::NEVER_ARRIVED,
                 "the request did not reach Hyperliquid",
@@ -819,6 +825,38 @@ impl Engine {
             // A write that was refused has no order, but the same key.
             matches!(record.write, Some(Write::Place(_))).then_some((id, record.key?))
         }))
+    }
+
+    /// The same ownership by venue id, even after the order has left the book.
+    #[must_use]
+    pub fn owner_by_id(&self, oid: u64) -> Option<(String, IntentKey)> {
+        self.accounts.iter().find_map(|(id, account)| {
+            account
+                .ledger
+                .order_ids
+                .iter()
+                .find(|(_, known)| **known == oid)
+                .map(|(key, _)| (id.clone(), key.clone()))
+        })
+    }
+
+    /// Bind the venue id before processing any reports that might refer to it alone.
+    pub fn bind_order(&mut self, now: Timestamp, cloid: Cloid, oid: u64) -> Result<(), Error> {
+        let Some((id, key)) = self.owner(cloid)? else {
+            return Ok(());
+        };
+        self.refresh(&id)?;
+        let mut ledger = self.account(&id)?.ledger.clone();
+        if ledger.order_id(&key) == Some(oid) {
+            return Ok(());
+        }
+        if ledger.order_id(&key).is_some() || self.owner_by_id(oid).is_some() {
+            return Err(Error::Unexpected(format!(
+                "conflicting order ids for {key} and {oid}"
+            )));
+        }
+        ledger.order_ids.insert(key, oid);
+        self.advance(&id, now, ledger, &Progress::default())
     }
 
     /// The deployment a request belongs to.

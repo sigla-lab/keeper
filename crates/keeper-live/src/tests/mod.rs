@@ -378,6 +378,30 @@ fn a_lost_order_is_given_up_after_its_expiry_and_never_sent_again() {
     }
 }
 
+const PROTECTED: &str = "start leverage l 1
+l-accepted place entry buy 0.001 40000 gtc stop guard 35000";
+
+#[test]
+fn an_attached_stop_has_its_own_order_id_and_waits_for_the_parent() {
+    let new = puppet(PROTECTED);
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&new.strategy);
+        let mut program = machine.boot().await;
+        program.start(Origin::CommandLine, new).await.unwrap();
+        machine.run(&mut program, 10).await;
+        let ledger = program.engine().ledger("test").unwrap();
+        let orders: Vec<_> = ledger.open_orders().collect();
+        assert_eq!(orders.len(), 2);
+        assert!(orders[1].waiting_for_parent());
+        assert_eq!(orders[1].terms.size, number("0.001"));
+        assert_eq!(ledger.order_id(&orders[0].terms.key), Some(1000));
+        assert_eq!(ledger.order_id(&orders[1].terms.key), Some(1001));
+        assert_eq!(ledger.address_requests(), 2);
+        assert_eq!(ledger.pending_address_requests(), 0);
+        assert_eq!(machine.venue.0.borrow().orders.len(), 2);
+    });
+}
+
 const RESTING: &str = "start leverage l 1
 l-accepted place low buy 0.001 40000 gtc";
 

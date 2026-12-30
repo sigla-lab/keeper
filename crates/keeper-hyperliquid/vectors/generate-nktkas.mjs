@@ -40,6 +40,10 @@ const limit = (extra = {}, tif = "Gtc") => ({
 });
 const order = (orders, extra = {}) => ["order", { orders, grouping: "na", ...extra }];
 const trigger = (tpsl, triggerPx, isMarket) => ({ trigger: { isMarket, triggerPx, tpsl } });
+const stop = (s) => limit({
+  b: false, p: "1350", s, r: true, t: trigger("sl", "1500", true),
+  c: "0xabcdef1234567890abcdef1234567890",
+});
 const BIG_OID = 5_000_000_000;
 
 const cases = {
@@ -61,6 +65,15 @@ const cases = {
   limit_spot_asset: order([limit({ a: 10_107 })]),
   limit_hip3_asset: order([limit({ a: 110_003 })]),
   trigger_sl_market: order([limit({ b: false, r: true, t: trigger("sl", "1500.50", true) })]),
+  position_stop: order([stop("0")], {
+    grouping: "positionTpsl", builder: { b: BUILDER, f: 50 },
+  }),
+  attached_stop: [
+    ...order([limit({ c: CLOID }), stop("0.0147")], {
+      grouping: "normalTpsl", builder: { b: BUILDER, f: 50 },
+    }),
+    { expiresAfter: EXPIRES },
+  ],
   bracket_normal_tpsl: order(
     [
       limit(),

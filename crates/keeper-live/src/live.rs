@@ -117,7 +117,7 @@ impl From<NotReady> for LiveError {
 
 /// Something that was waited for.
 enum Done {
-    Sent(Cloid, Result<Vec<Status>, SendError>),
+    Sent(Request, Result<Vec<Status>, SendError>),
     LookedUp(Cloid, Result<Answer, String>),
     Clock(Reading),
     NoClock(ReadError),
@@ -200,7 +200,7 @@ pub struct Live<X: Exchange> {
     is_reading_clock: bool,
     next_reading: Instant,
     /// The numbers that actions name markets by.
-    assets: BTreeMap<String, u32>,
+    assets: BTreeMap<String, (u32, u32)>,
     feed: Option<X::Events>,
     /// Whether the feed is connected and has delivered everything up to now.
     is_live: bool,
@@ -332,7 +332,7 @@ impl<X: Exchange> Live<X> {
         live.assets.extend(
             markets
                 .into_iter()
-                .map(|market| (market.name, market.asset)),
+                .map(|market| (market.name, (market.asset, market.size_decimals))),
         );
         live.listen()?;
         live.read_approval();
@@ -743,8 +743,12 @@ impl<X: Exchange> Live<X> {
             }
             Event::Fill(fill) => {
                 // The parts of a TWAP order have no key: Keeper places none.
-                let order = fill.cloid.filter(|_| fill.twap_id.is_none());
-                let Ok(owner) = self.owner(order, &fill.market) else {
+                if fill.twap_id.is_some() {
+                    self.compare_now();
+                    return;
+                }
+                let order = fill.cloid;
+                let Ok(owner) = self.owner(order, fill.order_id, &fill.market) else {
                     self.unsorted.push_back(Event::Fill(fill));
                     return;
                 };
@@ -780,7 +784,7 @@ impl<X: Exchange> Live<X> {
                 });
             }
             Event::OrderUpdate(update) => {
-                let Ok(owner) = self.owner(update.cloid, &update.market) else {
+                let Ok(owner) = self.owner(update.cloid, update.order_id, &update.market) else {
                     self.unsorted.push_back(Event::OrderUpdate(update));
                     return;
                 };
@@ -866,13 +870,20 @@ impl<X: Exchange> Live<X> {
     fn owner(
         &mut self,
         order: Option<Cloid>,
+        oid: u64,
         market: &str,
     ) -> Result<Option<(String, IntentKey)>, Error> {
-        let owner = order.map(|order| self.engine.owner(order)).transpose();
+        let owner = match order {
+            Some(cloid) => self
+                .engine
+                .bind_order((self.wall)(), cloid, oid)
+                .and_then(|()| self.engine.owner(cloid)),
+            None => Ok(self.engine.owner_by_id(oid)),
+        };
         let owner = owner.inspect_err(|error| {
             self.trouble(&format!("cannot tell whose order it is: {error}"));
         })?;
-        if let Some(owner) = owner.flatten() {
+        if let Some(owner) = owner {
             return Ok(Some(owner));
         }
         // One that is paused for that already does not have to be compared again.
@@ -889,7 +900,21 @@ impl<X: Exchange> Live<X> {
 
     fn finish(&mut self, done: Done) {
         match done {
-            Done::Sent(id, result) => {
+            Done::Sent(request, result) => {
+                let id = request.id;
+                if let Ok(statuses) = &result {
+                    for (cloid, status) in std::iter::once(id)
+                        .chain(request.attached_cloid)
+                        .zip(statuses)
+                    {
+                        if let Status::Resting { oid } | Status::Filled { oid, .. } = status
+                            && let Err(error) = self.engine.bind_order((self.wall)(), cloid, *oid)
+                        {
+                            self.trouble(&error.to_string());
+                            self.compare_now();
+                        }
+                    }
+                }
                 self.in_flight -= 1;
                 self.log(&match &result {
                     Ok(statuses) if statuses.is_empty() => format!("{id}: accepted"),
@@ -1178,14 +1203,20 @@ impl<X: Exchange> Live<X> {
                 Err(error) => return self.trouble(&error.to_string()),
             };
             let builder = self.builder_of(&request);
-            let action = self
-                .asset_of(&request.write)
-                .and_then(|asset| action::action(request.id, &request.write, asset, builder));
+            let action = self.asset_of(&request.write).and_then(|asset| {
+                action::action(
+                    request.id,
+                    &request.write,
+                    request.attached_cloid,
+                    asset,
+                    builder,
+                )
+            });
             let action = match action {
                 Ok(action) => action,
                 Err(message) => {
                     self.log(&format!("{}: not sent, {message}", request.id));
-                    let answer = Answer::Rejected {
+                    let answer = Answer::NotSent {
                         code: "not-supported".into(),
                         message,
                     };
@@ -1216,14 +1247,14 @@ impl<X: Exchange> Live<X> {
                     let result = exchange
                         .send(action, request.nonce, expires_after, is_wanted)
                         .await;
-                    Done::Sent(request.id, result)
+                    Done::Sent(request, result)
                 }
                 .boxed_local(),
             );
         }
     }
 
-    fn asset_of(&self, write: &Write) -> Result<u32, String> {
+    fn asset_of(&self, write: &Write) -> Result<(u32, u32), String> {
         let market = match write {
             Write::Place(order) | Write::Modify { to: order, .. } => &order.market,
             Write::Cancel { market, .. } | Write::SetLeverage { market, .. } => market,

@@ -1,0 +1,23 @@
+{
+  "defaultAsset": "ADA",
+  "vectors": [
+    {"case":"partial_fixed_minimum","input":{"asset":"AVAX","long":"5.27","fixedTakeProfit":"0.74","trigger":"6.8405"},"observed":{"beforeTrigger":"open","afterTrigger":"minTradeNtlRejected","filled":"0","long":"5.27"}},
+    {"case":"full_fixed_below_minimum","input":{"long":"40","fixedStop":"40","trigger":"0.13077"},"observed":{"stop":"filled","closed":"40","long":"0"}},
+    {"case":"position_below_minimum","input":{"long":"40","positionStop":"0","trigger":"0.13067"},"observed":{"stop":"filled","closed":"40","long":"0"}},
+    {"case":"layered_stops","input":{"long":"303","fixedStops":["101","101","101"],"positionStop":"0","trigger":"0.11213","additionalPositionStopTrigger":"0.13103"},"observed":{"openBeforeAdditionalStop":4,"additionalStop":"filled","closed":"303","otherStops":"reduceOnlyCanceled","openAfter":0}},
+    {"case":"excess_stops","input":{"long":"202","fixedStops":["101","101","101"],"reduceBy":"101","additionalStops":["101","101"],"trigger":"0.13069"},"observed":{"openFixedStopsAfterReduction":3,"additionalStops":["filled","reduceOnlyCanceled"],"originalStops":"reduceOnlyCanceled","long":"0"}},
+    {"case":"resting_pair","input":{"parent":"Gtc","buy":"101","limit":"0.12437","stop":"101","trigger":"0.11193"},"observed":{"submission":["resting","waitingForFill"],"openBeforeFill":2,"childStatusBeforeFill":"open","childStatusAfterFill":"open","openAfterFill":1}},
+    {"case":"partial_then_full","input":{"parent":"Gtc","buy":"202","stop":"202","trigger":"0.12482","fills":["101","101"]},"observed":{"stopAfterFirstFill":"open","stopFillAfterFirstFill":"0","remainingParent":"101","stopAfterSecondFill":"filled","stopFillAfterSecondFill":"202"}},
+    {"case":"cancel_partial","input":{"parent":"Gtc","buy":"202","stop":"202","fill":"101","cancelParent":true},"observed":{"parent":"canceled","child":"canceled","residualFill":"101"}},
+    {"case":"cancel_unfilled","input":{"parent":"Gtc","buy":"101","stop":"101","fill":"0","cancelParent":true},"observed":{"parent":"canceled","child":"canceled"}},
+    {"case":"immediate_fill","input":{"parent":["Gtc","Ioc"],"buy":"101","stop":"101","trigger":"0.11237"},"observed":{"submissionForEach":["filled","waitingForTrigger"],"child":"open"}},
+    {"case":"partial_ioc","input":{"long":"707","parent":"Ioc","buy":"200","available":"100","stop":"200","trigger":"0.12503"},"observed":{"parentFill":"100","childSubmission":"waitingForTrigger","childFill":"200","long":"607"}},
+    {"case":"flat_then_reopen","input":{"side":["long","short"],"positionSize":"101","activeStop":"101","restingEntry":"101","attachedStop":"101","closeFill":"101","laterEntryFill":"101"},"observed":{"atFlat":{"activeStop":"reduceOnlyCanceled","restingEntry":"open","attachedStop":"open"},"afterReentry":{"entry":"filled","attachedStop":"filled","closed":"101","positionSize":"0","openOrders":0}}},
+    {"case":"equal_limits","input":{"long":"303","sellLimits":["101","101","101"],"prices":["0.13223","0.12724","0.12973"]},"observed":{"limits":["open","open","open"]}},
+    {"case":"replace_limit","input":{"long":"101","sellLimits":["101","101"],"prices":["0.13204","0.12706"]},"observed":{"limits":["reduceOnlyCanceled","open"]}},
+    {"case":"reduce_with_limits","input":{"long":"202","sellLimits":["101","101"],"prices":["0.12831","0.1308"],"reduceBy":"101","thenClose":"101"},"observed":{"afterReduction":["reduceOnlyCanceled","open"],"afterFlat":["reduceOnlyCanceled","reduceOnlyCanceled"]}},
+    {"case":"overlapping_limits","input":{"long":"202","sellLimits":["150","150"],"prices":["0.12723","0.12972"]},"observed":{"limits":["open","open"]}},
+    {"case":"small_limit","input":{"long":"202","sellLimit":"60","price":"0.12723"},"observed":{"limit":"minTradeNtlRejected","openOrders":0}},
+    {"case":"self_trade","input":{"buy":"101","parentFill":"40","remaining":"61","stop":"101","ownReduceOnlyIocSell":"101"},"observed":{"parent":"selfTradeCanceled","child":"selfTradeCanceled","long":"40"}}
+  ]
+}

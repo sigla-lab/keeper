@@ -1615,7 +1615,11 @@ impl Engine {
             }
             return Ok(true);
         }
-        if let Some(update) = update.filter(|update| update.status == OrderStatus::Rejected) {
+        // A child's rejection ends only the stop. It is evidence that the
+        // parent action reached the venue, just like any other child report.
+        if attached.is_none()
+            && let Some(update) = update.filter(|update| update.status == OrderStatus::Rejected)
+        {
             let detail = &update.detail;
             let rejection = Rejection {
                 by: RejectedBy::Venue,

@@ -154,9 +154,8 @@ impl Engine {
                 return Ok(());
             }
         }
-        if ledger.markets.iter().any(|(market, state)| {
-            state.holding.size != positions.get(market).copied().unwrap_or_default()
-        }) || ledger
+        let end = ledger.ending.as_ref().unwrap();
+        if ledger
             .orders
             .values()
             .any(|order| orders.get(&order.cloid) != Some(&order.terms.size))
@@ -164,21 +163,46 @@ impl Engine {
             // A fill or cancellation can still be on its way.
             return Ok(());
         }
+        // Only a close needs the ledger's position to size an order. After
+        // a manual trade, End can still hand over the confirmed stops.
+        let mismatch = end.receipt.close
+            && ledger.markets.iter().any(|(market, state)| {
+                state.holding.size != positions.get(market).copied().unwrap_or_default()
+            });
+        if mismatch
+            && !ledger.pause().is_some_and(|pause| {
+                pause
+                    .causes
+                    .iter()
+                    .any(|cause| cause.reason == PauseReason::PositionMismatch)
+            })
+        {
+            // A single stale account read can still precede a fill.
+            return Ok(());
+        }
         let mut step = Progress {
             sync: true,
             ..Default::default()
         };
-        let end = ledger.ending.as_ref().unwrap();
         let has_position = ledger
             .markets
-            .values()
-            .any(|market| !market.holding.size.is_zero());
-        if end.receipt.close && has_position && !end.closing {
+            .keys()
+            .any(|market| positions.get(market).is_some_and(|size| !size.is_zero()));
+        if end.receipt.close && !has_position && !ledger.orders.is_empty() {
+            // Wait for the venue to remove the stops on the flat account.
+            return Ok(());
+        }
+        if end.receipt.close && !mismatch && has_position && !end.closing {
             self.close_positions(id, &mut ledger, &mut step)?;
         } else {
             let receipt = &mut ledger.ending.as_mut().unwrap().receipt;
             if receipt.close && has_position {
-                receipt.error = Some("position-remains".into());
+                let error = if mismatch {
+                    "position-mismatch"
+                } else {
+                    "position-remains"
+                };
+                receipt.error = Some(error.into());
             }
             receipt.remaining = Some(
                 ledger

@@ -55,6 +55,8 @@ cancellation answer alone is no proof that nothing filled.
 - **End** keeps the resulting positions. The user takes over the positions and
   the stop losses. An offline `keeperd end` records the request. Cancellation
   and confirmation wait for the daemon to run again.
+  If the user traded by hand, Keeper can still finish End once it confirms
+  the remaining orders. The ledger records the deployment's own fills.
 - **Close** also asks Keeper to close the resulting positions. It may be signed
   while the kill switch is engaged, naming that engagement. The switch stays
   engaged. Keeper waits for outstanding writes, terminal order updates, fills
@@ -62,6 +64,10 @@ cancellation answer alone is no proof that nothing filled.
   reduce-only IOC in each market with a position. The price limit is within 5%
   of the latest price Keeper knows, rounded down to a valid tick. If the position
   goes to zero, Hyperliquid cancels its stops. Keeper checks the account again.
+  If the position is already flat, Keeper waits for the stops to clear and ends
+  without a trade. If a nonzero position still differs from the ledger after
+  reconciliation, Keeper reports `position-mismatch` without sizing an IOC
+  from the old position.
 - **One attempt per command.** Keeper records each close order before sending
   it. After a restart it looks up an uncertain write. A partial or refused close
   leaves the deployment paused, with protection for the remaining position.
@@ -75,6 +81,8 @@ cancellation answer alone is no proof that nothing filled.
   applicable, and the client order id. A position-level stop covers the position
   at trigger time. A nonempty `error` such as `position-remains` means the close
   failed. Show the remaining position from the ledger, the orders and the error.
+  For `position-mismatch`, show the ledger position as unconfirmed and direct
+  the user to check Hyperliquid.
   An accepted command alone is insufficient to report success.
 - **Repeats** return the latest receipt of the original attempt in
   `earlier_result.end`. Once settled it stays as it was then, even if the user

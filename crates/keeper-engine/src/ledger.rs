@@ -366,7 +366,7 @@ pub struct Ledger {
     deployed_at: Timestamp,
     pub(crate) pause: Option<Pause>,
     #[serde(default)]
-    pub(crate) ended: bool,
+    pub(crate) ended_at: Option<Timestamp>,
     /// The id of the last pause. Stays when the deployment goes on.
     last_pause: Option<StopId>,
     /// The latest engagement of the kill switch that has paused this, or that was over
@@ -407,7 +407,7 @@ impl Ledger {
             started_at: 0,
             deployed_at: 0,
             pause: None,
-            ended: false,
+            ended_at: None,
             last_pause: None,
             engagement: None,
             markets: BTreeMap::new(),
@@ -444,9 +444,12 @@ impl Ledger {
     }
 
     /// When it was last started, resumed or paused, or got another reason to be
-    /// paused.
+    /// paused, or when it ended.
     #[must_use]
     pub fn standing_since(&self) -> Timestamp {
+        if let Some(ended) = self.ended_at {
+            return ended;
+        }
         self.pause
             .as_ref()
             .map_or(self.started_at, |pause| pause.changed_at)
@@ -528,7 +531,7 @@ impl Ledger {
             crate::Control::End {
                 close_position: false,
             } => {
-                self.ended = true;
+                self.ended_at = Some(now);
                 self.pause = None;
                 self.hurry_withdrawals();
                 return;
@@ -551,6 +554,9 @@ impl Ledger {
         reason: PauseReason,
         message: String,
     ) -> bool {
+        if self.ended_at.is_some() {
+            return false;
+        }
         let mut causes = self
             .pause
             .take_if(|pause| {

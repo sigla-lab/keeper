@@ -245,7 +245,7 @@ mod tests {
             assert_eq!(subscription.next().now_or_never(), None, "{name}");
             checked += 1;
         }
-        assert_eq!(checked, 8);
+        assert_eq!(checked, 9);
     }
 
     fn status(time: i64) -> StatusSnapshot {

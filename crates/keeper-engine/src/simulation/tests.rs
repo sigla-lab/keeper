@@ -720,6 +720,17 @@ next-fired fail",
 }
 
 #[test]
+fn the_end_time_survives_a_restart() {
+    let mut stage = Stage::new("candle-1 end");
+    stage.flat("90000");
+    let ended = stage.simulation.now();
+    let stage = stage.restart();
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert!(ended > ledger.deployed_at());
+    assert_eq!(ledger.standing_since(), ended);
+}
+
+#[test]
 fn the_strategy_can_pause_and_keep_its_protection() {
     let mut stage = Stage::new(&format!(
         "{HOLD}

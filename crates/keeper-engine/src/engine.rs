@@ -1319,7 +1319,7 @@ impl Engine {
                 Outcome::Skipped => {}
                 Outcome::Evaluated(intents) | Outcome::Controlled { intents, .. } => {
                     if let Some(control) = outcome.control() {
-                        ledger.control(control, now);
+                        ledger.control(control, entry.event.time);
                     }
                     for intent in intents {
                         let Some(key) = intent.key() else { continue };

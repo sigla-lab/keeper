@@ -89,7 +89,7 @@ impl Standing {
         Self {
             kill_switch,
             drawdown_reached: ledger.drawdown_reached,
-            paused: ledger.pause.is_some() || ledger.ended,
+            paused: ledger.pause.is_some() || ledger.ended_at.is_some(),
         }
     }
 

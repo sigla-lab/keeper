@@ -77,6 +77,7 @@ pub struct Venue {
     pub is_offline: bool,
     pub silent: bool,
     pub oid_only: bool,
+    pub status_delayed: bool,
     pub reply_delay: Duration,
     pub is_fee_unreadable: bool,
     /// The agent is not approved any more.
@@ -121,6 +122,7 @@ impl Fake {
             is_offline: false,
             silent: false,
             oid_only: false,
+            status_delayed: false,
             reply_delay: Duration::ZERO,
             is_fee_unreadable: false,
             is_agent_gone: false,
@@ -218,6 +220,36 @@ impl Venue {
         let update = state.update.clone();
         self.report(Event::Fill(fill));
         self.report(Event::OrderUpdate(update));
+    }
+
+    /// The fill is available in the account history but never reaches the socket.
+    pub fn cancel_after_partial_fill(&mut self) {
+        let time = self.now();
+        let order = &mut self.orders[0];
+        let state = &mut order.state;
+        state.update.status = Some(OrderStatus::Canceled);
+        state.update.detail = "selfTradeCanceled".into();
+        state.update.time = time;
+        let mut fill = fill(state, order.side, state.limit_price, time);
+        fill.size = Decimal::new(4, 4);
+        self.position += fill.size;
+        self.history.push((time, Event::Fill(fill)));
+        self.report(Event::HistoryLost {
+            what: keeper_hyperliquid_client::History::Orders,
+        });
+    }
+
+    pub fn trigger_stop(&mut self) {
+        let time = self.now();
+        let order = &mut self.orders[1];
+        let state = &mut order.state;
+        state.update.status = Some(OrderStatus::Filled);
+        state.update.detail = "filled".into();
+        state.update.remaining_size = Decimal::ZERO;
+        state.update.time = time;
+        let fill = fill(state, order.side, self.price, time);
+        self.position -= state.original_size;
+        self.report(Event::Fill(fill));
     }
 
     /// An order by hand.
@@ -471,7 +503,12 @@ impl Exchange for Fake {
     }
 
     async fn order(&self, order: Cloid) -> Result<Option<OrderState>, ReadError> {
-        self.read(|venue| venue.find(order).map(|order| order.state.clone()))
+        self.read(|venue| {
+            if venue.status_delayed {
+                return None;
+            }
+            venue.find(order).map(|order| order.state.clone())
+        })
     }
 
     async fn open_orders(&self) -> Result<Vec<OpenOrder>, ReadError> {
@@ -480,11 +517,28 @@ impl Exchange for Fake {
                 .open()
                 .map(|order| OpenOrder {
                     order_id: order.state.update.order_id,
-                    cloid: order.state.update.cloid,
+                    cloid: if venue.oid_only {
+                        None
+                    } else {
+                        order.state.update.cloid
+                    },
                     market: "BTC".into(),
                     side: order.side,
                     remaining_size: order.state.update.remaining_size,
                     limit_price: order.state.limit_price,
+                })
+                .collect()
+        })
+    }
+
+    async fn fills_since(&self, since: Timestamp) -> Result<Vec<Fill>, ReadError> {
+        self.read(|venue| {
+            venue
+                .history
+                .iter()
+                .filter_map(|(_, event)| match event {
+                    Event::Fill(fill) if fill.time >= since => Some(fill.clone()),
+                    _ => None,
                 })
                 .collect()
         })

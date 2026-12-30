@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 
 use keeper_engine::Ledger;
-use keeper_events::Decimal;
+use keeper_events::{Decimal, Timestamp};
 use keeper_hyperliquid::Cloid;
-use keeper_hyperliquid_client::{AccountState, Leverage, OpenOrder, OrderUpdate, ReadError};
+use keeper_hyperliquid_client::{AccountState, Fill, Leverage, OpenOrder, OrderUpdate, ReadError};
 
 use crate::exchange::Exchange;
 
@@ -20,6 +20,7 @@ pub struct Snapshot {
     pub state: AccountState,
     pub orders: Vec<OpenOrder>,
     pub ended: Vec<OrderUpdate>,
+    pub fills: Vec<Fill>,
     /// Of the markets that were asked for.
     pub leverages: BTreeMap<String, Leverage>,
 }
@@ -37,6 +38,7 @@ impl Snapshot {
         Ok(Self {
             orders: exchange.open_orders().await?,
             ended: Vec::new(),
+            fills: Vec::new(),
             state: exchange.state().await?,
             leverages,
         })
@@ -48,21 +50,39 @@ impl Snapshot {
         exchange: &impl Exchange,
         markets: Vec<String>,
         known: Vec<(Cloid, Option<u64>)>,
+        remainders: BTreeMap<u64, Timestamp>,
     ) -> Result<Self, ReadError> {
         let mut snapshot = Self::take(exchange, markets).await?;
+        if let Some(&since) = remainders.values().min() {
+            snapshot.fills = exchange
+                .fills_since(since)
+                .await?
+                .into_iter()
+                .filter(|fill| remainders.contains_key(&fill.order_id))
+                .collect();
+        }
         for (cloid, oid) in known {
             if snapshot.orders.iter().any(|open| {
                 open.cloid == Some(cloid) || (open.cloid.is_none() && Some(open.order_id) == oid)
             }) {
                 continue;
             }
-            if let Some(state) = exchange.order(cloid).await?
-                && state
-                    .update
-                    .status
-                    .is_some_and(keeper_events::OrderStatus::is_final)
+            let Some(state) = exchange.order(cloid).await? else {
+                continue;
+            };
+            let mut update = state.update;
+            if let Some(open) = snapshot
+                .orders
+                .iter_mut()
+                .find(|open| open.cloid.is_none() && open.order_id == update.order_id)
             {
-                let mut update = state.update;
+                // The lookup identifies the book entry. Only the book supplies
+                // its size, even if the lookup still describes an older state.
+                open.cloid = Some(cloid);
+            } else if update
+                .status
+                .is_some_and(keeper_events::OrderStatus::is_final)
+            {
                 update.cloid = Some(cloid);
                 snapshot.ended.push(update);
             }

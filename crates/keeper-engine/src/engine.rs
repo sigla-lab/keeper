@@ -899,12 +899,41 @@ impl Engine {
         }
         bounds::check_number("size", remaining).map_err(Error::ImplausibleNumber)?;
         let mut ledger = ledger.clone();
-        ledger
-            .orders
-            .get_mut(&key)
-            .unwrap()
-            .observe_size(now, remaining);
+        ledger.orders.get_mut(&key).unwrap().observe_size(remaining);
         self.advance(&id, now, ledger, &Progress::default())
+    }
+
+    /// When an order was handed out. This bounds the history needed to check
+    /// its fills, even after the deployment has been running for a long time.
+    pub fn submitted_at(&self, id: &str, key: &IntentKey) -> Result<Option<Timestamp>, Error> {
+        Ok(self
+            .store
+            .write_of_key(id, key)?
+            .and_then(|record| record.submitted_at))
+    }
+
+    /// Release the untraded remainder of orders already recorded when
+    /// a matching comparison began. A known gap still needs the actual fills.
+    pub fn confirm_remainders(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        keys: &[IntentKey],
+    ) -> Result<(), Error> {
+        self.refresh(id)?;
+        let mut ledger = self.account(id)?.ledger.clone();
+        for key in keys {
+            if let Some(order) = ledger.orders.get_mut(key)
+                && order.awaiting_comparison
+            {
+                order.awaiting_comparison = false;
+                order.terms.size = Decimal::ZERO;
+                if order.accounted_for() {
+                    ledger.orders.remove(key);
+                }
+            }
+        }
+        self.advance(id, now, ledger, &Progress::default())
     }
 
     /// The deployment a request belongs to.

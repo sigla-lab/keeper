@@ -165,6 +165,8 @@ struct Comparison {
     /// Not before this time, whatever happens.
     earliest: Instant,
     suspicions: BTreeMap<String, Suspicion>,
+    /// Only orders already ended when the read began can be confirmed by it.
+    remainders: BTreeMap<String, Vec<IntentKey>>,
 }
 
 /// A deployment that may differ from what Hyperliquid has.
@@ -326,6 +328,7 @@ impl<X: Exchange> Live<X> {
                 next: now,
                 earliest: now,
                 suspicions: BTreeMap::new(),
+                remainders: BTreeMap::new(),
             },
             approved_fee: None,
             is_reading_fee: false,
@@ -556,8 +559,13 @@ impl<X: Exchange> Live<X> {
 
     fn is_quiet_about(&self, id: &str) -> Result<bool, Error> {
         Ok(self.engine.open_writes(id)? == OpenWrites::default()
+            && self
+                .engine
+                .ledger(id)
+                .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
             && self.events.iter().all(|news| news.deployment != id)
             && self.unsorted.is_empty()
+            && self.unbound.is_empty()
             && self.answers.is_empty())
     }
 
@@ -819,6 +827,9 @@ impl<X: Exchange> Live<X> {
                     self.compare_now();
                     return;
                 };
+                if status.is_final() {
+                    self.compare_now();
+                }
                 let update = OrderUpdate {
                     order: key,
                     market: update.market,
@@ -1403,8 +1414,14 @@ impl<X: Exchange> Live<X> {
 
     /// While everything is quiet, there is nothing to make up for.
     fn note_progress(&mut self, now: Timestamp) {
-        let is_all_told =
-            self.events.is_empty() && self.unsorted.is_empty() && self.unbound.is_empty();
+        let is_all_told = self.events.is_empty()
+            && self.unsorted.is_empty()
+            && self.unbound.is_empty()
+            && self.engine.deployments().all(|id| {
+                self.engine
+                    .ledger(id)
+                    .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
+            });
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
             self.next_progress = Instant::now() + NOTE_PROGRESS_EVERY;
             let until = now.saturating_sub(LATE_REPORTS_MS);
@@ -1442,6 +1459,14 @@ impl<X: Exchange> Live<X> {
         {
             return;
         }
+        let remainders = match self.remainders() {
+            Ok(orders) => orders,
+            Err(error) => {
+                self.trouble(&error.to_string());
+                self.comparison.next = Instant::now() + RETRY;
+                return;
+            }
+        };
         self.comparison.is_running = true;
         let mut markets: Vec<_> = self
             .engine
@@ -1465,9 +1490,37 @@ impl<X: Exchange> Live<X> {
             .collect();
         let exchange = self.exchange.clone();
         self.work.push(
-            async move { Done::Compared(Snapshot::compare(&*exchange, markets, known).await) }
-                .boxed_local(),
+            async move {
+                Done::Compared(Snapshot::compare(&*exchange, markets, known, remainders).await)
+            }
+            .boxed_local(),
         );
+    }
+
+    fn remainders(&mut self) -> Result<BTreeMap<u64, Timestamp>, Error> {
+        let mut orders = BTreeMap::new();
+        self.comparison.remainders.clear();
+        for id in self.engine.deployments() {
+            let Some(ledger) = self.engine.ledger(id) else {
+                continue;
+            };
+            for key in ledger.awaiting_comparison() {
+                let Some(oid) = ledger.order_id(key) else {
+                    continue;
+                };
+                let since = self
+                    .engine
+                    .submitted_at(id, key)?
+                    .unwrap_or(ledger.deployed_at());
+                orders.insert(oid, since.saturating_sub(crate::MAX_SKEW_MS));
+                self.comparison
+                    .remainders
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        Ok(orders)
     }
 
     fn observe_open(
@@ -1522,12 +1575,30 @@ impl<X: Exchange> Live<X> {
             self.comparison.next = Instant::now() + RETRY;
             return;
         }
-        // Once all submissions have been accounted for, unmatched reports
-        // belong to other traders. Their positions and orders are compared below.
-        if self.searches.is_empty() && self.in_flight == 0 {
+        // A waiting stop has no oid in the submission reply. Even after the
+        // answer, a fill without a cloid may be its first report. Keep the
+        // replay cursor behind it until all possible owners have been bound.
+        let awaiting_ids = self.engine.deployments().any(|id| {
+            self.engine.ledger(id).is_some_and(|ledger| {
+                ledger
+                    .sent_orders()
+                    .any(|order| ledger.order_id(&order.terms.key).is_none())
+            })
+        });
+        if self.searches.is_empty() && self.in_flight == 0 && !awaiting_ids {
             self.unbound.clear();
         }
         if !self.events.is_empty() {
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
+        // Count even fills missed by the feed. The engine deduplicates them
+        // against the log before the position is compared.
+        for fill in &snapshot.fills {
+            self.hear(Event::Fill(fill.clone()));
+        }
+        self.tell_events(now);
+        if !self.events.is_empty() || !self.unsorted.is_empty() {
             self.comparison.next = Instant::now() + RETRY;
             return;
         }
@@ -1537,7 +1608,17 @@ impl<X: Exchange> Live<X> {
                 continue;
             };
             let found = differences(ledger, snapshot).join("; ");
-            if found.is_empty() || is_known_to_differ(ledger) {
+            let paused_for_difference = is_known_to_differ(ledger);
+            if found.is_empty()
+                && self.unbound.is_empty()
+                && let Some(keys) = self.comparison.remainders.get(&id)
+                && let Err(error) = self.engine.confirm_remainders(&id, now, keys)
+            {
+                self.trouble(&error.to_string());
+                self.comparison.next = Instant::now() + RETRY;
+                return;
+            }
+            if found.is_empty() || paused_for_difference {
                 self.comparison.suspicions.remove(&id);
                 continue;
             }
@@ -1563,7 +1644,12 @@ impl<X: Exchange> Live<X> {
                 self.trouble(&format!("cannot pause: {error}"));
             }
         }
-        if self.comparison.suspicions.is_empty() {
+        let needs_comparison = self.engine.deployments().any(|id| {
+            self.engine.ledger(id).is_some_and(|ledger| {
+                !is_known_to_differ(ledger) && ledger.awaiting_comparison().next().is_some()
+            })
+        });
+        if self.comparison.suspicions.is_empty() && self.unbound.is_empty() && !needs_comparison {
             self.comparison.next = Instant::now() + RECONCILE_EVERY;
             self.comparison.earliest = Instant::now() + RECONCILE_AT_MOST_EVERY;
             if !self.comparison.is_done_once {

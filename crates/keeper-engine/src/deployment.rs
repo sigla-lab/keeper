@@ -577,8 +577,15 @@ impl Deployment {
     /// Evaluates the events that have no outcome yet.
     fn settle(&mut self, store: &mut Store) -> Result<(), Error> {
         while let Some(event) = self.unsettled.first() {
-            if self.status == Status::Ended
-                && !matches!(event.payload, EventPayload::Stop(StopCause::Ended))
+            // A settlement belongs to the engine. Reports and the terminal stop
+            // must reach the ledger even when the strategy itself is broken.
+            let ending = self.status != Status::Running
+                && store
+                    .ledger(&self.id)?
+                    .is_some_and(|(_, _, ledger)| ledger.ending.is_some());
+            if ending
+                || self.status == Status::Ended
+                    && !matches!(event.payload, EventPayload::Stop(StopCause::Ended))
             {
                 store.settle(&self.id, event, &Outcome::Skipped, None, None)?;
                 self.done.push(Step {
@@ -604,8 +611,9 @@ impl Deployment {
                     }
                     Err(failure) => (Outcome::Failed(failure), None, None),
                 };
-            store.settle(&self.id, event, &outcome, state.as_deref(), view.as_deref())?;
-            if let Some(status) = outcome.status() {
+            let status =
+                store.settle(&self.id, event, &outcome, state.as_deref(), view.as_deref())?;
+            if let Some(status) = status {
                 self.status = status;
             }
             if view.is_some() {

@@ -198,6 +198,8 @@ pub struct MarketState {
     pub price: Option<Decimal>,
     /// When it had that price.
     price_at: Timestamp,
+    /// Absent in ledgers saved before the engine could close a position.
+    pub(crate) size_decimals: Option<u32>,
     /// The position was taken over from Hyperliquid at this time, and has all
     /// fills up to then.
     position_as_of: Timestamp,
@@ -273,7 +275,7 @@ pub struct Order {
     pub(crate) change: Option<Change>,
     /// This much was filled, but the fills are not here yet.
     #[serde(with = "decimal")]
-    missing: Decimal,
+    pub(crate) missing: Decimal,
     /// A live cancellation or IOC may have traded only part of its size.
     /// Keep the remainder until a comparison begun after the terminal report.
     #[serde(default)]
@@ -295,6 +297,12 @@ impl Order {
     #[must_use]
     pub const fn is_placed(&self) -> bool {
         matches!(self.stage, Stage::Placed | Stage::Triggered)
+    }
+
+    pub(crate) fn protects(&self) -> bool {
+        self.terms.reduce_only
+            && matches!(&self.terms.kind, OrderKind::Trigger(trigger)
+            if trigger.direction == keeper_events::TriggerDirection::StopLoss)
     }
 
     /// Whether the stop still needs its parent to fill before it can trigger.
@@ -367,13 +375,17 @@ pub struct Ledger {
     /// Position of the latest event that is part of this.
     pub(crate) cursor: u64,
     /// Position and time of the latest start.
-    started: u64,
+    pub(crate) started: u64,
     pub(crate) started_at: Timestamp,
     /// Time of the first one.
     deployed_at: Timestamp,
     pub(crate) pause: Option<Pause>,
     #[serde(default)]
     pub(crate) ended_at: Option<Timestamp>,
+    #[serde(default)]
+    pub(crate) ending: Option<crate::engine::Ending>,
+    #[serde(default)]
+    pub(crate) previous_ends: Vec<crate::engine::EndReceipt>,
     /// The id of the last pause. Stays when the deployment goes on.
     last_pause: Option<StopId>,
     /// The latest engagement of the kill switch that has paused this, or that was over
@@ -422,6 +434,8 @@ impl Ledger {
             deployed_at: 0,
             pause: None,
             ended_at: None,
+            ending: None,
+            previous_ends: Vec::new(),
             last_pause: None,
             engagement: None,
             markets: BTreeMap::new(),
@@ -440,6 +454,12 @@ impl Ledger {
             strays: BTreeSet::new(),
             lost_timers: Vec::new(),
         }
+    }
+
+    /// The latest request to end and what became of it.
+    #[must_use]
+    pub fn end_receipt(&self) -> Option<&crate::engine::EndReceipt> {
+        self.ending.as_ref().map(|end| &end.receipt)
     }
 
     /// Set while the deployment is paused.
@@ -572,17 +592,15 @@ impl Ledger {
     pub(crate) fn control(&mut self, control: &crate::Control, now: Timestamp) {
         let reason = match control {
             crate::Control::Pause(reason) => reason.clone(),
-            crate::Control::End {
-                close_position: false,
-            } => {
-                self.ended_at = Some(now);
-                self.pause = None;
+            crate::Control::End { close_position } => {
+                self.ending = Some(crate::engine::Ending::new(
+                    None,
+                    *close_position,
+                    self.cursor,
+                ));
                 self.hurry_withdrawals();
-                return;
+                "ending".into()
             }
-            crate::Control::End {
-                close_position: true,
-            } => "ending with a position close is not supported yet".into(),
         };
         self.add_pause(self.cursor, now, PauseReason::StrategyRequested, reason);
     }
@@ -715,12 +733,14 @@ impl Ledger {
                     holding: Holding::default(),
                     price: None,
                     price_at: 0,
+                    size_decimals: Some(info.size_decimals),
                     position_as_of: 0,
                     max_leverage: None,
                     leverage: None,
                     pending_leverage: None,
                 });
             market.max_leverage = info.max_leverage;
+            market.size_decimals = Some(info.size_decimals);
             if let Some(price) = info.mark_price
                 && time >= market.price_at
             {
@@ -980,7 +1000,8 @@ impl Ledger {
     }
 
     /// Picks the orders the engine has to cancel by itself: strays, and if
-    /// `opening` is set, those that would open something. Each comes with the
+    /// `opening` is set, those that would open something. Ending withdraws
+    /// every resting order except a protective stop. Each comes with the
     /// number of the attempt.
     pub(crate) fn withdraw_orders(&mut self, now: Timestamp, opening: bool) -> Vec<(Write, u32)> {
         self.orders
@@ -989,7 +1010,9 @@ impl Ledger {
                 matches!(order.stage, Stage::Placed | Stage::Triggered)
                     && rests(&order.terms)
                     && !order.is_over()
-                    && (order.stray || opening && !order.terms.reduce_only)
+                    && (order.stray
+                        || opening && !order.terms.reduce_only
+                        || self.ending.is_some() && !order.protects())
                     && !order.withdrawing
                     && order.retry_at <= now
             })

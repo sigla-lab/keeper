@@ -490,10 +490,14 @@ impl Stage {
     }
 
     fn with(script: &str, change: impl FnOnce(&mut Envelope)) -> Self {
+        Self::with_store(script, Store::in_memory().unwrap(), change)
+    }
+
+    fn with_store(script: &str, store: Store, change: impl FnOnce(&mut Envelope)) -> Self {
         let (strategy, params) = puppet(script);
         let mut envelope = envelope(&strategy, &params);
         change(&mut envelope);
-        let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+        let mut engine = Engine::open(store).unwrap();
         engine
             .start(
                 Origin::Phone,
@@ -1635,6 +1639,511 @@ fn approved(id: u8, engine: &Engine, what: Loosening) -> Approved {
         engagement: engine.kill_switch().map(|state| state.engagement),
         what,
     }
+}
+
+#[test]
+fn both_end_commands_release_dca_without_signalling_an_intent_to_the_strategy() {
+    for close in [false, true] {
+        let files = tempfile::tempdir().unwrap();
+        let mut engine = paired(&files.path().join("store"));
+        let start = approved(1, &engine, signed_start());
+        assert_eq!(
+            engine.loosen(START, &start, circumstances()).unwrap().0,
+            STORED
+        );
+        let mut sim = Simulation::new(
+            engine,
+            SimulatedVenue::new(markets(), Fees::default()),
+            START,
+        );
+        sim.input("dca", flat(0, "87500")).unwrap();
+        let now = sim.now();
+        let before = sim.venue.position("BTC");
+        assert_eq!(before, number("0.00028"));
+        let command = if close {
+            let close = approved(
+                2,
+                &sim.engine,
+                Loosening::Close {
+                    deployment: "dca".into(),
+                    envelope: dca_envelope(),
+                },
+            );
+            sim.engine
+                .loosen(now, &close, Circumstances::default())
+                .unwrap()
+                .0
+        } else {
+            sim.engine
+                .obey(
+                    now,
+                    &Command {
+                        id: [2; 16],
+                        what: Tightening::End("dca".into()),
+                    },
+                )
+                .unwrap()
+        };
+        assert!(matches!(
+            command,
+            Verdict::End {
+                repeated: false,
+                ..
+            }
+        ));
+        sim.exchange().unwrap();
+        let deployment = sim.engine.deployment("dca").unwrap();
+        assert_eq!(deployment.status(), Status::Ended);
+        let receipt = sim.engine.ledger("dca").unwrap().end_receipt().unwrap();
+        assert_eq!(receipt.remaining.as_deref(), Some(&[][..]));
+        assert_eq!(receipt.error, None);
+        assert_eq!(
+            sim.venue.position("BTC"),
+            if close { Decimal::ZERO } else { before }
+        );
+        let orders = sim.venue.arrived();
+        assert_eq!(orders.len(), 1 + usize::from(close));
+        if close {
+            let order = &orders[1].1;
+            assert_eq!(order.size, before);
+            assert_eq!(order.side, keeper_events::Side::Sell);
+            assert!(order.reduce_only);
+            assert!(matches!(&order.kind, keeper_events::OrderKind::Limit(limit)
+                if limit.time_in_force == keeper_events::TimeInForce::Ioc));
+        }
+        deployment.verify(sim.engine.store()).unwrap();
+        let resume = sim.engine.resume("dca", now, markets(), vec![], false);
+        assert!(matches!(
+            resume,
+            Err(Error::NotAllowed(Refusal::WrongState))
+        ));
+        sim.engine
+            .start(
+                Origin::Phone,
+                "new",
+                now,
+                DCA.clone(),
+                dca_envelope(),
+                DCA_PARAMS,
+                markets(),
+                vec![],
+            )
+            .unwrap();
+    }
+}
+
+fn signed_close(stage: &Stage, id: u8) -> Approved {
+    let engine = stage.engine_ref();
+    approved(
+        id,
+        engine,
+        Loosening::Close {
+            deployment: "test".into(),
+            envelope: engine.envelope("test").unwrap().clone(),
+        },
+    )
+}
+
+fn end_stage(script: &str) -> Stage {
+    let mut stage = Stage::new(script);
+    pair_phone(&mut stage);
+    stage.flat("90000");
+    stage.flat("90000");
+    stage
+}
+
+fn pair_phone(stage: &mut Stage) {
+    let phone = crate::Phone {
+        channel_key: PHONE,
+        command_key: [2; 65],
+        claims_sha256: [3; 32],
+        receipt: vec![],
+    };
+    stage.engine().store_for_tests().pair(1, &phone, 1).unwrap();
+}
+
+#[test]
+fn ending_blocks_queued_strategy_orders_even_if_reduce_only() {
+    let mut stage = end_stage(&format!(
+        "{HOLD}
+        candle-3 place late sell 0.001 89000 ioc reduce-only"
+    ));
+    let Input::Event { time, payload } = flat(2, "90000") else {
+        unreachable!()
+    };
+    stage.engine().handle("test", time, payload).unwrap();
+    let command = Command {
+        id: [1; 16],
+        what: Tightening::End("test".into()),
+    };
+    stage.engine().obey(time, &command).unwrap();
+    assert!(stage.engine().next_request(time).unwrap().is_none());
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+}
+
+#[test]
+fn a_removed_phone_cannot_close_a_position() {
+    let mut stage = end_stage(HOLD);
+    let close = signed_close(&stage, 1);
+    let now = stage.now();
+    assert_eq!(stage.engine().examine(now, &close).unwrap(), None);
+    stage
+        .engine()
+        .store_for_tests()
+        .remove_device(now, &PHONE)
+        .unwrap();
+    let verdict = stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap()
+        .0;
+    assert_eq!(verdict, Verdict::Refused(Refusal::PhoneNotPinned));
+    assert!(
+        stage
+            .engine_ref()
+            .ledger("test")
+            .unwrap()
+            .end_receipt()
+            .is_none()
+    );
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+}
+
+const PROTECTED: &str = "start leverage l 1
+    candle-1 place entry buy 0.001 91000 ioc stop guard 80000
+    candle-2 place opening buy 0.001 70000 gtc
+    candle-2 place profit sell 0.001 99000 gtc reduce-only";
+
+#[test]
+fn ending_keeps_only_the_stop_in_the_receipt_and_at_the_venue() {
+    let mut stage = end_stage(PROTECTED);
+    assert_eq!(stage.book().len(), 3);
+    let now = stage.now();
+    let command = Command {
+        id: [1; 16],
+        what: Tightening::End("test".into()),
+    };
+    stage.engine().obey(now, &command).unwrap();
+    stage.simulation.exchange().unwrap();
+    let mut stage = stage.restart();
+    assert_eq!(stage.book(), ["guard"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    let Verdict::End {
+        receipt,
+        repeated: true,
+    } = stage.engine().obey(now, &command).unwrap()
+    else {
+        panic!("lost the receipt")
+    };
+    let orders = receipt.remaining.unwrap();
+    let mut actual = stage.simulation.venue.open_orders();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(&orders[0].terms, actual.next().unwrap());
+    let cloid = stage
+        .engine_ref()
+        .tag("test")
+        .unwrap()
+        .cloid("test", "guard", 1);
+    assert_eq!(orders[0].cloid, cloid);
+    assert_eq!(
+        stage.engine_ref().deployment("test").unwrap().status(),
+        Status::Ended
+    );
+}
+
+#[test]
+fn a_partial_close_keeps_the_stop_until_a_fresh_command_flattens() {
+    let mut stage = end_stage(PROTECTED);
+    let close = signed_close(&stage, 1);
+    let now = stage.now();
+    stage.simulation.venue.limit_next_fill_to(number("0.0004"));
+    stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap();
+    stage.simulation.exchange().unwrap();
+    let mut stage = stage.restart();
+    let end = stage
+        .engine_ref()
+        .ledger("test")
+        .unwrap()
+        .end_receipt()
+        .unwrap()
+        .clone();
+    assert_eq!(end.error.as_deref(), Some("position-remains"));
+    assert_eq!(
+        stage.engine_ref().deployment("test").unwrap().status(),
+        Status::Paused
+    );
+    assert_eq!(stage.book(), ["guard"]);
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.0006"));
+    assert_eq!(stage.simulation.venue.arrived().len(), 4);
+    let retry = signed_close(&stage, 2);
+    stage
+        .engine()
+        .loosen(now, &retry, Circumstances::default())
+        .unwrap();
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.book(), Vec::<String>::new());
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    assert_eq!(
+        stage.engine_ref().deployment("test").unwrap().status(),
+        Status::Ended
+    );
+    let orders = stage.simulation.venue.arrived();
+    assert_eq!(orders.len(), 5);
+    assert_ne!(orders[3].0, orders[4].0);
+    assert_eq!(orders[4].1.size, number("0.0006"));
+    let repeat = stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap()
+        .0;
+    assert_eq!(
+        repeat,
+        Verdict::End {
+            receipt: end,
+            repeated: true
+        }
+    );
+}
+
+#[test]
+fn closing_after_an_upgrade_uses_the_deployments_price_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keeper.db");
+    let script = "start leverage l 1
+        candle-1 place hold buy 0.02 1000 ioc";
+    let mut stage = Stage::with_store(script, Store::open(&path).unwrap(), |_| {});
+    pair_phone(&mut stage);
+    stage.flat("998.5");
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.02"));
+
+    // Before the engine could close a position, the precision lived only in Start.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE ledgers SET ledger = json_remove(ledger, '$.markets.BTC.size_decimals')",
+            [],
+        )
+        .unwrap();
+    let mut stage = stage.restart();
+    let close = signed_close(&stage, 1);
+    let now = stage.now();
+    stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap();
+    stage.simulation.exchange().unwrap();
+    let order = &stage.simulation.venue.arrived().last().unwrap().1;
+    let keeper_events::OrderKind::Limit(limit) = &order.kind else {
+        unreachable!()
+    };
+    assert_eq!(limit.price, number("948.5"));
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+}
+
+#[test]
+fn ending_survives_a_crash_after_cancellation_or_the_close_order() {
+    for sent in [2, 3] {
+        let mut stage = end_stage(PROTECTED);
+        let now = stage.now();
+        let close = signed_close(&stage, 1);
+        stage
+            .engine()
+            .loosen(now, &close, Circumstances::default())
+            .unwrap();
+        stage.simulation.kill = Some((sent - 1, Moment::BeforeTheAnswer));
+        assert!(stage.simulation.exchange().is_err());
+        let mut stage = stage.restart();
+        stage.simulation.run_until(now).unwrap();
+        assert_eq!(
+            stage.engine_ref().deployment("test").unwrap().status(),
+            Status::Ended
+        );
+        assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+        assert!(stage.book().is_empty());
+        assert_eq!(stage.simulation.venue.arrived().len(), 4);
+        let sent = stage.simulation.venue.sent();
+        assert_eq!(sent.len(), sent.iter().collect::<BTreeSet<_>>().len());
+    }
+}
+
+#[test]
+fn a_strategy_close_uses_the_same_settlement_and_ignores_a_broken_stop_handler() {
+    let mut stage = end_stage(&format!(
+        "{HOLD}
+        candle-2 end-close
+        stop fail"
+    ));
+    assert_eq!(
+        stage.engine_ref().deployment("test").unwrap().status(),
+        Status::Ended
+    );
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    assert_eq!(stage.simulation.venue.arrived().len(), 2);
+    let receipt = stage
+        .engine_ref()
+        .ledger("test")
+        .unwrap()
+        .end_receipt()
+        .unwrap();
+    assert_eq!(receipt.command, None);
+    assert!(receipt.close && receipt.error.is_none());
+    stage.simulation.exchange().unwrap();
+    assert_eq!(stage.simulation.venue.arrived().len(), 2);
+}
+
+#[test]
+fn a_cancel_ack_is_not_a_close_and_a_late_fill_counts() {
+    let mut stage = end_stage(&format!(
+        "{HOLD}
+        candle-2 place opening buy 0.001 70000 gtc"
+    ));
+    let now = stage.now();
+    let close = signed_close(&stage, 1);
+    stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap();
+    stage.engine().poll(now).unwrap();
+    let cancel = stage.engine().next_request(now).unwrap().unwrap();
+    assert!(matches!(cancel.write, Write::Cancel { .. }));
+    stage
+        .engine()
+        .answered(now, cancel.id, Answer::Accepted)
+        .unwrap();
+    assert!(stage.engine().end_checks().unwrap().is_empty());
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+    let key = "opening".parse().unwrap();
+    let update = keeper_events::OrderUpdate {
+        order: key,
+        market: "BTC".into(),
+        status: keeper_events::OrderStatus::Canceled,
+        remaining_size: number("0.0005"),
+        detail: "canceled".into(),
+        time: now,
+    };
+    stage
+        .engine()
+        .handle("test", now, EventPayload::OrderUpdate(update))
+        .unwrap();
+    assert!(stage.engine().end_checks().unwrap().is_empty());
+    let fill = keeper_events::Fill {
+        order: "opening".parse().unwrap(),
+        market: "BTC".into(),
+        side: keeper_events::Side::Buy,
+        size: number("0.0005"),
+        price: number("70000"),
+        fee_token: "USDC".into(),
+        fee: Decimal::ZERO,
+        closed_pnl: Decimal::ZERO,
+        liquidity: keeper_events::Liquidity::Maker,
+        trade_id: 999,
+        time: now,
+    };
+    stage
+        .engine()
+        .handle("test", now, EventPayload::Fill(fill))
+        .unwrap();
+    let check = stage.engine().end_checks().unwrap().pop().unwrap();
+    let stale = [("BTC".to_owned(), number("0.001"))].into();
+    stage
+        .engine()
+        .confirm_end(now, &check, &stale, &Default::default())
+        .unwrap();
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+    let actual = [("BTC".to_owned(), number("0.0015"))].into();
+    stage
+        .engine()
+        .confirm_end(now, &check, &actual, &Default::default())
+        .unwrap();
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    let Write::Place(close) = request.write else {
+        unreachable!()
+    };
+    assert_eq!(close.size, number("0.0015"));
+}
+
+#[test]
+fn a_fresh_close_needs_two_matching_reads_after_a_position_mismatch() {
+    let mut stage = end_stage(HOLD);
+    let now = stage.now();
+    let read = |stage: &mut Stage, size: &str| {
+        let check = stage.engine().end_checks().unwrap().pop().unwrap();
+        let positions = [("BTC".to_owned(), number(size))].into();
+        stage
+            .engine()
+            .confirm_end(now, &check, &positions, &Default::default())
+            .unwrap();
+        check
+    };
+    let _ = stage
+        .engine()
+        .pause("test", now, PauseReason::PositionMismatch, "changed")
+        .unwrap();
+    for id in [1, 2] {
+        let close = signed_close(&stage, id);
+        stage
+            .engine()
+            .loosen(now, &close, Circumstances::default())
+            .unwrap();
+        stage.engine().poll(now).unwrap();
+        read(&mut stage, "0.002");
+        assert!(stage.engine().next_request(now).unwrap().is_none());
+        if id == 1 {
+            let ledger = stage.engine_ref().ledger("test").unwrap();
+            assert_eq!(
+                ledger.end_receipt().unwrap().error.as_deref(),
+                Some("position-mismatch")
+            );
+        }
+    }
+    read(&mut stage, "0.003");
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+    stage = stage.restart();
+    stage.engine().poll(now).unwrap();
+    let check = read(&mut stage, "0.003");
+    // Replaying the same read cannot confirm the new size.
+    let changed = [("BTC".to_owned(), number("0.003"))].into();
+    stage
+        .engine()
+        .confirm_end(now, &check, &changed, &Default::default())
+        .unwrap();
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+    read(&mut stage, "0.003");
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    let Write::Place(order) = request.write else {
+        panic!("expected a close")
+    };
+    assert_eq!(order.size, number("0.003"));
+    assert_eq!(order.side, keeper_events::Side::Sell);
+    assert!(order.reduce_only);
+    assert!(stage.engine().next_request(now).unwrap().is_none());
+}
+
+#[test]
+fn a_close_that_never_arrived_is_not_sent_again() {
+    let mut stage = end_stage(HOLD);
+    let close = signed_close(&stage, 1);
+    let now = stage.now();
+    stage.simulation.venue.inject([Some(Fault::RequestLost)]);
+    stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap();
+    stage.simulation.exchange().unwrap();
+    let mut stage = stage.restart();
+    stage.simulation.run_until(now).unwrap();
+    let receipt = stage
+        .engine_ref()
+        .ledger("test")
+        .unwrap()
+        .end_receipt()
+        .unwrap();
+    assert_eq!(receipt.error.as_deref(), Some("position-remains"));
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.001"));
+    assert_eq!(stage.simulation.venue.arrived().len(), 1);
 }
 
 fn signed_start() -> Loosening {

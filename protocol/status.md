@@ -86,3 +86,10 @@ not offer to resume it. A missing declaration means true for older packages.
   device must not pass it on as proof.
 - What a user is about to sign is never taken from the status but from the command itself;
   see [`commands.md`](commands.md#what-the-phone-shows).
+
+## End requests
+
+`DeploymentStatus.end` is the latest receipt described in [Commands](commands.md#ending-a-deployment).
+While settlement is pending or the close failed, the deployment is paused.
+After success it is ended. The receipt describes the orders at settlement.
+A later report about a retained stop can still change the ledger summary.

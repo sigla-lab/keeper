@@ -75,8 +75,8 @@ pub(crate) fn refuse(code: &str, message: impl Into<String>) -> Rejection {
 ///   [`Engine`](crate::Engine) does that, also for those that were not loaded at the
 ///   time.
 /// - *May a deployment be resumed after it reached its drawdown limit?* That is
-///   [`Standing::may_resume`]. Closing its positions as well would be new: the
-///   engine never places an order by itself.
+///   [`Standing::may_resume`]. The only order the engine places on its own is
+///   a reduce-only IOC requested by an explicit close.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Standing {
     pub kill_switch: bool,

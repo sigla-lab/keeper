@@ -154,6 +154,35 @@ fn rejection(answer: Answer) -> CommandRejected {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_browser_can_end_and_recover_the_settled_receipt() {
+    use keeper_protocol::sigla::keeper::command::v1::EndDeployment;
+    let stage = Stage::new().await;
+    let session = stage.connect(BROWSER).await;
+    let end = request(Requested::EndDeployment(EndDeployment {
+        command_id: vec![1; 16],
+        deployment_id: hex::decode(ID).unwrap(),
+    }))
+    .encode_to_vec();
+    let answer = send(&session, end.clone()).await;
+    assert_durable(&answer);
+    let Answer::Accepted(accepted) = answer else {
+        unreachable!()
+    };
+    let pending = accepted.end.unwrap();
+    assert!(pending.remaining.is_none());
+    let deployment = stage.status().deployments.remove(0);
+    assert_eq!(deployment.state(), DeploymentState::Ended);
+    let receipt = deployment.end.unwrap();
+    assert_eq!(receipt.command_id, [1; 16]);
+    assert!(!receipt.close_position);
+    assert!(receipt.remaining.as_ref().unwrap().orders.is_empty());
+    let repeated = rejection(send(&session, end).await);
+    assert_eq!(repeated.reason(), Reason::DuplicateCommandId);
+    let earlier = repeated.earlier_result.unwrap();
+    assert_eq!(earlier.end.as_deref(), Some(&receipt));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pinned_device_stops_a_deployment() {
     for (device, command) in [(PHONE, pause(1, ID)), (BROWSER, engage(1))] {
         let stage = Stage::new().await;

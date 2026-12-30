@@ -41,6 +41,8 @@ fn generated_code_is_up_to_date() {
         .include_file("mod.rs")
         // The deployment carries an envelope, a view and the reasons for a pause.
         .boxed(".sigla.keeper.status.v1.StatusChange.change.deployment")
+        // Keep CommandRejected small when there is no earlier end receipt.
+        .boxed(".sigla.keeper.command.v1.EarlierResult.end")
         // Hold a secret; src/lib.rs implements `Debug` without it.
         .skip_debug([
             ".sigla.keeper.local.v1.InviteOpened",

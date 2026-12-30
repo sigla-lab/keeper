@@ -12,6 +12,8 @@ examples in [`vectors/command.json`](vectors/command.json).
 | `StartDeployment` | Starts a strategy with real orders, inside an envelope | yes | the phone |
 | `ResumeDeployment` | Ends one pause of a deployment | yes | the phone |
 | `ReleaseKillSwitch` | Ends one engagement of the kill switch. The deployments stay paused | yes | the phone |
+| `EndDeployment` | Ends the deployment, keeping positions and stop losses | no | any pinned device, Keeper's own command line |
+| `CloseDeployment` | Ends the deployment and closes its positions | yes | the phone |
 | `PauseDeployment` | Cancels the deployment's unfilled opening orders and opens nothing more. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
 | `EngageKillSwitch` | Pauses every deployment, and lets nothing start or resume until it is released. Positions and the orders that protect them stay | no | any pinned device, Keeper's own command line |
 
@@ -37,11 +39,62 @@ examples in [`vectors/command.json`](vectors/command.json).
 - **A paused strategy gets no market data**, and timers that go off are reported to it as
   missed. So while the switch is engaged, the orders that protect a position stay, but the
   strategy places no new ones.
-- **Both cancel what would open something.** That is every unfilled order of Keeper's
+- **Pause and kill switch cancel what would open something.** That is every unfilled order of Keeper's
   own that is not reduce-only. Orders the user has placed by hand are not touched. An
   order that was on its way at that moment is cancelled as soon as Hyperliquid has it,
   but one that fills at once has filled. Cancelling takes Hyperliquid's answer, so the
   command is accepted before that is done; the status shows what is still open.
+
+## Ending a deployment
+
+Both commands stop the strategy permanently. Keeper withdraws the deployment's
+opening orders and reduce-only limits. It leaves protective stop losses in place.
+Only its own orders are affected. A request on its way may still fill. A
+cancellation answer alone is no proof that nothing filled.
+
+- **End** keeps the resulting positions. The user takes over the positions and
+  the stop losses. An offline `keeperd end` records the request. Cancellation
+  and confirmation wait for the daemon to run again.
+  If the user traded by hand, Keeper can still finish End once it confirms
+  the remaining orders. The ledger records the deployment's own fills.
+- **Close** also asks Keeper to close the resulting positions. It may be signed
+  while the kill switch is engaged, naming that engagement. The switch stays
+  engaged. Keeper waits for outstanding writes, terminal order updates, fills
+  and a fresh account and open-order read before it sizes an opposite-side
+  reduce-only IOC in each market with a position. The price limit is within 5%
+  of the latest price Keeper knows, rounded down to a valid tick. If the position
+  goes to zero, Hyperliquid cancels its stops. Keeper checks the account again.
+  If the position is already flat, Keeper waits for the stops to clear and ends
+  without a trade. If a nonzero position still differs from the ledger after
+  reconciliation, Keeper reports `position-mismatch` without sizing an IOC
+  from the old position.
+  A fresh signed Close after that failure authorizes one attempt against the
+  actual positions. Keeper requires two matching account reads after all
+  outstanding writes and fills settle. A restart requires both reads again.
+  The ledger keeps its original history.
+- **One attempt per command.** Keeper records each close order before sending
+  it. After a restart it looks up an uncertain write. A partial or refused close
+  leaves the deployment paused, with protection for the remaining position.
+  A new signed command with a new id is needed to try again. The user may also
+  end it and keep the rest.
+- **The receipt** in `CommandAccepted.end` says which attempt is in force.
+  While `remaining` is absent, the request is pending. The phone shows that
+  Keeper is waiting and follows `DeploymentStatus.end`. Once `remaining` is
+  present, it lists the deployment's orders at settlement, including an empty
+  list if none remain. Show the market, side, size, stop and limit prices where
+  applicable, and the client order id. A position-level stop covers the position
+  at trigger time. A nonempty `error` such as `position-remains` means the close
+  failed. Show the remaining position from the ledger, the orders and the error.
+  For `position-mismatch`, show the ledger position as unconfirmed and direct
+  the user to check Hyperliquid.
+  An accepted command alone is insufficient to report success.
+- **Repeats** return the latest receipt of the original attempt in
+  `earlier_result.end`. Once settled it stays as it was then, even if the user
+  tries again or a stop fills later. A strategy that ends itself uses the same
+  settlement rules, with an empty command id.
+- **An ended deployment** cannot be resumed. Its markets are available for a new
+  deployment, subject to the usual account checks. A retained position or stop
+  can still prevent a start.
 
 ## What the phone shows
 
@@ -114,11 +167,20 @@ applies. The parameters are not in the payload. Say that they are unchanged, whi
 Sentence: the kill switch is taken back. Every deployment stays paused until it is
 resumed. There is nothing else to show.
 
-### `PauseDeployment` and `EngageKillSwitch`
+### `CloseDeployment`
+
+Sentence: stop this deployment and place real orders to close its positions.
+Show the strategy and every market from the envelope as for a resume. Say that
+orders may fill before cancellation, that the closing orders may fill only in
+part, and that stop losses stay for any position that remains.
+
+### `EndDeployment`, `PauseDeployment` and `EngageKillSwitch`
 
 Not signed, so no native screen is needed and the app may send them with one tap. If
 it asks first, it shows
 
+- for an end: the strategy and markets from the status, that the strategy ends
+  for good, and that the positions and stop losses stay;
 - for a pause: the strategy and markets of the deployment, from the status, and that
   positions stay open;
 - for the kill switch: that it pauses every deployment, that opening orders are
@@ -175,7 +237,7 @@ Step 7, again in order:
 | | No other deployment, position or order is in these markets | `MARKET_IN_USE` |
 | | The account can trade | `NOT_READY` |
 | Resume | The deployment exists | `UNKNOWN_DEPLOYMENT` |
-| | It is paused | `WRONG_STATE` |
+| | It is paused and has no request to end | `WRONG_STATE` |
 | | `pause_id` is the current one | `SUPERSEDED` |
 | | The envelope is the deployment's own | `ENVELOPE_MISMATCH` |
 | | It never reached its drawdown limit | `DRAWDOWN_LIMIT` |
@@ -184,6 +246,10 @@ Step 7, again in order:
 | Release | The kill switch is engaged | `WRONG_STATE` |
 | | `engagement_id` is the current one | `SUPERSEDED` |
 | Pause | The deployment has not ended | `WRONG_STATE` |
+| Close | `engagement_id` is the current one, or both are empty | `SUPERSEDED` |
+| End, close | The deployment exists | `UNKNOWN_DEPLOYMENT` |
+| Close | The envelope is the deployment's own | `ENVELOPE_MISMATCH` |
+| End, close | The deployment has neither ended nor an attempt in progress | `WRONG_STATE` |
 
 A device without a command key, such as a browser, always fails check 2.
 
@@ -197,10 +263,12 @@ A device without a command key, such as a browser, always fails check 2.
   Hyperliquid did not answer, the answer is `TEMPORARY_FAILURE` and the command is over
   until the phone sends the same bytes again. Signed commands are decided one after the
   other, in the order they arrive.
-- **Tightening never waits.** Pause and kill switch take effect in memory first and are
+- **Tightening never waits for Hyperliquid.** Pause and kill switch take effect in memory first and are
   stored afterwards, ahead of everything else. They do not wait for a start or resume
   that is still being checked. If storing fails, they stay in effect, and the answer has
   `durable` false.
+- **End** records the request with the command id before acknowledging it.
+  A failed write gives `TEMPORARY_FAILURE`. Only a pause can bar an unknown id.
 - **A pause may overtake its start**, since each command has its own stream. A pause
   for an unknown deployment is accepted and blocks that id for good.
 

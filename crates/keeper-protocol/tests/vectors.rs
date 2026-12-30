@@ -78,6 +78,7 @@ fn reencode(message_type: &str, bytes: &[u8]) -> Vec<u8> {
         "command.v1.StartDeployment" => through::<command::StartDeployment>(bytes),
         "command.v1.ResumeDeployment" => through::<command::ResumeDeployment>(bytes),
         "command.v1.ReleaseKillSwitch" => through::<command::ReleaseKillSwitch>(bytes),
+        "command.v1.CloseDeployment" => through::<command::CloseDeployment>(bytes),
         "command.v1.CommandRequest" => through::<command::CommandRequest>(bytes),
         "command.v1.CommandResponse" => through::<command::CommandResponse>(bytes),
         "identity.v1.AgentAttestation" => through::<identity::AgentAttestation>(bytes),
@@ -179,6 +180,7 @@ fn check_signatures(area: &str) {
             "StartDeployment" => context::START_DEPLOYMENT,
             "ResumeDeployment" => context::RESUME_DEPLOYMENT,
             "ReleaseKillSwitch" => context::RELEASE_KILL_SWITCH,
+            "CloseDeployment" => context::CLOSE_DEPLOYMENT,
             other => panic!("{other} is not a signed payload"),
         };
         assert_eq!(vector.context, expected_context, "{name}");
@@ -370,7 +372,12 @@ fn command_values() {
                 bytes("release-kill-switch"),
                 c,
             ),
-            Command::PauseDeployment(_) | Command::EngageKillSwitch(_) => continue,
+            Command::CloseDeployment(c) => {
+                (context::CLOSE_DEPLOYMENT, bytes("close-deployment"), c)
+            }
+            Command::PauseDeployment(_)
+            | Command::EngageKillSwitch(_)
+            | Command::EndDeployment(_) => continue,
         };
         assert_eq!(command.payload, payload, "{}", vector.name);
         assert!(
@@ -383,5 +390,5 @@ fn command_values() {
         );
         signed += 1;
     }
-    assert_eq!(signed, 3);
+    assert_eq!(signed, 4);
 }

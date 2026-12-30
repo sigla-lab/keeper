@@ -137,6 +137,8 @@ message DeploymentStatus {
   optional bool resume_after_position_change = 10;
   // The strategy's explanation while STRATEGY_REQUESTED is among the causes.
   optional string strategy_pause_reason = 11;
+  // The latest request to end, including its settled receipt when available.
+  sigla.keeper.command.v1.EndReceipt end = 12;
 }
 
 enum DeploymentState {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use keeper_events::{MarketInfo, Position, Timestamp};
 
-use super::{By, Durability, Engine, Error, Origin, Refusal, Step, Verdict};
+use super::{By, Engine, Error, Origin, Refusal, Step, Verdict};
 use crate::envelope::{Envelope, StrategyVersion};
 use crate::host::Strategy;
 use crate::ledger::StopId;
@@ -46,6 +46,11 @@ pub enum Loosening {
         /// The pause that this ends.
         pause: StopId,
         accept_changed_positions: bool,
+    },
+    /// End the deployment and close its positions.
+    Close {
+        deployment: String,
+        envelope: Envelope,
     },
     /// Ends [`Approved::engagement`].
     ReleaseKillSwitch,
@@ -89,7 +94,10 @@ impl Engine {
         command: &Approved,
     ) -> Result<Option<Verdict>, Error> {
         if let Some(earlier) = self.store.command(&command.id)? {
-            return Ok(Some(Verdict::Repeated(earlier)));
+            return Ok(Some(match earlier {
+                Ok(()) => self.verdict(&command.id, true),
+                Err(refusal) => Verdict::Repeated(Err(refusal)),
+            }));
         }
         match self.check(now, command) {
             Ok(()) => Ok(None),
@@ -104,7 +112,7 @@ impl Engine {
     /// Carries out a command, unless that was done before. All checks are made once
     /// more, because time has passed since [`Engine::examine`].
     ///
-    /// `circumstances` do not matter for a release. After an error nothing has changed,
+    /// `circumstances` do not matter for a release or a close. After an error nothing has changed,
     /// and the same command may be given again.
     pub fn loosen(
         &mut self,
@@ -112,20 +120,19 @@ impl Engine {
         command: &Approved,
         circumstances: Circumstances,
     ) -> Result<(Verdict, Vec<Step>), Error> {
-        const ACCEPTED: Verdict = Verdict::Accepted(Durability::Stored);
         if let Some(verdict) = self.examine(now, command)? {
             return Ok((verdict, Vec::new()));
         }
         let obstacle = circumstances.obstacle;
         let error = match self.carry_out(now, command, circumstances) {
-            Ok(steps) => return Ok((ACCEPTED, steps)),
+            Ok(steps) => return Ok((self.verdict(&command.id, false), steps)),
             Err(error) => error,
         };
         // What went wrong may have done so after it was written down. Then it is in
         // force, and the next poll goes on from there.
         if self.store.command(&command.id)? == Some(Ok(())) {
             self.catch_up(command)?;
-            return Ok((ACCEPTED, Vec::new()));
+            return Ok((self.verdict(&command.id, false), Vec::new()));
         }
         let refusal = match error {
             Error::NotAllowed(refusal) => refusal,
@@ -148,7 +155,9 @@ impl Engine {
             return Err(Refusal::Expired.into());
         }
         let is_release = command.what == Loosening::ReleaseKillSwitch;
-        if self.is_kill_switch_engaged() != is_release {
+        if !matches!(command.what, Loosening::Close { .. })
+            && self.is_kill_switch_engaged() != is_release
+        {
             let refusal = if is_release {
                 Refusal::WrongState
             } else {
@@ -161,6 +170,19 @@ impl Engine {
         }
         match &command.what {
             Loosening::ReleaseKillSwitch => Ok(()),
+            Loosening::Close {
+                deployment,
+                envelope,
+            } => {
+                let account = self
+                    .accounts
+                    .get(deployment)
+                    .ok_or(Refusal::UnknownDeployment)?;
+                if !account.envelope.is_same(envelope) {
+                    return Err(Refusal::EnvelopeMismatch.into());
+                }
+                account.check_end()
+            }
             Loosening::Start {
                 deployment,
                 envelope,
@@ -178,6 +200,9 @@ impl Engine {
             } => {
                 let account = self.accounts.get(deployment);
                 let account = account.ok_or(Refusal::UnknownDeployment)?;
+                if account.ledger.ending.is_some() {
+                    return Err(Refusal::WrongState.into());
+                }
                 let current = account.ledger.pause();
                 let current = current.filter(|_| account.deployment.status() != Status::Ended);
                 let current = current.ok_or(Refusal::WrongState)?;
@@ -214,6 +239,10 @@ impl Engine {
             device: &command.device,
         };
         match &command.what {
+            Loosening::Close { deployment, .. } => {
+                self.request_end(deployment, now, command.id, Some(mandate))?;
+                Ok(Vec::new())
+            }
             Loosening::ReleaseKillSwitch => {
                 self.release(Some(mandate), now)?;
                 Ok(Vec::new())
@@ -267,6 +296,7 @@ impl Engine {
             }
             // It reads the log again by itself.
             Loosening::Resume { .. } => {}
+            Loosening::Close { deployment, .. } => self.refresh(deployment)?,
         }
         Ok(())
     }

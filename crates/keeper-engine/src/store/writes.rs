@@ -1,6 +1,6 @@
 //! The part of the store that belongs to the ledger.
 
-use keeper_events::{Event, IntentKey, Rejection, Timer, Timestamp};
+use keeper_events::{Event, EventPayload, IntentKey, Rejection, Timer, Timestamp};
 use keeper_hyperliquid::Cloid;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
@@ -193,7 +193,29 @@ impl Store {
             })
             .optional()?;
         row.map(|(number, envelope, ledger)| {
-            Ok((Tag { number }, from_json(&envelope)?, from_json(&ledger)?))
+            let mut ledger: Ledger = from_json(&ledger)?;
+            if ledger
+                .markets
+                .values()
+                .any(|market| market.size_decimals.is_none())
+            {
+                // Read only the market specifications. The positions in Start
+                // predate any fills recorded in the ledger.
+                let payload: String = self.connection.query_row(
+                    "SELECT payload FROM events WHERE deployment = ?1 AND seq = ?2",
+                    params![id, to_sql(ledger.started)?],
+                    |row| row.get(0),
+                )?;
+                let EventPayload::Start(start) = from_json(&payload)? else {
+                    return Err(corrupt(&"expected the latest start"));
+                };
+                for info in start.markets {
+                    if let Some(market) = ledger.markets.get_mut(&info.market) {
+                        market.size_decimals.get_or_insert(info.size_decimals);
+                    }
+                }
+            }
+            Ok((Tag { number }, from_json(&envelope)?, ledger))
         })
         .transpose()
     }
@@ -217,6 +239,31 @@ impl Store {
             .collect()
     }
 
+    /// The phone must still be pinned at the instant the close takes effect.
+    pub(crate) fn request_end(
+        &mut self,
+        id: &str,
+        time: Timestamp,
+        ledger: &Ledger,
+        command: CommandId,
+        mandate: Option<Mandate>,
+    ) -> Result<Result<(), Refusal>> {
+        let ledger = to_json(ledger)?;
+        self.commit(time, true, |transaction| {
+            if let Some(phone) = mandate
+                && !phone.is_by_a_phone(transaction)?
+            {
+                return Ok(Err(Refusal::PhoneNotPinned));
+            }
+            transaction.execute(
+                "UPDATE ledgers SET ledger = ?2 WHERE deployment = ?1",
+                params![id, ledger],
+            )?;
+            accept(transaction, &command)?;
+            Ok(Ok(()))
+        })
+    }
+
     /// Stores a new version of a ledger. All of it, or nothing.
     pub(crate) fn advance(
         &mut self,
@@ -225,6 +272,7 @@ impl Store {
         ledger: &Ledger,
         step: &Progress,
     ) -> Result<()> {
+        let ending = ledger.ending.is_some();
         let ledger = to_json(ledger)?;
         self.commit(time, step.sync, |transaction| {
             transaction
@@ -245,7 +293,7 @@ impl Store {
                         write.state.as_str(),
                         write.rejection.as_ref().map(to_json).transpose()?,
                         // Nobody waits for the outcome of the engine's own.
-                        write.key.is_none(),
+                        write.key.is_none() || ending,
                     ])?;
             }
             for (key, cloid, parent) in &step.attached {

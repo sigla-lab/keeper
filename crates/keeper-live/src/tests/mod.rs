@@ -1604,6 +1604,271 @@ impl Machine {
 }
 
 #[test]
+fn ending_releases_a_market_after_the_user_flattens_by_hand() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 100).await;
+        assert_eq!(tell(&mut program, &remote, pause(2)).await, STORED);
+        machine.venue.by_hand(|venue| {
+            assert!(venue.position > Decimal::ZERO);
+            venue.position = Decimal::ZERO;
+        });
+        let end = Command {
+            id: [3; 16],
+            what: Tightening::End("test".into()),
+        };
+        assert!(matches!(
+            tell(&mut program, &remote, end).await,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Ended
+        );
+        let receipt = program
+            .engine()
+            .ledger("test")
+            .unwrap()
+            .end_receipt()
+            .unwrap();
+        assert_eq!(receipt.remaining.as_deref(), Some(&[][..]));
+    });
+}
+
+#[test]
+fn closing_reports_a_persistent_position_mismatch_without_sending_a_trade() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 100).await;
+        let sent = machine.venue.0.borrow().sent.len();
+        machine.venue.by_hand(|venue| venue.position = Decimal::ONE);
+        let close = machine.approved(
+            2,
+            &program,
+            Loosening::Close {
+                deployment: "test".into(),
+                envelope: dca().envelope,
+            },
+        );
+        assert!(matches!(
+            tell(&mut program, &remote, close.clone()).await,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        assert_eq!(machine.venue.0.borrow().sent.len(), sent);
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Paused
+        );
+        assert!(pause_reasons(&program).contains(&PauseReason::PositionMismatch));
+        let Some(Verdict::End {
+            receipt,
+            repeated: true,
+        }) = tell(&mut program, &remote, close).await
+        else {
+            panic!("lost the close receipt");
+        };
+        assert_eq!(receipt.error.as_deref(), Some("position-mismatch"));
+        assert_eq!(receipt.remaining.as_deref(), Some(&[][..]));
+        let end = Command {
+            id: [3; 16],
+            what: Tightening::End("test".into()),
+        };
+        assert!(matches!(
+            tell(&mut program, &remote, end).await,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+    });
+}
+
+#[test]
+fn closing_an_already_flat_account_sends_no_order() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 100).await;
+        let sent = machine.venue.0.borrow().sent.len();
+        machine.venue.by_hand(|venue| {
+            assert!(venue.position > Decimal::ZERO);
+            venue.position = Decimal::ZERO;
+        });
+        let close = machine.approved(
+            2,
+            &program,
+            Loosening::Close {
+                deployment: "test".into(),
+                envelope: dca().envelope,
+            },
+        );
+        assert!(matches!(
+            tell(&mut program, &remote, close).await,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        assert_eq!(machine.venue.0.borrow().sent.len(), sent);
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Ended
+        );
+        let ledger = program.engine().ledger("test").unwrap();
+        let receipt = ledger.end_receipt().unwrap();
+        assert!(receipt.error.is_none());
+        assert_eq!(receipt.remaining.as_deref(), Some(&[][..]));
+    });
+}
+
+#[test]
+fn ending_recovers_a_missed_fill_even_when_the_user_changed_the_position() {
+    let new = puppet(RESTING);
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&new.strategy);
+        let (mut program, remote) = machine.boot_with_remote().await;
+        program.start(Origin::CommandLine, new).await.unwrap();
+        machine.run(&mut program, 10).await;
+        machine.venue.by_hand(|venue| {
+            venue.cancel_after_partial_fill();
+            venue.position += Decimal::ONE;
+        });
+        machine.run(&mut program, 30).await;
+        assert!(pause_reasons(&program).contains(&PauseReason::PositionMismatch));
+        let end = Command {
+            id: [1; 16],
+            what: Tightening::End("test".into()),
+        };
+        assert!(matches!(
+            tell(&mut program, &remote, end).await,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        let ledger = program.engine().ledger("test").unwrap();
+        assert_eq!(ledger.fills, 1);
+        assert_eq!(ledger.markets()["BTC"].holding.size, number("0.0004"));
+        assert!(ledger.awaiting_comparison().next().is_none());
+        assert_eq!(
+            ledger.end_receipt().unwrap().remaining.as_deref(),
+            Some(&[][..])
+        );
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Ended
+        );
+    });
+}
+
+#[test]
+fn ending_identifies_a_retained_stop_by_its_venue_id_after_restart() {
+    let new = puppet(
+        "start leverage l 1
+l-accepted place entry buy 0.001 51000 ioc stop guard 35000",
+    );
+    on_a_made_up_clock(async move {
+        let machine = Machine::new(&new.strategy);
+        let mut program = machine.boot().await;
+        program.start(Origin::CommandLine, new).await.unwrap();
+        machine.run(&mut program, 10).await;
+        let cloid = machine
+            .venue
+            .0
+            .borrow()
+            .open()
+            .next()
+            .unwrap()
+            .state
+            .update
+            .cloid
+            .unwrap();
+        drop(program);
+        machine.venue.by_hand(|venue| venue.oid_only = true);
+        let (mut program, remote) = machine.boot_with_remote().await;
+        let end = Command {
+            id: [1; 16],
+            what: Tightening::End("test".into()),
+        };
+        assert!(matches!(
+            tell(&mut program, &remote, end).await,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        let ledger = program.engine().ledger("test").unwrap();
+        let orders = ledger.end_receipt().unwrap().remaining.as_ref().unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].cloid, cloid);
+        assert_eq!(orders[0].terms.size, number("0.001"));
+        assert_eq!(machine.venue.0.borrow().open().count(), 1);
+    });
+}
+
+#[test]
+fn a_phone_can_close_while_the_kill_switch_is_engaged() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 100).await;
+        assert!(program.engine().ledger("test").unwrap().fills > 0);
+        assert_eq!(tell(&mut program, &remote, engage(2)).await, STORED);
+        let close = machine.approved(
+            3,
+            &program,
+            Loosening::Close {
+                deployment: "test".into(),
+                envelope: dca().envelope,
+            },
+        );
+        let verdict = tell(&mut program, &remote, close.clone()).await;
+        assert!(matches!(
+            verdict,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        assert!(program.engine().is_kill_switch_engaged());
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Ended
+        );
+        machine
+            .venue
+            .by_hand(|venue| assert_eq!(venue.position, Decimal::ZERO));
+        let repeated = tell(&mut program, &remote, close).await;
+        assert!(matches!(
+            repeated,
+            Some(Verdict::End { repeated: true, .. })
+        ));
+    });
+}
+
+#[test]
 fn a_phone_starts_a_deployment_that_trades() {
     on_a_made_up_clock(async {
         let machine = Machine::new(&DCA);

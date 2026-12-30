@@ -256,14 +256,15 @@ impl Outcome {
         }
     }
 
-    pub(crate) fn status(&self) -> Option<Status> {
+    pub(crate) fn status(&self, managed: bool) -> Option<Status> {
         match self {
+            // Bare replay has no venue to settle with.
             Self::Controlled {
                 control: Control::End {
                     close_position: false,
                 },
                 ..
-            } => Some(Status::Ended),
+            } if !managed => Some(Status::Ended),
             Self::Controlled { .. } => Some(Status::Paused),
             _ => None,
         }
@@ -535,11 +536,16 @@ impl Store {
         outcome: &Outcome,
         state: Option<&[u8]>,
         view: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Option<Status>> {
         let seq = to_sql(event.seq)?;
         let json = to_json(outcome)?;
         let intents = outcome.intents();
-        let status = outcome.status();
+        let managed = if matches!(outcome.control(), Some(Control::End { .. })) {
+            self.ledger(id)?.is_some()
+        } else {
+            false
+        };
+        let status = outcome.status(managed);
         let sync = status.is_some() || intents.iter().any(Intent::is_outward);
         self.commit(event.time, sync, |transaction| {
             transaction
@@ -571,7 +577,7 @@ impl Store {
                     _ => {}
                 }
             }
-            Ok(())
+            Ok(status)
         })
     }
 

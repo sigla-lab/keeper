@@ -170,6 +170,14 @@ impl SimulatedVenue {
             .map_or(Decimal::ZERO, |market| market.holding.size)
     }
 
+    /// The open sizes by client order id, as seen by the exchange.
+    pub(super) fn open_sizes(&self) -> BTreeMap<Cloid, Decimal> {
+        self.book
+            .iter()
+            .map(|order| (order.id, order.terms.size))
+            .collect()
+    }
+
     /// Takes a request. `Unknown` means that the sender got no answer.
     pub fn send(&mut self, request: &Request, now: Timestamp) -> Answer {
         self.sent.push(request.id);

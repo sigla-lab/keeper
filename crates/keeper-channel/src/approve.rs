@@ -8,8 +8,8 @@ use keeper_engine::{Approved, CommandId, DeviceKey, Loosening, StopId};
 use keeper_events::Timestamp;
 use keeper_protocol::prost::Message;
 use keeper_protocol::sigla::keeper::command::v1::{
-    CommandRejected, CommandRejectionReason as Reason, ReleaseKillSwitch, ResumeDeployment,
-    SignedCommand, StartDeployment,
+    CloseDeployment, CommandRejected, CommandRejectionReason as Reason, ReleaseKillSwitch,
+    ResumeDeployment, SignedCommand, StartDeployment,
 };
 use keeper_protocol::{context, signing_input};
 
@@ -75,6 +75,29 @@ pub fn resume(
             envelope: read_envelope(command.envelope?)?,
             pause: StopId(id(&command.pause_id)?),
             accept_changed_positions: command.accept_changed_positions,
+        })
+    };
+    common.approved(device, what(), keeper)
+}
+
+pub fn close(
+    signed: &SignedCommand,
+    phone: Option<&Signer>,
+    keeper: &[u8; 32],
+) -> Result<Approved> {
+    let device = verify(signed, context::CLOSE_DEPLOYMENT, phone)?;
+    let command = parse::<CloseDeployment>(signed)?;
+    let common = Common::read(
+        command.protocol_version,
+        &command.command_id,
+        &command.keeper_identity_public_key,
+        (command.issued_at_ms, command.expires_at_ms),
+        &command.engagement_id,
+    )?;
+    let what = || {
+        Some(Loosening::Close {
+            deployment: hex::encode(id(&command.deployment_id)?),
+            envelope: read_envelope(command.envelope?)?,
         })
     };
     common.approved(device, what(), keeper)
@@ -218,6 +241,7 @@ mod tests {
                 "StartDeployment" => start,
                 "ResumeDeployment" => resume,
                 "ReleaseKillSwitch" => release,
+                "CloseDeployment" => close,
                 other => panic!("{other}"),
             };
             let name = &vector["name"];

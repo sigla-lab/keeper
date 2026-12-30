@@ -804,6 +804,84 @@ fn a_stop_uses_the_mark_and_ignores_earlier_extremes() {
 }
 
 #[test]
+fn late_open_reports_cannot_reopen_a_canceled_parent_or_its_stop() {
+    use keeper_events::{Fill, Liquidity, OrderStatus, OrderUpdate, Side};
+
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place entry buy 0.001 88000 gtc stop guard 80000",
+    );
+    let sent = stage.now() + MINUTE;
+    stage
+        .engine()
+        .handle(
+            "test",
+            sent,
+            EventPayload::CandleClosed(candle(0, "90000", "90000", "90000")),
+        )
+        .unwrap();
+    let request = stage.engine().next_request(sent).unwrap().unwrap();
+    let mut stage = stage.restart();
+    let now = sent + MINUTE;
+    let engine = stage.engine();
+    engine.bind_order(now, request.id, 1000).unwrap();
+    engine
+        .bind_order(now, request.attached_cloid.unwrap(), 1001)
+        .unwrap();
+    engine.observe_open(now, 1000, number("0.0006")).unwrap();
+
+    let update = |order: &str, status, detail: &str, time| {
+        EventPayload::OrderUpdate(OrderUpdate {
+            order: order.parse().unwrap(),
+            market: "BTC".into(),
+            status,
+            remaining_size: number("0.001"),
+            detail: detail.into(),
+            time,
+        })
+    };
+    for key in ["entry", "guard"] {
+        let canceled = update(key, OrderStatus::Canceled, "canceled", sent + 2);
+        engine.handle("test", now, canceled).unwrap();
+    }
+    let entry = "entry".parse().unwrap();
+    engine
+        .confirm_remainders("test", now, std::slice::from_ref(&entry))
+        .unwrap();
+    // The stop is gone. The parent is over but still owes a fill.
+    for key in ["entry", "guard"] {
+        let open = update(key, OrderStatus::Open, "open", sent);
+        engine.handle("test", now, open).unwrap();
+    }
+    let fill = EventPayload::Fill(Fill {
+        order: entry,
+        market: "BTC".into(),
+        side: Side::Buy,
+        price: number("88000"),
+        size: number("0.0004"),
+        fee: Decimal::ZERO,
+        fee_token: "USDC".into(),
+        closed_pnl: Decimal::ZERO,
+        liquidity: Liquidity::Maker,
+        trade_id: 1,
+        time: sent + 1,
+    });
+    engine.handle("test", now, fill).unwrap();
+    assert_eq!(
+        stage.heard(),
+        [
+            "start",
+            "l-accepted",
+            "candle-1",
+            "entry-accepted",
+            "entry-canceled",
+            "guard-canceled",
+            "entry-fill",
+        ]
+    );
+}
+
+#[test]
 fn a_rejected_child_is_evidence_for_one_accepted_parent() {
     let mut stage = Stage::new(
         "start leverage l 1

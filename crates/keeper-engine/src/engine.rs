@@ -1693,6 +1693,16 @@ impl Engine {
                             .is_some_and(|rejection| rejection.by == RejectedBy::Venue),
                 );
             }
+            // A lookup can report the end before the feed catches up. A bound
+            // order keeps its id even after its last fill leaves the ledger.
+            if update.is_some_and(|update| !update.status.is_final()) {
+                let ledger = &self.account(id)?.ledger;
+                if ledger.order_id(key).is_some()
+                    && ledger.orders.get(key).is_none_or(|order| order.is_over())
+                {
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
         // A child's rejection ends only the stop. It is evidence that the

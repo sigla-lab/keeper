@@ -1,0 +1,44 @@
+{
+  "manifest_version": 1,
+  "id": "grid",
+  "version": "0.1.0",
+  "publisher": "sigla",
+  "title": "Perpetual grid",
+  "description": "Trades equal sizes at evenly spaced prices. Each opening order carries a stop loss.",
+  "interface": "sigla:strategy@0.2.0",
+  "markets": [
+    {
+      "market": { "param": "market" },
+      "channels": [{ "type": "candle", "interval": "1m" }]
+    }
+  ],
+  "intents": ["set-leverage", "place-order", "cancel-order", "notify"],
+  "params": [
+    { "name": "market", "type": "market", "title": "Market" },
+    {
+      "name": "direction", "type": "choice", "title": "Direction",
+      "options": [{ "value": "long", "title": "Long" }, { "value": "short", "title": "Short" }]
+    },
+    { "name": "lower", "type": "decimal", "title": "Lower price", "min": "0" },
+    { "name": "upper", "type": "decimal", "title": "Upper price", "min": "0" },
+    { "name": "grids", "type": "integer", "title": "Grid count", "min": 2, "max": 100 },
+    { "name": "investment", "type": "decimal", "title": "Investment", "unit": "usdc", "min": "0" },
+    { "name": "leverage", "type": "integer", "title": "Leverage", "min": 1 },
+    { "name": "stop_loss", "type": "decimal", "title": "Stop loss", "min": "0" },
+    {
+      "name": "entry_slippage", "type": "decimal", "title": "Entry slippage",
+      "unit": "percent", "min": "0.01", "max": "5", "default": "0.5"
+    },
+    { "name": "market_size_decimals", "type": "integer", "title": "Market size decimals", "min": 0, "max": 6 },
+    { "name": "market_max_leverage", "type": "integer", "title": "Market maximum leverage", "min": 1 },
+    { "name": "maker_rate", "type": "decimal", "title": "Hyperliquid maker rate", "description": "Fraction before the builder fee." },
+    { "name": "taker_rate", "type": "decimal", "title": "Hyperliquid taker rate", "description": "Fraction before the builder fee." },
+    { "name": "tier_2_notional", "type": "decimal", "title": "Second tier threshold", "unit": "usdc", "min": "0", "default": "0" },
+    { "name": "tier_2_max_leverage", "type": "integer", "title": "Second tier maximum leverage", "min": 0, "default": 0 },
+    { "name": "tier_3_notional", "type": "decimal", "title": "Third tier threshold", "unit": "usdc", "min": "0", "default": "0" },
+    { "name": "tier_3_max_leverage", "type": "integer", "title": "Third tier maximum leverage", "min": 0, "default": 0 }
+  ],
+  "backtest": { "fidelity": "candles", "interval": "1m" },
+  "builder_fee": { "tier": "reduced" },
+  "resume_after_position_change": false
+}

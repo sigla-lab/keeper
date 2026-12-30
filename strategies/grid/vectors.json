@@ -1,0 +1,633 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "case": "long",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "281.4",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "output": {
+        "lines": [
+          "100",
+          "110",
+          "120",
+          "130",
+          "140"
+        ],
+        "size": "1",
+        "max_position": "4",
+        "margin": "230",
+        "reserved_margin": "281.4",
+        "net_per_grid": [
+          "9.9475",
+          "9.9425",
+          "9.9375",
+          "9.9325"
+        ],
+        "entry_taker_net_per_grid": [
+          "9.9175",
+          "9.9095",
+          "9.9015",
+          "9.8935"
+        ],
+        "exit_taker_net_per_grid": [
+          "9.9145",
+          "9.9065",
+          "9.8985",
+          "9.8905"
+        ],
+        "both_taker_net_per_grid": [
+          "9.8845",
+          "9.8735",
+          "9.8625",
+          "9.8515"
+        ],
+        "liquidation_price": "58.702806122449",
+        "stop_loss_usdc": "100.313",
+        "max_drawdown_percent": "40.647832267235",
+        "max_open_orders": 10
+      }
+    },
+    {
+      "case": "short",
+      "input": {
+        "market": "ETH",
+        "direction": "short",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "280",
+        "leverage": 2,
+        "stop_loss": "150",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "output": {
+        "lines": [
+          "100",
+          "110",
+          "120",
+          "130",
+          "140"
+        ],
+        "size": "1",
+        "max_position": "4",
+        "margin": "250",
+        "reserved_margin": "280",
+        "net_per_grid": [
+          "9.9475",
+          "9.9425",
+          "9.9375",
+          "9.9325"
+        ],
+        "entry_taker_net_per_grid": [
+          "9.9145",
+          "9.9065",
+          "9.8985",
+          "9.8905"
+        ],
+        "exit_taker_net_per_grid": [
+          "9.9175",
+          "9.9095",
+          "9.9015",
+          "9.8935"
+        ],
+        "both_taker_net_per_grid": [
+          "9.8845",
+          "9.8735",
+          "9.8625",
+          "9.8515"
+        ],
+        "liquidation_price": "183.792892156863",
+        "stop_loss_usdc": "100.455",
+        "max_drawdown_percent": "40.876785714286",
+        "max_open_orders": 10
+      }
+    },
+    {
+      "case": "btc_short_three_tiers",
+      "input": {
+        "market": "BTC",
+        "direction": "short",
+        "lower": "80000",
+        "upper": "84000",
+        "grids": 4,
+        "investment": "1680",
+        "leverage": 2,
+        "stop_loss": "85000",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 5,
+        "market_max_leverage": 40,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "2000",
+        "tier_2_max_leverage": 25,
+        "tier_3_notional": "4500",
+        "tier_3_max_leverage": 10
+      },
+      "output": {
+        "lines": [
+          "80000",
+          "81000",
+          "82000",
+          "83000",
+          "84000"
+        ],
+        "size": "0.01",
+        "max_position": "0.04",
+        "margin": "1650",
+        "reserved_margin": "1680",
+        "net_per_grid": [
+          "9.5975",
+          "9.5925",
+          "9.5875",
+          "9.5825"
+        ],
+        "entry_taker_net_per_grid": [
+          "9.3545",
+          "9.3465",
+          "9.3385",
+          "9.3305"
+        ],
+        "exit_taker_net_per_grid": [
+          "9.3575",
+          "9.3495",
+          "9.3415",
+          "9.3335"
+        ],
+        "both_taker_net_per_grid": [
+          "9.1145",
+          "9.1035",
+          "9.0925",
+          "9.0815"
+        ],
+        "liquidation_price": "121408.928571428571",
+        "stop_loss_usdc": "102.695",
+        "max_drawdown_percent": "11.112797619048",
+        "max_open_orders": 10
+      }
+    },
+    {
+      "case": "maker_rebate",
+      "input": {
+        "market": "HYPE",
+        "direction": "long",
+        "lower": "103.2",
+        "upper": "147.9",
+        "grids": 3,
+        "investment": "456.78",
+        "leverage": 1,
+        "stop_loss": "98.5",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 3,
+        "market_max_leverage": 10,
+        "maker_rate": "-0.000125",
+        "taker_rate": "0.00031",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "output": {
+        "lines": [
+          "103.2",
+          "118.1",
+          "133",
+          "147.9"
+        ],
+        "size": "1.024",
+        "max_position": "3.072",
+        "margin": "362.8032",
+        "reserved_margin": "456.620544",
+        "net_per_grid": [
+          "15.26326528",
+          "15.26402816",
+          "15.26479104"
+        ],
+        "entry_taker_net_per_grid": [
+          "15.217295872",
+          "15.211421696",
+          "15.20554752"
+        ],
+        "exit_taker_net_per_grid": [
+          "15.210658816",
+          "15.20478464",
+          "15.198910464"
+        ],
+        "both_taker_net_per_grid": [
+          "15.164689408",
+          "15.152178176",
+          "15.139666944"
+        ],
+        "liquidation_price": null,
+        "stop_loss_usdc": "60.32619264",
+        "max_drawdown_percent": "18.206837567319",
+        "max_open_orders": 8
+      }
+    },
+    {
+      "case": "capped_drawdown",
+      "input": {
+        "market": "ETH",
+        "direction": "short",
+        "lower": "100",
+        "upper": "102",
+        "grids": 2,
+        "investment": "102",
+        "leverage": 2,
+        "stop_loss": "150",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 40,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "output": {
+        "lines": [
+          "100",
+          "101",
+          "102"
+        ],
+        "size": "1",
+        "max_position": "2",
+        "margin": "101.5",
+        "reserved_margin": "102",
+        "net_per_grid": [
+          "0.94975",
+          "0.94925"
+        ],
+        "entry_taker_net_per_grid": [
+          "0.91945",
+          "0.91865"
+        ],
+        "exit_taker_net_per_grid": [
+          "0.91975",
+          "0.91895"
+        ],
+        "both_taker_net_per_grid": [
+          "0.88945",
+          "0.88835"
+        ],
+        "liquidation_price": "150.345308641975",
+        "stop_loss_usdc": "97.21575",
+        "max_drawdown_percent": "100",
+        "max_open_orders": 6
+      }
+    },
+    {
+      "case": "independent_ticks",
+      "input": {
+        "market": "SOL",
+        "direction": "long",
+        "lower": "10",
+        "upper": "11",
+        "grids": 3,
+        "investment": "20",
+        "leverage": 2,
+        "stop_loss": "9.2",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 20,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "output": {
+        "lines": [
+          "10",
+          "10.333",
+          "10.666",
+          "11"
+        ],
+        "size": "1.2",
+        "max_position": "3.6",
+        "margin": "18.5994",
+        "reserved_margin": "19.899",
+        "net_per_grid": [
+          "0.3935001",
+          "0.3933003",
+          "0.3943002"
+        ],
+        "entry_taker_net_per_grid": [
+          "0.3899001",
+          "0.38958042",
+          "0.39046044"
+        ],
+        "exit_taker_net_per_grid": [
+          "0.38978022",
+          "0.38946054",
+          "0.3903402"
+        ],
+        "both_taker_net_per_grid": [
+          "0.38618022",
+          "0.38574066",
+          "0.38650044"
+        ],
+        "liquidation_price": "5.301623846154",
+        "stop_loss_usdc": "4.1063157",
+        "max_drawdown_percent": "25.5315785",
+        "max_open_orders": 8
+      }
+    },
+    {
+      "case": "minimum_notional",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "110",
+        "upper": "150",
+        "grids": 4,
+        "investment": "33.165",
+        "leverage": 2,
+        "stop_loss": "100",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "output": {
+        "lines": [
+          "110",
+          "120",
+          "130",
+          "140",
+          "150"
+        ],
+        "size": "0.11",
+        "max_position": "0.44",
+        "margin": "27.5",
+        "reserved_margin": "33.165",
+        "net_per_grid": [
+          "1.093675",
+          "1.093125",
+          "1.092575",
+          "1.092025"
+        ],
+        "entry_taker_net_per_grid": [
+          "1.090045",
+          "1.089165",
+          "1.088285",
+          "1.087405"
+        ],
+        "exit_taker_net_per_grid": [
+          "1.089715",
+          "1.088835",
+          "1.087955",
+          "1.087075"
+        ],
+        "both_taker_net_per_grid": [
+          "1.086085",
+          "1.084875",
+          "1.083665",
+          "1.082455"
+        ],
+        "liquidation_price": "63.807397959184",
+        "stop_loss_usdc": "11.03795",
+        "max_drawdown_percent": "38.28192371476",
+        "max_open_orders": 10
+      }
+    },
+    {
+      "case": "margin_budget",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "1",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "The investment cannot cover the margin for one lot per grid"
+    },
+    {
+      "case": "overlapping_lines",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "100.02",
+        "grids": 4,
+        "investment": "281.4",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "Grid lines overlap after rounding"
+    },
+    {
+      "case": "stop_inside",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "281.4",
+        "leverage": 2,
+        "stop_loss": "100",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "The stop must be outside the grid on the loss side"
+    },
+    {
+      "case": "minimum_at_lower",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "28.14",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "Each grid must be worth at least 11 USDC at the lower price"
+    },
+    {
+      "case": "minimum_at_stop",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "30.954",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "Each grid must be worth at least 11 USDC at the stop"
+    },
+    {
+      "case": "liquidation_first",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "281.4",
+        "leverage": 10,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "The stop must come before liquidation"
+    },
+    {
+      "case": "liquidation_tie",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "190",
+        "upper": "230",
+        "grids": 2,
+        "investment": "23.115",
+        "leverage": 2,
+        "stop_loss": "120.06",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 3,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "The stop must come before liquidation"
+    },
+    {
+      "case": "unprofitable",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "100.04",
+        "grids": 4,
+        "investment": "281.4",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "Every grid must make a profit after both fees"
+    },
+    {
+      "case": "tier_limit",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "100",
+        "upper": "140",
+        "grids": 4,
+        "investment": "281.4",
+        "leverage": 2,
+        "stop_loss": "90",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "562.8",
+        "tier_2_max_leverage": 1,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "The full position exceeds the leverage allowed by its margin tier"
+    }
+  ]
+}

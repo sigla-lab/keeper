@@ -1,0 +1,20 @@
+[package]
+name = "keeper-strategy-grid"
+description = "Built-in perpetual grid strategy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+keeper-strategy-sdk = { path = "../../crates/keeper-strategy-sdk" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[lints]
+workspace = true

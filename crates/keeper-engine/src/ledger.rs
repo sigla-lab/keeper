@@ -17,14 +17,6 @@ use keeper_events::{
 use keeper_hyperliquid::Cloid;
 use serde::{Deserialize, Serialize};
 
-/// How long to wait for fills that must have happened.
-///
-/// Hyperliquid may report that an order is filled before it reports the fill.
-/// Until that comes, this part is neither open nor in the position, and has to be
-/// remembered or the gate would hand it out again. Fills that are not here after
-/// a minute are for reconciliation to find.
-const MISSING_FILLS_MS: u64 = 60_000;
-
 /// How long to wait before cancelling an order again that Hyperliquid refused to
 /// cancel. The refusal may be temporary, such as a rate limit.
 const RETRY_MS: u64 = 10_000;
@@ -279,14 +271,13 @@ pub struct Order {
     pub(crate) stage: Stage,
     /// Only one at a time. With two, nobody could tell which came last.
     pub(crate) change: Option<Change>,
-    /// Hyperliquid reported the size for this time. Fills up to then are part of
-    /// it.
-    as_of: Timestamp,
-    last_fill: Timestamp,
     /// This much was filled, but the fills are not here yet.
     #[serde(with = "decimal")]
     missing: Decimal,
-    missing_since: Timestamp,
+    /// A live cancellation or IOC may have traded only part of its size.
+    /// Keep the remainder until a comparison begun after the terminal report.
+    #[serde(default)]
+    pub(crate) awaiting_comparison: bool,
     /// Nothing more will happen to it, apart from missing fills.
     over: bool,
     /// How often the engine itself has tried to cancel it.
@@ -312,6 +303,10 @@ impl Order {
         self.waiting_for.is_some()
     }
 
+    pub(crate) fn activate(&mut self) {
+        self.waiting_for = None;
+    }
+
     pub(crate) const fn is_over(&self) -> bool {
         self.over
     }
@@ -323,10 +318,8 @@ impl Order {
             waiting_for: None,
             stage: Stage::Pending,
             change: None,
-            as_of: 0,
-            last_fill: 0,
             missing: Decimal::ZERO,
-            missing_since: 0,
+            awaiting_comparison: false,
             over: false,
             withdrawals: 0,
             withdrawing: false,
@@ -335,11 +328,15 @@ impl Order {
         }
     }
 
-    fn expect_fills(&mut self, size: Decimal, now: Timestamp) {
-        if size > Decimal::ZERO {
-            self.missing += size;
-            self.missing_since = now;
+    pub(crate) fn observe_size(&mut self, remaining: Decimal) {
+        if remaining < self.terms.size {
+            self.missing += self.terms.size - remaining;
+            self.terms.size = remaining;
         }
+    }
+
+    pub(crate) fn accounted_for(&self) -> bool {
+        self.over && self.missing.is_zero() && self.terms.size.is_zero()
     }
 
     /// The most that filling it can cost. `None` if there is no telling.
@@ -384,6 +381,13 @@ pub struct Ledger {
     pub(crate) engagement: Option<StopId>,
     pub(crate) markets: BTreeMap<String, MarketState>,
     pub(crate) orders: BTreeMap<IntentKey, Order>,
+    /// Retained after settlement so late fills can still be routed.
+    #[serde(default)]
+    pub(crate) order_ids: BTreeMap<IntentKey, u64>,
+    #[serde(default)]
+    address_requests: u64,
+    #[serde(default)]
+    pending_address_requests: u64,
     /// Before fees and funding.
     #[serde(with = "decimal")]
     pub realized_pnl: Decimal,
@@ -422,6 +426,9 @@ impl Ledger {
             engagement: None,
             markets: BTreeMap::new(),
             orders: BTreeMap::new(),
+            order_ids: BTreeMap::new(),
+            address_requests: 0,
+            pending_address_requests: 0,
             realized_pnl: Decimal::ZERO,
             fees: Decimal::ZERO,
             funding: Decimal::ZERO,
@@ -478,6 +485,25 @@ impl Ledger {
         &self.markets
     }
 
+    /// The venue's id, including for a finished order.
+    #[must_use]
+    pub fn order_id(&self, key: &IntentKey) -> Option<u64> {
+        self.order_ids.get(key).copied()
+    }
+
+    /// Address quota used by this deployment's confirmed order submissions.
+    /// One per leg, including orders Hyperliquid refused.
+    #[must_use]
+    pub const fn address_requests(&self) -> u64 {
+        self.address_requests
+    }
+
+    /// Orders handed out whose arrival is still uncertain.
+    #[must_use]
+    pub const fn pending_address_requests(&self) -> u64 {
+        self.pending_address_requests
+    }
+
     /// Orders that are open at Hyperliquid, or may be.
     pub fn open_orders(&self) -> impl Iterator<Item = &Order> {
         self.orders
@@ -491,6 +517,14 @@ impl Ledger {
         self.orders
             .values()
             .filter(|order| order.stage != Stage::Pending && !order.is_over())
+    }
+
+    /// Ended orders whose unreported fills may still affect the position.
+    pub fn awaiting_comparison(&self) -> impl Iterator<Item = &IntentKey> {
+        self.orders
+            .iter()
+            .filter(|(_, order)| order.awaiting_comparison)
+            .map(|(key, _)| key)
     }
 
     /// The margin the deployment needs if everything fills that can. `None` if
@@ -627,12 +661,6 @@ impl Ledger {
 
     /// Takes in what happened.
     pub(crate) fn apply(&mut self, event: &Event) {
-        self.orders.retain(|_, order| {
-            if event.time.saturating_sub(order.missing_since) > MISSING_FILLS_MS {
-                order.missing = Decimal::ZERO;
-            }
-            !order.over || !order.missing.is_zero()
-        });
         match &event.payload {
             EventPayload::Start(start) => self.start(event.seq, event.time, start),
             EventPayload::CandleClosed(candle) => {
@@ -641,7 +669,7 @@ impl Ledger {
             EventPayload::Quote(quote) => {
                 self.set_price(&quote.market, quote.mark_price, event.time);
             }
-            EventPayload::OrderUpdate(update) => self.order_update(event.time, update),
+            EventPayload::OrderUpdate(update) => self.order_update(update),
             EventPayload::Fill(fill) => self.fill(fill),
             EventPayload::Funding(funding) => self.funding += funding.amount,
             EventPayload::Stop(_)
@@ -712,10 +740,13 @@ impl Ledger {
         }
     }
 
-    fn order_update(&mut self, now: Timestamp, update: &OrderUpdate) {
+    fn order_update(&mut self, update: &OrderUpdate) {
         let Some(order) = self.orders.get_mut(&update.order) else {
             return;
         };
+        if order.is_over() {
+            return;
+        }
         let activates = update.status == OrderStatus::Filled
             || (update.status == OrderStatus::Canceled
                 && update.remaining_size < order.terms.size
@@ -727,11 +758,9 @@ impl Ledger {
             .map(|stop| stop.key.clone());
         match update.status {
             OrderStatus::Open | OrderStatus::Triggered => {
-                // Otherwise the fills have shown more already.
-                if update.time > order.last_fill {
-                    order.expect_fills(order.terms.size - update.remaining_size, now);
-                    order.terms.size = update.remaining_size;
-                    order.as_of = update.time;
+                order.observe_size(update.remaining_size);
+                if order.stage == Stage::Triggered {
+                    return;
                 }
                 order.stage = if update.status == OrderStatus::Triggered {
                     Stage::Triggered
@@ -740,11 +769,20 @@ impl Ledger {
                 };
             }
             OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected => {
-                order.expect_fills(order.terms.size - update.remaining_size, now);
-                order.terms.size = Decimal::ZERO;
+                let partial_ioc = update.status == OrderStatus::Filled && !rests(&order.terms);
+                order.awaiting_comparison = (partial_ioc
+                    || (update.status == OrderStatus::Canceled && !order.terms.reduce_only))
+                    && self.order_ids.contains_key(&update.order)
+                    && !order.terms.size.is_zero();
+                if !partial_ioc || !order.awaiting_comparison {
+                    order.observe_size(update.remaining_size);
+                }
+                if !order.awaiting_comparison {
+                    order.terms.size = Decimal::ZERO;
+                }
                 order.change = None;
                 order.over = true;
-                if order.missing.is_zero() {
+                if order.accounted_for() {
                     self.orders.remove(&update.order);
                 }
             }
@@ -753,7 +791,7 @@ impl Ledger {
             && let Some(key) = child
             && let Some(stop) = self.orders.get_mut(&key)
         {
-            stop.waiting_for = None;
+            stop.activate();
         }
     }
 
@@ -775,27 +813,26 @@ impl Ledger {
         self.last_fill_at = self.last_fill_at.max(Some(fill.time));
 
         if let Some(order) = self.orders.get_mut(&fill.order) {
-            order.last_fill = order.last_fill.max(fill.time);
-            let left = if order.over || fill.time <= order.as_of {
-                &mut order.missing
-            } else {
-                &mut order.terms.size
-            };
-            *left = (*left - fill.size).max(Decimal::ZERO);
+            // A book read has no exchange timestamp. Count the reported size
+            // against the gap first, then against the remainder, even when a
+            // single fill spans both or the reports arrive out of order.
+            let accounted = order.missing.min(fill.size);
+            order.missing -= accounted;
+            order.terms.size = (order.terms.size - (fill.size - accounted)).max(Decimal::ZERO);
             let activates = order.terms.size.is_zero() || !rests(&order.terms);
             let child = order
                 .terms
                 .attached_stop
                 .as_ref()
                 .map(|stop| stop.key.clone());
-            if order.over && order.missing.is_zero() {
+            if order.accounted_for() {
                 self.orders.remove(&fill.order);
             }
             if activates
                 && let Some(key) = child
                 && let Some(child) = self.orders.get_mut(&key)
             {
-                child.waiting_for = None;
+                child.activate();
             }
         }
     }
@@ -853,6 +890,7 @@ impl Ledger {
 
     pub(crate) fn mark_sent(&mut self, write: &Write) {
         if let Write::Place(terms) = write {
+            self.pending_address_requests += 1 + u64::from(terms.attached_stop.is_some());
             for key in terms.order_keys() {
                 if let Some(order) = self.orders.get_mut(key) {
                     order.stage = Stage::Sent;
@@ -893,6 +931,18 @@ impl Ledger {
     ) {
         match write {
             Write::Place(terms) => {
+                if self
+                    .orders
+                    .get(&terms.key)
+                    .is_some_and(|order| order.stage == Stage::Sent)
+                {
+                    let legs = 1 + u64::from(terms.attached_stop.is_some());
+                    self.pending_address_requests =
+                        self.pending_address_requests.saturating_sub(legs);
+                    if rejection.is_none_or(|why| why.by == RejectedBy::Venue) {
+                        self.address_requests += legs;
+                    }
+                }
                 for key in terms.order_keys() {
                     if rejection.is_some() {
                         self.orders.remove(key);
@@ -1097,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn fills_that_never_come_are_given_up() {
+    fn missing_fills_remain_reserved_after_a_long_disconnect() {
         let mut ledger = ledger();
         hear(&mut ledger, 1000, update(OrderStatus::Filled, "0", 1000));
         assert_eq!(ledger.open_orders().count(), 0);
@@ -1111,10 +1161,8 @@ mod tests {
                 time,
             })
         };
-        hear(&mut ledger, 1000 + MISSING_FILLS_MS, quiet(1));
+        hear(&mut ledger, 120_000, quiet(1));
         assert_eq!(ledger.worst_margin(), Some(Decimal::ONE_HUNDRED));
-        hear(&mut ledger, 1001 + MISSING_FILLS_MS, quiet(2));
-        assert_eq!(ledger.worst_margin(), Some(Decimal::ZERO));
     }
 
     #[test]

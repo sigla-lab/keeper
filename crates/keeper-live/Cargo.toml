@@ -15,12 +15,12 @@ keeper-engine = { path = "../keeper-engine" }
 keeper-events = { path = "../keeper-events" }
 keeper-hyperliquid = { path = "../keeper-hyperliquid" }
 keeper-hyperliquid-client = { path = "../keeper-hyperliquid-client" }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
 tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 getrandom = "0.4.4"
 keeper-strategy-build = { path = "../keeper-strategy-build" }
-rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "test-util"] }

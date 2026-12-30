@@ -5,7 +5,7 @@ use keeper_agent_key::AgentSigner;
 use keeper_events::{Decimal, Timestamp};
 use keeper_hyperliquid::{Action, Address, Cloid, L1Request, Network, OidOrCloid, Status};
 use keeper_hyperliquid_client::{
-    AccountState, Client, Event, Feed, FeedConfig, FundsMode, Leverage, Market, NamedAgent,
+    AccountState, Client, Event, Feed, FeedConfig, Fill, FundsMode, Leverage, Market, NamedAgent,
     OpenOrder, OrderState, ReadError, Role, SendError, ServerTime,
 };
 
@@ -39,6 +39,7 @@ pub trait Exchange: 'static {
     async fn time(&self) -> Read<ServerTime>;
     async fn order(&self, order: Cloid) -> Read<Option<OrderState>>;
     async fn open_orders(&self) -> Read<Vec<OpenOrder>>;
+    async fn fills_since(&self, since: Timestamp) -> Read<Vec<Fill>>;
     async fn state(&self) -> Read<AccountState>;
     async fn spot_usdc(&self) -> Read<Decimal>;
     async fn funds_mode(&self) -> Read<FundsMode>;
@@ -137,6 +138,10 @@ impl Exchange for Hyperliquid {
 
     async fn open_orders(&self) -> Read<Vec<OpenOrder>> {
         self.client.open_orders(self.account).await
+    }
+
+    async fn fills_since(&self, since: Timestamp) -> Read<Vec<Fill>> {
+        self.client.fills_since(self.account, since).await
     }
 
     async fn state(&self) -> Read<AccountState> {

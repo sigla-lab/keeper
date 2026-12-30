@@ -33,7 +33,7 @@ use std::time::Duration;
 use keeper_engine::{Answer, Request, Write, gate::code};
 use keeper_events::{OrderStatus, Timestamp};
 use keeper_hyperliquid::{Action, ExchangeError, Status};
-use keeper_hyperliquid_client::{ReadError, SendError};
+use keeper_hyperliquid_client::{OpenOrder, OrderUpdate, ReadError, SendError};
 use tokio::time::sleep;
 
 use crate::exchange::Exchange;
@@ -47,15 +47,24 @@ pub const NO_BUILDER_FEE: &str = "builder-fee-not-approved";
 const DUPLICATE_NONCE: &str = "Invalid nonce: duplicate nonce";
 
 /// Reads the answer to a request.
-pub fn read(result: Result<Vec<Status>, SendError>) -> Answer {
+pub fn read(request: &Request, result: Result<Vec<Status>, SendError>) -> Answer {
     match result {
+        Ok(statuses) if request.attached_cloid.is_some() => match statuses.as_slice() {
+            [Status::Resting { .. }, Status::WaitingForFill]
+            | [Status::Filled { .. }, Status::WaitingForTrigger] => Answer::Accepted,
+            [Status::Error(message), Status::Error(_)] => refused(message.clone()),
+            _ => Answer::Unknown,
+        },
         Ok(statuses) => match statuses.into_iter().next() {
             // Only acknowledged, like a change of the leverage.
             None => Answer::Accepted,
             Some(Status::Error(message)) => refused(message),
-            Some(Status::Success | Status::Resting { .. } | Status::Filled { .. }) => {
-                Answer::Accepted
-            }
+            Some(
+                Status::Success
+                | Status::Resting { .. }
+                | Status::Filled { .. }
+                | Status::WaitingForTrigger,
+            ) => Answer::Accepted,
             Some(_) => Answer::Unknown,
         },
         // Every request has a nonce of its own, so it was this one that used it.
@@ -110,6 +119,24 @@ fn refused(message: String) -> Answer {
     }
 }
 
+/// Evidence from a lookup. The book establishes membership and size. A status
+/// lookup can tell us why an order ended, but can lag behind the book.
+pub struct Lookup {
+    pub answer: Answer,
+    pub open: Vec<OpenOrder>,
+    pub ended: Vec<OrderUpdate>,
+}
+
+impl Lookup {
+    const fn new(answer: Answer) -> Self {
+        Self {
+            answer,
+            open: Vec::new(),
+            ended: Vec::new(),
+        }
+    }
+}
+
 /// Looks a request up. `Unknown` if it may still arrive; ask again a little later,
 /// also after an error, which is for people to read.
 ///
@@ -118,23 +145,23 @@ pub async fn look_up(
     exchange: &impl Exchange,
     request: &Request,
     expires_after: Option<Timestamp>,
-) -> Result<Answer, String> {
+) -> Result<Lookup, String> {
     let readable = |error: ReadError| error.to_string();
-    if let Some(answer) = visible(exchange, request).await.map_err(readable)? {
-        return Ok(answer);
+    if let Some(lookup) = visible(exchange, request).await.map_err(readable)? {
+        return Ok(lookup);
     }
     match expires_after {
         Some(at) => {
             // The time comes from the same servers, so it is as late as the rest.
             if exchange.time().await.map_err(readable)?.time <= at + LAG_MS {
-                return Ok(Answer::Unknown);
+                return Ok(Lookup::new(Answer::Unknown));
             }
         }
         None => match exchange
             .send(Action::Noop, request.nonce, None, || true)
             .await
         {
-            Ok(_) => return Ok(Answer::NeverArrived),
+            Ok(_) => return Ok(Lookup::new(Answer::NeverArrived)),
             // Also if the nonce is too old: Hyperliquid takes none from more than
             // two days ago.
             Err(SendError::Refused(ExchangeError::Rejected { message }))
@@ -150,23 +177,17 @@ pub async fn look_up(
     Ok(visible(exchange, request)
         .await
         .map_err(readable)?
-        .unwrap_or(Answer::NeverArrived))
+        .unwrap_or_else(|| Lookup::new(Answer::NeverArrived)))
 }
 
 /// What the state of the account says about a request. `None` if nothing.
-async fn visible(exchange: &impl Exchange, request: &Request) -> Result<Option<Answer>, ReadError> {
+async fn visible(exchange: &impl Exchange, request: &Request) -> Result<Option<Lookup>, ReadError> {
+    if matches!(request.write, Write::Place(_)) {
+        return placed(exchange, request).await;
+    }
     let find = async |order| Ok(exchange.order(order).await?.map(|state| state.update));
     Ok(match &request.write {
-        Write::Place(_) => find(request.id).await?.map(|update| {
-            if update.status == Some(OrderStatus::Rejected) {
-                Answer::Rejected {
-                    message: format!("Hyperliquid refused the order: {}", update.detail),
-                    code: update.detail,
-                }
-            } else {
-                Answer::Accepted
-            }
-        }),
+        Write::Place(_) => unreachable!(),
         // The one it is about. If it is gone, it does not matter who cancelled it.
         Write::Cancel { order, .. } => find(*order).await?.and_then(|update| match update.status {
             Some(OrderStatus::Canceled) => Some(Answer::Accepted),
@@ -182,7 +203,48 @@ async fn visible(exchange: &impl Exchange, request: &Request) -> Result<Option<A
         }
         // Never sent, see `action`.
         Write::Modify { .. } => None,
-    })
+    }
+    .map(Lookup::new))
+}
+
+/// Only a complete absence can lead to NeverArrived. A parent and its stop may
+/// appear at different times, and an already filled parent has left the book.
+async fn placed(exchange: &impl Exchange, request: &Request) -> Result<Option<Lookup>, ReadError> {
+    let book = exchange.open_orders().await?;
+    let mut lookup = Lookup::new(Answer::Accepted);
+    let mut missing = false;
+    for cloid in std::iter::once(request.id).chain(request.attached_cloid) {
+        let state = exchange.order(cloid).await?;
+        if let Some(open) = book.iter().find(|open| open.cloid == Some(cloid)) {
+            lookup.open.push(open.clone());
+        } else if let Some(mut update) = state.map(|state| state.update) {
+            update.cloid = Some(cloid);
+            if update.status.is_some_and(OrderStatus::is_final) {
+                if cloid == request.id && update.status == Some(OrderStatus::Rejected) {
+                    lookup.answer = Answer::Rejected {
+                        message: format!("Hyperliquid refused the order: {}", update.detail),
+                        code: update.detail.clone(),
+                    };
+                }
+                lookup.ended.push(update);
+            } else {
+                // A stale open status alone is not evidence of membership.
+                missing = true;
+                lookup.answer = Answer::Unknown;
+            }
+        } else {
+            missing = true;
+        }
+    }
+    if missing {
+        if lookup.open.is_empty() && lookup.ended.is_empty() && lookup.answer != Answer::Unknown {
+            return Ok(None);
+        }
+        if lookup.answer == Answer::Accepted {
+            lookup.answer = Answer::Unknown;
+        }
+    }
+    Ok(Some(lookup))
 }
 
 const BUILDER_FEE_NOT_APPROVED: &str = "Builder fee has not been approved";

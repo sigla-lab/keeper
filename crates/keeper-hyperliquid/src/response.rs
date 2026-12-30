@@ -12,6 +12,10 @@ use std::fmt;
 pub enum Status {
     /// A cancel went through.
     Success,
+    /// A stop attached to a resting parent.
+    WaitingForFill,
+    /// A stop that can trigger now.
+    WaitingForTrigger,
     Resting {
         oid: u64,
     },
@@ -143,8 +147,11 @@ fn read_status(value: &Value) -> Status {
 }
 
 fn known_status(value: &Value) -> Option<Status> {
-    if value == "success" {
-        return Some(Status::Success);
+    match value.as_str() {
+        Some("success") => return Some(Status::Success),
+        Some("waitingForFill") => return Some(Status::WaitingForFill),
+        Some("waitingForTrigger") => return Some(Status::WaitingForTrigger),
+        _ => {}
     }
     let (kind, detail) = value.as_object()?.iter().next()?;
     let decimal = |key: &str| Decimal::from_str_exact(detail[key].as_str()?).ok();
@@ -326,8 +333,12 @@ mod tests {
                     average_price: Decimal::new(18914, 1),
                 },
                 Status::Success,
-                Status::Other("\"waitingForFill\"".into()),
+                Status::WaitingForFill,
             ])
+        );
+        assert_eq!(
+            statuses(1, r#"["waitingForTrigger"]"#),
+            Ok(vec![Status::WaitingForTrigger])
         );
         let twap = |status: &str| {
             let body = format!(

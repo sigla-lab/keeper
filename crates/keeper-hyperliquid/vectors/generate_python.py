@@ -109,6 +109,10 @@ for net in ("Mainnet", "Testnet"):
     orders("limit_spot_asset", [req(coin="SPOT")])
     orders("limit_hip3_asset", [req(coin="HIP3")])
     orders("trigger_sl_market", [req(is_buy=False, ro=True, t=trig("sl", 1500.5, True))])
+    stop = req(is_buy=False, ro=True, px=1350, t=trig("sl", 1500, True),
+               cloid=Cloid.from_str("0xabcdef1234567890abcdef1234567890"))
+    orders("position_stop", [{**stop, "sz": 0}], {"b": BUILDER, "f": 50}, "positionTpsl")
+    orders("attached_stop", [req(cloid=CLOID), stop], {"b": BUILDER, "f": 50}, "normalTpsl", expires=EXPIRES)
     orders(
         "bracket_normal_tpsl",
         [

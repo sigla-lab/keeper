@@ -1,10 +1,13 @@
 //! Turns the engine's writes into actions of Hyperliquid.
 
 use keeper_engine::{Request, Write};
-use keeper_events::{OrderKind, PlaceOrder, Side, TimeInForce, Timestamp};
-use keeper_hyperliquid::{
-    Action, Builder, CancelByCloid, Cloid, Grouping, Order, OrderType, Tif, WireDecimal,
+use keeper_events::{
+    Decimal, OrderKind, PlaceOrder, Side, TimeInForce, Timestamp, TriggerDirection,
 };
+use keeper_hyperliquid::{
+    Action, Builder, CancelByCloid, Cloid, Grouping, Order, OrderType, Tif, Tpsl, WireDecimal,
+};
+use rust_decimal::RoundingStrategy;
 
 /// How long after it was handed out Hyperliquid still accepts a request that opens
 /// something.
@@ -26,15 +29,31 @@ pub fn expires_after(request: &Request, lifetime: u64) -> Option<Timestamp> {
 pub fn action(
     id: Cloid,
     write: &Write,
-    asset: u32,
+    attached_cloid: Option<Cloid>,
+    market: (u32, u32),
     builder: Option<Builder>,
 ) -> Result<Action, String> {
+    let asset = market.0;
     Ok(match write {
-        Write::Place(terms) => Action::Order {
-            orders: vec![order(id, terms, asset)?],
-            grouping: Grouping::Na,
-            builder,
-        },
+        Write::Place(terms) => {
+            let mut orders = vec![order(id, terms, market)?];
+            let grouping = match (terms.attached_order(), attached_cloid) {
+                (Some(stop), Some(child)) if child != id => {
+                    orders.push(order(child, &stop, market)?);
+                    Grouping::NormalTpsl
+                }
+                (None, None) if matches!(&terms.kind, OrderKind::Trigger(t) if t.position_level) => {
+                    Grouping::PositionTpsl
+                }
+                (None, None) => Grouping::Na,
+                _ => return Err("an attached stop needs its own client order id".into()),
+            };
+            Action::Order {
+                orders,
+                grouping,
+                builder,
+            }
+        }
         Write::Cancel { order, .. } => Action::CancelByCloid {
             cancels: vec![CancelByCloid {
                 asset,
@@ -51,42 +70,82 @@ pub fn action(
         },
         // Hyperliquid replaces the order. The new one has the same client order id,
         // the end of the old one is reported under that id as well, and looking the
-        // id up finds the old one. Telling them apart takes the order ids, which
-        // the ledger does not have yet.
+        // id up finds the old one. The ledger associates one venue id with each
+        // key, so it cannot represent the replacement.
         Write::Modify { .. } => return Err("changing an order is not supported yet".into()),
     })
 }
 
-fn order(id: Cloid, terms: &PlaceOrder, asset: u32) -> Result<Order, String> {
+fn order(
+    id: Cloid,
+    terms: &PlaceOrder,
+    (asset, size_decimals): (u32, u32),
+) -> Result<Order, String> {
     let wire = |name: &str, value| {
         WireDecimal::try_from(value).map_err(|error| format!("the {name} {value} is {error}"))
     };
-    if terms.attached_stop.is_some() {
-        return Err("attached stops are not supported yet".into());
-    }
-    let OrderKind::Limit(limit) = &terms.kind else {
-        return Err("trigger orders are not supported yet".into());
+    let (price, order_type) = match &terms.kind {
+        OrderKind::Limit(limit) => (
+            limit.price,
+            OrderType::Limit {
+                tif: match limit.time_in_force {
+                    TimeInForce::Gtc => Tif::Gtc,
+                    TimeInForce::Ioc => Tif::Ioc,
+                    TimeInForce::Alo => Tif::Alo,
+                },
+            },
+        ),
+        OrderKind::Trigger(stop) => {
+            if !terms.reduce_only || stop.direction != TriggerDirection::StopLoss {
+                return Err("only reduce-only stop losses are supported".into());
+            }
+            let price = match stop.limit_price {
+                Some(price) => price,
+                None => market_stop_price(stop.trigger_price, terms.side, size_decimals)?,
+            };
+            (
+                price,
+                OrderType::Trigger {
+                    is_market: stop.limit_price.is_none(),
+                    trigger_price: wire("trigger price", stop.trigger_price)?,
+                    tpsl: Tpsl::Sl,
+                },
+            )
+        }
     };
     Ok(Order {
         asset,
         is_buy: terms.side == Side::Buy,
-        price: wire("price", limit.price)?,
+        price: wire("price", price)?,
         size: wire("size", terms.size)?,
         reduce_only: terms.reduce_only,
-        order_type: OrderType::Limit {
-            tif: match limit.time_in_force {
-                TimeInForce::Gtc => Tif::Gtc,
-                TimeInForce::Ioc => Tif::Ioc,
-                TimeInForce::Alo => Tif::Alo,
-            },
-        },
+        order_type,
         cloid: Some(id),
     })
 }
 
+/// A market stop has 10% slippage. Round outwards so the tick does not tighten it.
+/// <https://hyperliquid.gitbook.io/hyperliquid-docs/trading/take-profit-and-stop-loss-orders-tp-sl>
+/// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size>
+fn market_stop_price(trigger: Decimal, side: Side, size_decimals: u32) -> Result<Decimal, String> {
+    let (factor, rounding) = match side {
+        Side::Buy => (Decimal::new(11, 1), RoundingStrategy::ToPositiveInfinity),
+        Side::Sell => (Decimal::new(9, 1), RoundingStrategy::ToNegativeInfinity),
+    };
+    let decimals = 6u32
+        .checked_sub(size_decimals)
+        .ok_or("invalid perpetual size precision")?;
+    trigger
+        .checked_mul(factor)
+        .and_then(|price| price.round_sf_with_strategy(5, rounding))
+        .map(|price| price.round_dp_with_strategy(decimals, rounding))
+        .filter(|price| *price > Decimal::ZERO)
+        .ok_or_else(|| "the market stop price is outside the supported range".into())
+}
+
 #[cfg(test)]
 mod tests {
-    use keeper_events::{LimitOrder, TriggerDirection, TriggerOrder};
+    use keeper_events::{LimitOrder, TriggerOrder};
     use keeper_hyperliquid::HexBytes;
     use serde_json::json;
 
@@ -114,7 +173,7 @@ mod tests {
             address: HexBytes([1; 20]),
             fee: 50,
         };
-        serde_json::to_value(action(ID, write, 3, Some(builder)).unwrap()).unwrap()
+        serde_json::to_value(action(ID, write, None, (3, 5), Some(builder)).unwrap()).unwrap()
     }
 
     #[test]
@@ -153,12 +212,51 @@ mod tests {
     }
 
     #[test]
+    fn attached_stop_has_its_own_id_and_the_full_size() {
+        let mut parent = place(false);
+        parent.attached_stop = Some(keeper_events::AttachedStop {
+            key: "stop".parse().unwrap(),
+            trigger_price: "80001".parse().unwrap(),
+        });
+        let child = HexBytes([9; 16]);
+        let action = action(ID, &Write::Place(parent), Some(child), (3, 5), None).unwrap();
+        let wire = serde_json::to_value(action).unwrap();
+        assert_eq!(wire["grouping"], "normalTpsl");
+        assert_eq!(wire["orders"][0]["c"], ID.to_string());
+        assert_eq!(
+            wire["orders"][1],
+            json!({
+                "a": 3, "b": false, "p": "72000", "s": "0.001", "r": true,
+                "t": {"trigger": {"isMarket": true, "triggerPx": "80001", "tpsl": "sl"}},
+                "c": child.to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn position_stop_uses_zero_and_rounds_a_buy_up_to_the_tick() {
+        let mut stop = place(true);
+        stop.size = Decimal::ZERO;
+        stop.kind = OrderKind::Trigger(TriggerOrder {
+            trigger_price: "0.12345".parse().unwrap(),
+            position_level: true,
+            direction: TriggerDirection::StopLoss,
+            limit_price: None,
+        });
+        let action = action(ID, &Write::Place(stop), None, (3, 1), None).unwrap();
+        let wire = serde_json::to_value(action).unwrap();
+        assert_eq!(wire["grouping"], "positionTpsl");
+        assert_eq!(wire["orders"][0]["s"], "0");
+        assert_eq!(wire["orders"][0]["p"], "0.1358");
+    }
+
+    #[test]
     fn what_cannot_be_sent_is_not() {
         let mut trigger = place(true);
         trigger.kind = OrderKind::Trigger(TriggerOrder {
             trigger_price: "1".parse().unwrap(),
             position_level: false,
-            direction: TriggerDirection::StopLoss,
+            direction: TriggerDirection::TakeProfit,
             limit_price: None,
         });
         let mut fine = place(false);
@@ -178,7 +276,7 @@ mod tests {
             Write::Place(protected),
             modify,
         ] {
-            assert!(action(ID, &write, 3, None).is_err(), "{write:?}");
+            assert!(action(ID, &write, None, (3, 5), None).is_err(), "{write:?}");
         }
     }
 

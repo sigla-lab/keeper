@@ -227,11 +227,11 @@ impl Client {
         Ok(mode.into())
     }
 
-    /// All orders that are open, also those that wait for a trigger price.
+    /// The book, including orders waiting for a trigger. Use it for membership
+    /// and remaining size. An order status can still say open after cancellation
+    /// and can report the original size after a partial fill.
     pub async fn open_orders(&self, user: Address) -> Result<Vec<OpenOrder>, ReadError> {
-        self.0
-            .ask(HEAVY, &InfoRequest::FrontendOpenOrders { user })
-            .await
+        self.0.ask(HEAVY, &InfoRequest::OpenOrders { user }).await
     }
 
     /// Leverage and margin mode that the next position in `coin` gets.
@@ -351,7 +351,7 @@ enum InfoRequest<'a> {
     UserAbstraction {
         user: Address,
     },
-    FrontendOpenOrders {
+    OpenOrders {
         user: Address,
     },
     ActiveAssetData {

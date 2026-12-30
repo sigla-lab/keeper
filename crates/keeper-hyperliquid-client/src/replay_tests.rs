@@ -597,3 +597,50 @@ async fn finds_out_what_became_of_an_order() {
         json!({ "type": "orderStatus", "user": USER, "oid": wanted })
     );
 }
+
+#[tokio::test]
+async fn the_book_and_a_stale_status_can_disagree_about_the_remaining_size() {
+    let stand_in = StandIn::new(|request| {
+        let body = match request["type"].as_str()? {
+            "openOrders" => r#"[{"coin":"ETH","side":"B","limitPx":"1500","sz":"0.04","oid":123,"cloid":"0x11111111111111111111111111111111"},{"coin":"ETH","side":"A","limitPx":"1260","sz":"0","oid":124,"cloid":"0x22222222222222222222222222222222"}]"#,
+            "orderStatus" => r#"{"status":"order","order":{"order":{"coin":"ETH","side":"B","limitPx":"1500","sz":"0.1","origSz":"0.1","oid":123,"cloid":"0x11111111111111111111111111111111"},"status":"open","statusTimestamp":1234}}"#,
+            _ => panic!("unexpected request {request}"),
+        };
+        Some((200, body.into()))
+    }).await;
+    let client = stand_in.client(unlimited());
+    let book = client.open_orders(USER).await.unwrap();
+    let state = client
+        .order_status(USER, OidOrCloid::Oid(123))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(book[0].order_id, state.update.order_id);
+    assert_eq!(book[0].remaining_size.to_string(), "0.04");
+    assert_eq!(book[1].remaining_size.to_string(), "0");
+    assert_eq!(state.original_size.to_string(), "0.1");
+}
+
+#[tokio::test]
+async fn terminal_details_survive_the_status_lookup() {
+    for (detail, status) in [
+        ("reduceOnlyCanceled", OrderStatus::Canceled),
+        ("selfTradeCanceled", OrderStatus::Canceled),
+        ("minTradeNtlRejected", OrderStatus::Rejected),
+    ] {
+        let stand_in = StandIn::new(move |_| Some((200, json!({
+            "status":"order", "order": {
+                "order":{"coin":"ETH","side":"B","limitPx":"1500","sz":"0.1","origSz":"0.1","oid":123},
+                "status":detail, "statusTimestamp":1234
+            }
+        }).to_string()))).await;
+        let client = stand_in.client(unlimited());
+        let state = client
+            .order_status(USER, OidOrCloid::Oid(123))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.update.status, Some(status));
+        assert_eq!(state.update.detail, detail);
+    }
+}

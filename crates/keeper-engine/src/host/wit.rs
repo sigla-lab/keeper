@@ -101,6 +101,9 @@ pub(super) fn event(event: &Event) -> wit::Event {
             trade_id: fill.trade_id,
             time: fill.time,
         }),
+        From::Liquidation(_) => {
+            unreachable!("the engine settles liquidations without evaluating the strategy")
+        }
         From::Funding(funding) => To::Funding(wit::Funding {
             market: funding.market.clone(),
             amount: decimal::text(funding.amount),

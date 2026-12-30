@@ -3,14 +3,15 @@
 //! This is the whole way of an order, with the exchange as the only part that is
 //! not real. A backtest is this over candles of the past.
 
+mod margin;
 mod venue;
 
 use std::fmt;
 
-use keeper_events::{EventPayload, Timestamp};
+use keeper_events::{Decimal, EventPayload, Timestamp};
 
 use crate::deployment::{Error, Step};
-use crate::engine::{Answer, Engine};
+use crate::engine::{Answer, Engine, Refusal};
 use crate::replay::Input;
 pub use venue::{Fault, Fees, Report, SimulatedVenue};
 
@@ -77,6 +78,7 @@ impl Simulation {
     /// once more, as it does after a restart.
     #[must_use]
     pub fn new(engine: Engine, mut venue: SimulatedVenue, now: Timestamp) -> Self {
+        Self::fund(&engine, &mut venue);
         venue.reconnect();
         Self {
             engine,
@@ -84,6 +86,19 @@ impl Simulation {
             now,
             #[cfg(test)]
             kill: None,
+        }
+    }
+
+    fn fund(engine: &Engine, venue: &mut SimulatedVenue) {
+        if venue.available().is_none() {
+            let allocated = engine
+                .deployments()
+                .filter_map(|id| engine.envelope(id))
+                .map(|envelope| envelope.allocated_usdc)
+                .sum::<Decimal>();
+            if allocated > Decimal::ZERO {
+                venue.fund(allocated);
+            }
         }
     }
 
@@ -99,22 +114,55 @@ impl Simulation {
     pub fn input(&mut self, deployment: &str, input: Input) -> Result<Vec<Step>, SimulationError> {
         match input {
             Input::Event { time, payload } => {
+                crate::bounds::check(&payload).map_err(Error::ImplausibleNumber)?;
+                if let EventPayload::Funding(payment) = &payload {
+                    self.check_funding_market(deployment, &payment.market)?;
+                }
                 let mut steps = self.run_until(time)?;
-                match &payload {
+                let payload = match payload {
                     EventPayload::CandleClosed(candle) => {
-                        self.venue.candle(candle);
+                        self.venue.candle(&candle);
                         // The fills are from before the candle closed.
                         steps.extend(self.take_reports()?);
+                        EventPayload::CandleClosed(candle)
                     }
                     EventPayload::Quote(quote) => {
                         self.venue.mark(&quote.market, quote.mark_price, time);
                         steps.extend(self.take_reports()?);
+                        EventPayload::Quote(quote)
                     }
-                    EventPayload::Funding(_) => {}
+                    EventPayload::Funding(payment) => {
+                        EventPayload::Funding(self.venue.settle(payment))
+                    }
                     _ => return Err(SimulationError::Unexpected),
-                }
+                };
                 steps.extend(self.engine.handle(deployment, time, payload)?);
                 steps.extend(self.exchange()?);
+                Ok(steps)
+            }
+            Input::FundingRate {
+                time,
+                market,
+                oracle_price,
+                rate,
+            } => {
+                if oracle_price <= Decimal::ZERO || rate.abs() > Decimal::new(5, 3) {
+                    return Err(SimulationError::Unexpected);
+                }
+                crate::bounds::check_number("oracle price", oracle_price)
+                    .map_err(Error::ImplausibleNumber)?;
+                crate::bounds::check_number("funding rate", rate)
+                    .map_err(Error::ImplausibleNumber)?;
+                self.check_funding_market(deployment, &market)?;
+                let mut steps = self.run_until(time)?;
+                if let Some(payment) = self.venue.funding(&market, time, oracle_price, rate) {
+                    steps.extend(self.engine.handle(
+                        deployment,
+                        time,
+                        EventPayload::Funding(payment),
+                    )?);
+                    steps.extend(self.exchange()?);
+                }
                 Ok(steps)
             }
             Input::Offline { from, until } => {
@@ -125,6 +173,20 @@ impl Simulation {
                 Ok(steps)
             }
         }
+    }
+
+    // Check before advancing the clock or changing the venue's balance.
+    fn check_funding_market(&self, deployment: &str, market: &str) -> Result<(), Error> {
+        let envelope = self
+            .engine
+            .envelope(deployment)
+            .ok_or(Refusal::UnknownDeployment)?;
+        if !envelope.markets.iter().any(|name| name == market) {
+            return Err(Error::Unexpected(format!(
+                "{deployment} does not trade {market}"
+            )));
+        }
+        Ok(())
     }
 
     /// Lets the clock run. Every timer goes off exactly on time.
@@ -144,6 +206,7 @@ impl Simulation {
     /// Sends what is to be sent and passes on what comes back, until both sides
     /// have nothing left to say.
     pub fn exchange(&mut self) -> Result<Vec<Step>, SimulationError> {
+        Self::fund(&self.engine, &mut self.venue);
         let mut steps = Vec::new();
         if self.engine.deployments().any(|id| {
             self.engine.ledger(id).is_some_and(|ledger| {
@@ -204,7 +267,13 @@ impl Simulation {
         while let Some(report) = self.venue.next_report() {
             // The exchange knows an order by its id only.
             if let Some((deployment, _)) = self.engine.owner(report.order)? {
-                steps.extend(self.engine.handle(&deployment, self.now, report.payload)?);
+                let reports = match report.payload {
+                    EventPayload::Liquidation(exit) => {
+                        self.engine.liquidate(&deployment, self.now, exit)?
+                    }
+                    payload => self.engine.handle(&deployment, self.now, payload)?,
+                };
+                steps.extend(reports);
             }
         }
         Ok(steps)

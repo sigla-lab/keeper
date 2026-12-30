@@ -2854,6 +2854,11 @@ fn funding_counts() {
     }
     let ledger = stage.engine_ref().ledger("test").unwrap();
     assert_eq!(ledger.funding, number("-0.25"), "told twice, counted once");
+    assert_eq!(
+        stage.simulation.venue.isolated_margin("BTC"),
+        Some(number("89.7095"))
+    );
+    assert_eq!(ledger.equity(number("1000")), number("999.7095"));
 }
 
 #[test]
@@ -2997,4 +3002,338 @@ fn numbers_too_large_to_calculate_with_do_not_get_into_the_ledger() {
         engine.resume("test", now, markets(), huge, true),
         Err(Error::ImplausibleNumber(_))
     ));
+}
+
+#[test]
+fn settled_funding_received_after_a_close_changes_cash_once() {
+    let mut stage = Stage::new(&format!(
+        "{HOLD}candle-2 place exit sell 0.001 89000 ioc reduce-only"
+    ));
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    let time = stage.now() + 1;
+    let payment = Input::Event {
+        time,
+        payload: EventPayload::Funding(Funding {
+            market: "BTC".into(),
+            amount: number("-0.25"),
+            position_size: number("0.001"),
+            rate: number("0.0001"),
+            time,
+        }),
+    };
+    stage.simulation.input("test", payment.clone()).unwrap();
+    let mut stage = stage.restart();
+    stage.simulation.input("test", payment).unwrap();
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.funding, number("-0.25"));
+    assert_eq!(ledger.equity(number("1000")), number("999.669"));
+    assert_eq!(stage.simulation.venue.available(), Some(number("999.669")));
+    assert_eq!(
+        stage.simulation.venue.isolated_margin("BTC"),
+        Some(Decimal::ZERO)
+    );
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn funding_belongs_to_the_deployment_trading_the_market() {
+    let mut stage = Stage::new(HOLD);
+    let (strategy, params) = puppet("");
+    let params = params.replace("BTC", "ETH");
+    let envelope = Envelope {
+        markets: vec!["ETH".into()],
+        ..envelope(&strategy, &params)
+    };
+    let mut eth = markets();
+    eth[0].market = "ETH".into();
+    stage
+        .engine()
+        .start(
+            Origin::Phone,
+            "other",
+            START,
+            strategy,
+            envelope,
+            &params,
+            eth,
+            vec![],
+        )
+        .unwrap();
+    stage.flat("90000");
+    let before = stage.now();
+    let time = before + 1;
+    let rate = Input::FundingRate {
+        time,
+        market: "BTC".into(),
+        oracle_price: number("90000"),
+        rate: number("0.001"),
+    };
+    let payment = Input::Event {
+        time,
+        payload: EventPayload::Funding(Funding {
+            market: "BTC".into(),
+            amount: number("-0.25"),
+            position_size: number("0.001"),
+            rate: number("0.0001"),
+            time,
+        }),
+    };
+    for input in [rate.clone(), payment] {
+        assert!(stage.simulation.input("other", input).is_err());
+        assert_eq!(stage.now(), before);
+        assert_eq!(
+            stage.simulation.venue.isolated_margin("BTC"),
+            Some(number("89.9595"))
+        );
+        assert_eq!(
+            stage.engine_ref().ledger("other").unwrap().funding,
+            Decimal::ZERO
+        );
+    }
+    stage.simulation.input("test", rate).unwrap();
+    assert_eq!(
+        stage.engine_ref().ledger("test").unwrap().funding,
+        number("-0.09")
+    );
+    assert_eq!(
+        stage.simulation.venue.isolated_margin("BTC"),
+        Some(number("89.8695"))
+    );
+}
+
+#[test]
+fn historical_funding_settles_once_and_reaches_the_strategy() {
+    let mut stage = Stage::new(HOLD);
+    stage.flat("90000");
+    let time = stage.now() + 1;
+    let line = format!(
+        r#"{{"funding-rate":{{"time":{time},"market":"BTC","oracle_price":"88000","rate":"0.001"}}}}"#
+    );
+    let input: Input = serde_json::from_str(&line).unwrap();
+    let steps = stage.simulation.input("test", input.clone()).unwrap();
+    let EventPayload::Funding(payment) = &steps[0].event.payload else {
+        panic!("expected funding")
+    };
+    assert_eq!(payment.amount, number("-0.088"));
+    assert_eq!(payment.position_size, number("0.001"));
+    assert_eq!(payment.time, time);
+    assert_eq!(payment.rate, number("0.001"));
+    assert!(stage.heard().contains(&"funding".into()));
+    stage.simulation.input("test", input).unwrap();
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.funding, number("-0.088"));
+    assert_eq!(ledger.equity(number("1000")), number("999.8715"));
+    assert_eq!(
+        stage.simulation.venue.isolated_margin("BTC"),
+        Some(number("89.8715"))
+    );
+    assert_eq!(stage.simulation.venue.available(), Some(number("910")));
+    let mut stage = stage.restart();
+    stage
+        .simulation
+        .input(
+            "test",
+            Input::Event {
+                time,
+                payload: EventPayload::Funding(Funding {
+                    market: "BTC".into(),
+                    amount: number("-0.088"),
+                    position_size: number("0.001"),
+                    rate: number("0.001"),
+                    time,
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        stage.engine_ref().ledger("test").unwrap().funding,
+        number("-0.088")
+    );
+    assert_eq!(
+        stage.simulation.venue.isolated_margin("BTC"),
+        Some(number("89.8715"))
+    );
+}
+
+#[test]
+fn a_liquidation_is_booked_once_and_stops_the_stale_strategy() {
+    let mut stage = Stage::new(
+        "start leverage l 2
+        candle-1 place entry buy 0.01 91000 ioc stop guard 40000
+        candle-2 place resting buy 0.001 10000 gtc
+        candle-4 place again buy 0.001 91000 ioc",
+    );
+    stage.flat("90000");
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["guard", "resting"]);
+    stage.flat("45611");
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.01"));
+    stage.flat("45610");
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    assert!(stage.book().is_empty());
+    let mut stage = stage.restart();
+    stage.flat("90000");
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.markets()["BTC"].holding.size, Decimal::ZERO);
+    assert_eq!(ledger.equity(number("1000")), number("550"));
+    assert_eq!(ledger.realized_pnl, number("-443.9"));
+    assert_eq!(ledger.forfeited_margin, number("5.695"));
+    assert_eq!(ledger.liquidations, 1);
+    assert_eq!(ledger.fills, 1);
+    assert_eq!(stage.simulation.venue.arrived().len(), 2);
+    assert_eq!(stage.pause_reasons(), [PauseReason::PositionMismatch]);
+    assert_eq!(refused(stage.resume()), Refusal::PositionMismatch);
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn a_new_position_faces_the_close_and_only_the_close_of_its_entry_bar() {
+    for (low, close, stop, liquidations, fills, position) in [
+        ("44000", "89000", "46000", 0, 1, "0.01"),
+        ("44000", "45000", "46000", 0, 2, "0"),
+        ("42000", "45000", "45000", 1, 1, "0"),
+    ] {
+        let mut stage = Stage::new(&format!(
+            "start leverage l 2
+            candle-1 place entry buy 0.01 90000 gtc stop guard {stop}
+            candle-1 place later buy 0.001 43000 gtc"
+        ));
+        stage.flat("91000");
+        let mut bar = candle(1, low, "91000", close);
+        bar.open = number("91000");
+        stage.simulation.input("test", at_close(bar)).unwrap();
+        let ledger = stage.engine_ref().ledger("test").unwrap();
+        assert_eq!(
+            ledger.liquidations, liquidations,
+            "close {close}, stop {stop}"
+        );
+        assert_eq!(ledger.fills, fills, "close {close}, stop {stop}");
+        assert_eq!(stage.simulation.venue.position("BTC"), number(position));
+        if liquidations == 1 {
+            assert_eq!(ledger.equity(number("1000")), number("550"));
+            assert!(stage.book().is_empty());
+        }
+        assert_consistent(&stage.simulation, "test");
+    }
+}
+
+#[test]
+fn a_stop_at_maintenance_does_not_preempt_liquidation() {
+    let mut stage = Stage::new(
+        "start leverage l 2
+        candle-1 place entry buy 0.01 91000 ioc stop guard 46978",
+    );
+    stage
+        .simulation
+        .venue
+        .set_margin_tiers("BTC", &[(Decimal::ZERO, 40), (Decimal::ONE, 11)])
+        .unwrap();
+    stage.flat("90000");
+    let time = stage.now() + 1;
+    let payment = EventPayload::Funding(Funding {
+        market: "BTC".into(),
+        position_size: number("0.01"),
+        amount: number("1.94568181818181818181818184"),
+        rate: number("-0.002"),
+        time,
+    });
+    stage
+        .simulation
+        .input(
+            "test",
+            Input::Event {
+                time,
+                payload: payment,
+            },
+        )
+        .unwrap();
+    // The recurring tier rate makes the inverted threshold slightly lower.
+    let venue = &stage.simulation.venue;
+    let stop = number("46978");
+    assert_eq!(
+        venue.isolated_margin("BTC").unwrap() - number("430.22"),
+        venue.maintenance_margin("BTC", stop).unwrap()
+    );
+    assert_eq!(venue.liquidation_price("BTC"), Some(stop));
+    stage.candle("46000", "91000", "90000");
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.liquidations, 1);
+    assert_eq!(ledger.fills, 1);
+    assert_eq!(ledger.realized_pnl, number("-430.22"));
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn liquidation_takes_priority_over_same_bar_orders_except_for_an_earlier_stop() {
+    for (stop, liquidations) in [("46000", 0), ("45610", 1)] {
+        let mut stage = Stage::new(&format!(
+            "start leverage l 2
+            candle-1 place entry buy 0.01 91000 ioc stop guard {stop}
+            candle-2 place resting buy 0.001 45000 gtc"
+        ));
+        stage.flat("90000");
+        stage.flat("90000");
+        let mut bar = candle(2, "44000", "91000", "89000");
+        bar.open = number("90000");
+        stage.simulation.input("test", at_close(bar)).unwrap();
+        let ledger = stage.engine_ref().ledger("test").unwrap();
+        assert_eq!(ledger.liquidations, liquidations);
+        if liquidations == 1 {
+            assert_eq!(ledger.markets()["BTC"].holding.size, Decimal::ZERO);
+            assert_eq!(ledger.realized_pnl, number("-443.9"));
+            assert!(stage.book().is_empty());
+        } else {
+            assert_eq!(ledger.realized_pnl, number("-440"));
+        }
+        assert_consistent(&stage.simulation, "test");
+    }
+}
+
+#[test]
+fn funding_may_trigger_liquidation_before_a_strategy_order_reaches_the_venue() {
+    let mut stage = Stage::new(
+        "start leverage l 2
+        candle-1 place entry buy 0.01 91000 ioc stop guard 40000
+        funding place stale buy 0.001 91000 ioc",
+    );
+    stage.flat("90000");
+    stage.flat("45611");
+    let time = stage.now() + 1;
+    let input = Input::FundingRate {
+        time,
+        market: "BTC".into(),
+        oracle_price: number("90000"),
+        rate: number("0.0001"),
+    };
+    stage.simulation.input("test", input).unwrap();
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(ledger.liquidations, 1);
+    assert_eq!(ledger.funding, number("-0.09"));
+    assert_eq!(ledger.equity(number("1000")), number("550"));
+    assert_eq!(stage.simulation.venue.arrived().len(), 1);
+    assert!(stage.book().is_empty());
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn a_caller_cannot_inject_a_liquidation_into_a_deployment() {
+    let mut stage = Stage::new(HOLD);
+    stage.flat("90000");
+    let time = stage.now() + 1;
+    let payload = EventPayload::Liquidation(keeper_events::Liquidation {
+        market: "BTC".into(),
+        side: keeper_events::Side::Sell,
+        price: number("90000"),
+        size: number("0.001"),
+        gross_pnl: Decimal::ZERO,
+        forfeited_margin: number("90"),
+        trade_id: 99,
+        time,
+    });
+    assert!(stage.engine().handle("test", time, payload).is_err());
+    assert_eq!(stage.engine_ref().ledger("test").unwrap().liquidations, 0);
+    assert_consistent(&stage.simulation, "test");
 }

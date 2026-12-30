@@ -104,3 +104,41 @@ fn a_simulated_exchange_closes_the_loop() {
     );
     assert!(!output.status.success());
 }
+
+#[test]
+fn the_simulated_exchange_prints_the_funding_it_generates() {
+    let directory = tempfile::tempdir().unwrap();
+    package(directory.path());
+    let events = directory.path().join("events.jsonl");
+    let mut lines = std::fs::read_to_string(data("dca.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("start") || line.contains("candle-closed"))
+        .take(2)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    lines.push(r#"{"funding-rate":{"time":1767225660300,"market":"BTC","oracle_price":"88000","rate":"0.0000125"}}"#.into());
+    std::fs::write(&events, lines.join("\n")).unwrap();
+    let output = replay_with(
+        directory.path(),
+        &events,
+        &[Path::new("--envelope"), &data("envelope.json")],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let output = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        output
+            .matches(r#"{"funding":{"market":"BTC","amount":"-0.000308""#)
+            .count(),
+        1,
+        "{output}"
+    );
+    assert!(
+        output
+            .lines()
+            .last()
+            .unwrap()
+            .contains(r#""funding":"-0.000308""#),
+        "{output}"
+    );
+}

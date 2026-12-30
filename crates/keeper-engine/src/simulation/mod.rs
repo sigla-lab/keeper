@@ -11,7 +11,7 @@ use std::fmt;
 use keeper_events::{Decimal, EventPayload, Timestamp};
 
 use crate::deployment::{Error, Step};
-use crate::engine::{Answer, Engine};
+use crate::engine::{Answer, Engine, Refusal};
 use crate::replay::Input;
 pub use venue::{Fault, Fees, Report, SimulatedVenue};
 
@@ -115,6 +115,9 @@ impl Simulation {
         match input {
             Input::Event { time, payload } => {
                 crate::bounds::check(&payload).map_err(Error::ImplausibleNumber)?;
+                if let EventPayload::Funding(payment) = &payload {
+                    self.check_funding_market(deployment, &payment.market)?;
+                }
                 let mut steps = self.run_until(time)?;
                 let payload = match payload {
                     EventPayload::CandleClosed(candle) => {
@@ -150,6 +153,7 @@ impl Simulation {
                     .map_err(Error::ImplausibleNumber)?;
                 crate::bounds::check_number("funding rate", rate)
                     .map_err(Error::ImplausibleNumber)?;
+                self.check_funding_market(deployment, &market)?;
                 let mut steps = self.run_until(time)?;
                 if let Some(payment) = self.venue.funding(&market, time, oracle_price, rate) {
                     steps.extend(self.engine.handle(
@@ -169,6 +173,20 @@ impl Simulation {
                 Ok(steps)
             }
         }
+    }
+
+    // Check before advancing the clock or changing the venue's balance.
+    fn check_funding_market(&self, deployment: &str, market: &str) -> Result<(), Error> {
+        let envelope = self
+            .engine
+            .envelope(deployment)
+            .ok_or(Refusal::UnknownDeployment)?;
+        if !envelope.markets.iter().any(|name| name == market) {
+            return Err(Error::Unexpected(format!(
+                "{deployment} does not trade {market}"
+            )));
+        }
+        Ok(())
     }
 
     /// Lets the clock run. Every timer goes off exactly on time.

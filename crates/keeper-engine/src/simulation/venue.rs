@@ -72,6 +72,10 @@ impl Market {
         self.holding.cost / Decimal::from(self.leverage)
     }
 
+    fn equity(&self, price: Decimal) -> Decimal {
+        self.collateral + self.holding.unrealized(price)
+    }
+
     fn trade(
         &mut self,
         side: Side,
@@ -228,9 +232,14 @@ impl SimulatedVenue {
             return previous.clone();
         }
         market.payments.insert(payment.time, payment.clone());
-        if !market.holding.size.is_zero() {
-            market.collateral += payment.amount;
+        if market.holding.size.is_zero() {
+            // A settled payment can arrive after the position has closed.
+            if let Some(cash) = &mut self.cash {
+                *cash += payment.amount;
+            }
+            return payment;
         }
+        market.collateral += payment.amount;
         if let Some(price) = market.mark
             && self.breached(&payment.market, price)
         {
@@ -275,9 +284,17 @@ impl SimulatedVenue {
     }
 
     #[must_use]
-    pub fn liquidation_price(&self, market: &str) -> Option<Decimal> {
-        let market = self.markets.get(market)?;
-        Tier::liquidation_price(&market.tiers, &market.holding, market.collateral)
+    pub fn liquidation_price(&self, name: &str) -> Option<Decimal> {
+        let market = self.markets.get(name)?;
+        let price = Tier::liquidation_price(&market.tiers, &market.holding, market.collateral)?;
+        // A recurring rate can put the inverse just off an exact tick. Only
+        // snap to that tick when the forward calculation confirms equality.
+        let unit = price_tick(price, &market.info);
+        let nearest = (price / unit).round() * unit;
+        if self.maintenance_margin(name, nearest) == Some(market.equity(nearest)) {
+            return Some(nearest);
+        }
+        Some(price)
     }
 
     /// The collateral at entry prices, after fees and funding.
@@ -428,9 +445,7 @@ impl SimulatedVenue {
             && !market.holding.size.is_zero()
             && self
                 .maintenance_margin(name, price)
-                .is_some_and(|maintenance| {
-                    market.collateral + market.holding.unrealized(price) <= maintenance
-                })
+                .is_some_and(|maintenance| market.equity(price) <= maintenance)
     }
 
     fn liquidate(&mut self, name: &str, price: Decimal, time: Timestamp) {
@@ -538,6 +553,9 @@ impl SimulatedVenue {
                     Some((index, order.since)),
                     candle.close_time,
                 );
+                if self.risk_at_close(candle) {
+                    return;
+                }
             }
         }
     }
@@ -548,7 +566,7 @@ impl SimulatedVenue {
         let name = &candle.market;
         let market = &self.markets[name];
         if market.filled_at > candle.open_time {
-            return false;
+            return self.risk_at_close(candle);
         }
         if self.breached(name, candle.open) {
             self.liquidate(name, candle.open, candle.close_time);
@@ -556,6 +574,24 @@ impl SimulatedVenue {
         }
         let long = market.holding.size > Decimal::ZERO;
         let adverse = if long { candle.low } else { candle.high };
+        self.risk_at(candle, candle.open, adverse, candle.open_time)
+    }
+
+    // The extremes may precede a fill. Only the close can test the new
+    // position and its newly armed stop before another order matches.
+    fn risk_at_close(&mut self, candle: &Candle) -> bool {
+        self.risk_at(candle, candle.close, candle.close, candle.close_time)
+    }
+
+    fn risk_at(
+        &mut self,
+        candle: &Candle,
+        first_price: Decimal,
+        adverse: Decimal,
+        active_by: Timestamp,
+    ) -> bool {
+        let name = &candle.market;
+        let long = self.markets[name].holding.size > Decimal::ZERO;
         while self.breached(name, adverse) {
             let threshold = self.liquidation_price(name).unwrap_or(adverse);
             let earlier = self
@@ -568,17 +604,15 @@ impl SimulatedVenue {
                     };
                     if order.terms.market != *name
                         || order.waiting_for.is_some()
-                        || order.since > candle.open_time
+                        || order.since > active_by
                     {
                         return None;
                     }
                     let price = trigger.trigger_price;
-                    let ahead = if long {
-                        price > threshold
-                    } else {
-                        price < threshold
-                    };
-                    (ahead && !self.reducible(&order.terms).is_zero()).then_some((index, price))
+                    // Test equity at the stop directly. Inverting a recurring
+                    // tier rate can move the computed threshold off a tie.
+                    (!self.breached(name, price) && !self.reducible(&order.terms).is_zero())
+                        .then_some((index, price))
                 })
                 .max_by_key(|&(_, price)| if long { price } else { -price });
             let Some((index, price)) = earlier else {
@@ -586,9 +620,9 @@ impl SimulatedVenue {
                 return true;
             };
             let price = if long {
-                price.min(candle.open)
+                price.min(first_price)
             } else {
-                price.max(candle.open)
+                price.max(first_price)
             };
             self.trigger(index, price, candle.close_time);
         }
@@ -1028,13 +1062,18 @@ impl SimulatedVenue {
 }
 
 /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size>
-fn round_exit(price: Decimal, info: &MarketInfo, side: Side) -> Decimal {
+fn price_tick(price: Decimal, info: &MarketInfo) -> Decimal {
     let mut places = 6_u32.saturating_sub(info.size_decimals);
     let mut unit = Decimal::new(1, places);
     while places > 0 && price >= unit * Decimal::from(100_000) {
         unit *= Decimal::TEN;
         places -= 1;
     }
+    unit
+}
+
+fn round_exit(price: Decimal, info: &MarketInfo, side: Side) -> Decimal {
+    let unit = price_tick(price, info);
     let units = price / unit;
     let rounded = match side {
         Side::Buy => units.ceil(),

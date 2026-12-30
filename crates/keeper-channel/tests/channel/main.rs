@@ -129,18 +129,32 @@ async fn a_paired_device_reads_a_deployment_and_follows_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_phone_sees_the_strategys_view_and_why_it_paused() {
-    let trading = Trading::with_script(r#"start view { "rounds": 3 }
-start pause missing-funds"#);
+    let trading = Trading::with_script(
+        r#"start view { "rounds": 3 }
+start pause missing-funds"#,
+    );
     let (relay, _keeper, mut phone) = stage(&trading.feed).await;
     let session = phone.connect(&relay.url).await.unwrap();
     let stream = phone.follow(&session).await;
-    assert_eq!(phone.catch_up(&stream).await, [Applied::Snapshot, Applied::Live]);
+    assert_eq!(
+        phone.catch_up(&stream).await,
+        [Applied::Snapshot, Applied::Live]
+    );
     let deployment = phone.status.unwrap().deployments.remove(0);
     assert_eq!(deployment.state(), DeploymentState::Paused);
-    assert_eq!(deployment.strategy_view.as_deref(), Some(r#"{ "rounds": 3 }"#));
+    assert_eq!(
+        deployment.strategy_view.as_deref(),
+        Some(r#"{ "rounds": 3 }"#)
+    );
     assert_eq!(deployment.resume_after_position_change, Some(false));
-    assert_eq!(deployment.strategy_pause_reason.as_deref(), Some("missing-funds"));
-    assert_eq!(deployment.pause_reasons().collect::<Vec<_>>(), [status::PauseReason::StrategyRequested]);
+    assert_eq!(
+        deployment.strategy_pause_reason.as_deref(),
+        Some("missing-funds")
+    );
+    assert_eq!(
+        deployment.pause_reasons().collect::<Vec<_>>(),
+        [status::PauseReason::StrategyRequested]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

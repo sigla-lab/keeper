@@ -215,7 +215,7 @@ pub fn changes(old: &StatusSnapshot, new: &StatusSnapshot) -> Vec<StatusChange> 
     }
     let id = |deployment: &DeploymentStatus| deployment.deployment_id.clone();
     let (changed, removed) = compare(&old.deployments, &new.deployments, id);
-    changes.extend(changed.into_iter().map(Change::Deployment));
+    changes.extend(changed.into_iter().map(Box::new).map(Change::Deployment));
     // Its ledger goes with it.
     changes.extend(removed.into_iter().map(Change::RemovedDeploymentId));
     let id = |ledger: &LedgerSummary| ledger.deployment_id.clone();

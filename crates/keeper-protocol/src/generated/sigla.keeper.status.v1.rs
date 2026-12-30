@@ -87,7 +87,7 @@ pub mod status_change {
         KillSwitch(super::KillSwitchStatus),
         /// Key: deployment_id.
         #[prost(message, tag = "2")]
-        Deployment(super::DeploymentStatus),
+        Deployment(::prost::alloc::boxed::Box<super::DeploymentStatus>),
         /// Key: deployment_id.
         #[prost(message, tag = "3")]
         Ledger(super::LedgerSummary),

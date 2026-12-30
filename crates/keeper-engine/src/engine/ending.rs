@@ -279,7 +279,10 @@ impl Engine {
             };
             let factor = if side == Side::Buy { 105 } else { 95 };
             let limit = price * Decimal::from(factor) / Decimal::ONE_HUNDRED;
-            let price = floor_price(limit, state.size_decimals);
+            let Some(size_decimals) = state.size_decimals else {
+                continue;
+            };
+            let price = floor_price(limit, size_decimals);
             if price.is_zero() {
                 continue;
             }

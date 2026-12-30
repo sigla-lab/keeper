@@ -1,6 +1,6 @@
 //! The part of the store that belongs to the ledger.
 
-use keeper_events::{Event, IntentKey, Rejection, Timer, Timestamp};
+use keeper_events::{Event, EventPayload, IntentKey, Rejection, Timer, Timestamp};
 use keeper_hyperliquid::Cloid;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
@@ -193,7 +193,29 @@ impl Store {
             })
             .optional()?;
         row.map(|(number, envelope, ledger)| {
-            Ok((Tag { number }, from_json(&envelope)?, from_json(&ledger)?))
+            let mut ledger: Ledger = from_json(&ledger)?;
+            if ledger
+                .markets
+                .values()
+                .any(|market| market.size_decimals.is_none())
+            {
+                // Read only the market specifications. The positions in Start
+                // predate any fills recorded in the ledger.
+                let payload: String = self.connection.query_row(
+                    "SELECT payload FROM events WHERE deployment = ?1 AND seq = ?2",
+                    params![id, to_sql(ledger.started)?],
+                    |row| row.get(0),
+                )?;
+                let EventPayload::Start(start) = from_json(&payload)? else {
+                    return Err(corrupt(&"expected the latest start"));
+                };
+                for info in start.markets {
+                    if let Some(market) = ledger.markets.get_mut(&info.market) {
+                        market.size_decimals.get_or_insert(info.size_decimals);
+                    }
+                }
+            }
+            Ok((Tag { number }, from_json(&envelope)?, ledger))
         })
         .transpose()
     }

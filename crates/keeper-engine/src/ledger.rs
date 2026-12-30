@@ -198,8 +198,8 @@ pub struct MarketState {
     pub price: Option<Decimal>,
     /// When it had that price.
     price_at: Timestamp,
-    #[serde(default)]
-    pub(crate) size_decimals: u32,
+    /// Absent in ledgers saved before the engine could close a position.
+    pub(crate) size_decimals: Option<u32>,
     /// The position was taken over from Hyperliquid at this time, and has all
     /// fills up to then.
     position_as_of: Timestamp,
@@ -375,7 +375,7 @@ pub struct Ledger {
     /// Position of the latest event that is part of this.
     pub(crate) cursor: u64,
     /// Position and time of the latest start.
-    started: u64,
+    pub(crate) started: u64,
     pub(crate) started_at: Timestamp,
     /// Time of the first one.
     deployed_at: Timestamp,
@@ -733,14 +733,14 @@ impl Ledger {
                     holding: Holding::default(),
                     price: None,
                     price_at: 0,
-                    size_decimals: info.size_decimals,
+                    size_decimals: Some(info.size_decimals),
                     position_as_of: 0,
                     max_leverage: None,
                     leverage: None,
                     pending_leverage: None,
                 });
             market.max_leverage = info.max_leverage;
-            market.size_decimals = info.size_decimals;
+            market.size_decimals = Some(info.size_decimals);
             if let Some(price) = info.mark_price
                 && time >= market.price_at
             {

@@ -490,10 +490,14 @@ impl Stage {
     }
 
     fn with(script: &str, change: impl FnOnce(&mut Envelope)) -> Self {
+        Self::with_store(script, Store::in_memory().unwrap(), change)
+    }
+
+    fn with_store(script: &str, store: Store, change: impl FnOnce(&mut Envelope)) -> Self {
         let (strategy, params) = puppet(script);
         let mut envelope = envelope(&strategy, &params);
         change(&mut envelope);
-        let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+        let mut engine = Engine::open(store).unwrap();
         engine
             .start(
                 Origin::Phone,
@@ -1664,6 +1668,13 @@ fn signed_close(stage: &Stage, id: u8) -> Approved {
 
 fn end_stage(script: &str) -> Stage {
     let mut stage = Stage::new(script);
+    pair_phone(&mut stage);
+    stage.flat("90000");
+    stage.flat("90000");
+    stage
+}
+
+fn pair_phone(stage: &mut Stage) {
     let phone = crate::Phone {
         channel_key: PHONE,
         command_key: [2; 65],
@@ -1671,9 +1682,6 @@ fn end_stage(script: &str) -> Stage {
         receipt: vec![],
     };
     stage.engine().store_for_tests().pair(1, &phone, 1).unwrap();
-    stage.flat("90000");
-    stage.flat("90000");
-    stage
 }
 
 #[test]
@@ -1820,6 +1828,41 @@ fn a_partial_close_keeps_the_stop_until_a_fresh_command_flattens() {
             repeated: true
         }
     );
+}
+
+#[test]
+fn closing_after_an_upgrade_uses_the_deployments_price_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keeper.db");
+    let script = "start leverage l 1
+        candle-1 place hold buy 0.02 1000 ioc";
+    let mut stage = Stage::with_store(script, Store::open(&path).unwrap(), |_| {});
+    pair_phone(&mut stage);
+    stage.flat("998.5");
+    assert_eq!(stage.simulation.venue.position("BTC"), number("0.02"));
+
+    // Before the engine could close a position, the precision lived only in Start.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE ledgers SET ledger = json_remove(ledger, '$.markets.BTC.size_decimals')",
+            [],
+        )
+        .unwrap();
+    let mut stage = stage.restart();
+    let close = signed_close(&stage, 1);
+    let now = stage.now();
+    stage
+        .engine()
+        .loosen(now, &close, Circumstances::default())
+        .unwrap();
+    stage.simulation.exchange().unwrap();
+    let order = &stage.simulation.venue.arrived().last().unwrap().1;
+    let keeper_events::OrderKind::Limit(limit) = &order.kind else {
+        unreachable!()
+    };
+    assert_eq!(limit.price, number("948.5"));
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
 }
 
 #[test]

@@ -816,7 +816,10 @@ fn a_rejected_child_is_evidence_for_one_accepted_parent() {
         .unwrap();
     let request = stage.engine().next_request(now).unwrap().unwrap();
     let mut stage = stage.restart();
-    assert_eq!(stage.engine_ref().unresolved().unwrap(), [request.clone()]);
+    assert_eq!(
+        stage.engine_ref().unresolved().unwrap(),
+        std::slice::from_ref(&request)
+    );
     let report = EventPayload::OrderUpdate(keeper_events::OrderUpdate {
         order: "guard".parse().unwrap(),
         market: "BTC".into(),

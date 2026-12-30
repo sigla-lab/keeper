@@ -275,7 +275,7 @@ impl SimulatedVenue {
                     order.id,
                     &order.terms,
                     price,
-                    Liquidity::Maker,
+                    Some((index, order.since)),
                     candle.close_time,
                 );
             }
@@ -321,7 +321,7 @@ impl SimulatedVenue {
             "triggered",
             now,
         );
-        self.fill(id, &terms, price, Liquidity::Taker, now);
+        self.fill(id, &terms, price, None, now);
     }
 
     fn reducible(&self, order: &PlaceOrder) -> Decimal {
@@ -354,6 +354,11 @@ impl SimulatedVenue {
                 if let Some((child, stop)) = stop {
                     let parent = self.find(id).map(|_| id);
                     self.rest(child, &stop, parent, now);
+                    // An immediate fill can flatten the position before the
+                    // child reaches the book.
+                    if parent.is_none() && self.position(&stop.market).is_zero() {
+                        self.cancel(self.book.len() - 1, "reduceOnlyCanceled", now);
+                    }
                 }
                 Ok(())
             }
@@ -444,9 +449,7 @@ impl SimulatedVenue {
             if order.size.normalize().scale() > info.size_decimals {
                 return Err(("lot-size", "Order has invalid size."));
             }
-            if !is_on_tick(trigger.trigger_price, info) {
-                return Err(("tick", "Price must be divisible by tick size."));
-            }
+            check_tick(trigger.trigger_price, info)?;
             self.rest(id, order, None, now);
             return Ok(());
         }
@@ -480,7 +483,7 @@ impl SimulatedVenue {
                 "Post only order would have immediately matched.",
             )),
             (Some(price), _) => {
-                self.fill(id, order, price, Liquidity::Taker, now);
+                self.fill(id, order, price, None, now);
                 Ok(())
             }
             (None, TimeInForce::Ioc) => Err((
@@ -513,8 +516,9 @@ impl SimulatedVenue {
         if order.size.normalize().scale() > info.size_decimals {
             return Err(("lot-size", "Order has invalid size."));
         }
-        if !is_on_tick(limit.price, info) {
-            return Err(("tick", "Price must be divisible by tick size."));
+        check_tick(limit.price, info)?;
+        if let Some(stop) = &order.attached_stop {
+            check_tick(stop.trigger_price, info)?;
         }
         if order.reduce_only && self.reducible(order).is_zero() {
             return Err(("reduce-only", "Reduce only order would increase position."));
@@ -545,7 +549,7 @@ impl SimulatedVenue {
         id: Cloid,
         order: &PlaceOrder,
         price: Decimal,
-        liquidity: Liquidity,
+        maker: Option<(usize, Timestamp)>,
         time: Timestamp,
     ) {
         let available = if order.reduce_only {
@@ -577,9 +581,10 @@ impl SimulatedVenue {
             .get_mut(&order.market)
             .expect("checked on placement");
         let closed_pnl = market.holding.trade(order.side, size, price);
-        let rate = match liquidity {
-            Liquidity::Taker => self.fees.taker,
-            Liquidity::Maker => self.fees.maker,
+        let (liquidity, rate) = if maker.is_some() {
+            (Liquidity::Maker, self.fees.maker)
+        } else {
+            (Liquidity::Taker, self.fees.taker)
         };
         self.trades += 1;
         let fill = Fill {
@@ -603,18 +608,15 @@ impl SimulatedVenue {
         if status == OrderStatus::Open {
             let mut remaining = order.clone();
             remaining.size = left;
-            let index = self
-                .book
-                .iter()
-                .position(|child| child.waiting_for == Some(id))
-                .unwrap_or(self.book.len());
+            // Only a new taker remainder goes to the back of the book.
+            let (index, since) = maker.unwrap_or((self.book.len(), time));
             self.book.insert(
                 index,
                 Resting {
                     id,
                     terms: remaining,
                     waiting_for: None,
-                    since: time,
+                    since,
                 },
             );
         } else if let Some(child) = self
@@ -682,13 +684,18 @@ impl SimulatedVenue {
 }
 
 /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size>
-fn is_on_tick(price: Decimal, info: &MarketInfo) -> bool {
+fn check_tick(price: Decimal, info: &MarketInfo) -> Result<(), (&'static str, &'static str)> {
     let price = price.normalize();
     let max_decimals: u32 = match info.class {
         MarketClass::Perp => 6,
         MarketClass::Spot => 8,
     };
     let figures = price.mantissa().unsigned_abs().to_string().len();
-    price.scale() == 0
+    if price.scale() == 0
         || (figures <= 5 && price.scale() <= max_decimals.saturating_sub(info.size_decimals))
+    {
+        Ok(())
+    } else {
+        Err(("tick", "Price must be divisible by tick size."))
+    }
 }

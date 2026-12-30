@@ -209,8 +209,16 @@ Places one order. Answered with `intent-result`.
   reduce-only. Its updates and fills use its own key.
 - A `position-level` trigger must be reduce-only with size zero. It closes the
   whole position as it stands at the time of the trigger.
-- The current live and simulated exchanges refuse both new forms. In particular,
-  an order with an attached stop is rejected as a whole.
+- The parent and its stop share one intent result. A resting parent must fill
+  completely before the stop can trigger. A partially filled IOC arms the
+  stop for the full original size. Canceling a resting parent also cancels
+  its waiting stop. Both orders count towards the deployment's limit.
+- In replay a quote supplies the mark and the market stop's execution price.
+  With only one-minute candles the low stands in for a sell stop's mark and
+  execution price, the high for a buy stop's. Reaching the trigger is enough.
+  Orders are checked oldest first. A stop placed or armed during that candle
+  sees only the close. Candle prices are a proxy for the mark and cannot
+  establish the sequence of trades inside the minute.
 - `reduce-only` orders can only shrink a position. The engine lets them through
   when it blocks others.
 - The engine does not round. A price or size that does not follow the

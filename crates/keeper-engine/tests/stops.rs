@@ -700,3 +700,70 @@ fn flat_then_reopen() {
         );
     }
 }
+
+#[test]
+fn off_tick_stop_rejects_the_whole_pair_before_matching() {
+    let mut exchange = Exchange::new("ADA", "0.125");
+    let answer = exchange.limit(
+        "entry",
+        Side::Buy,
+        &json!("100"),
+        "0.13",
+        TimeInForce::Ioc,
+        Role::Protected(&json!("0.112345")),
+    );
+    assert!(matches!(answer, Answer::Rejected { code, .. } if code == "tick"));
+    assert_eq!(exchange.position(), "0");
+    assert_eq!(exchange.venue.open_orders().count(), 0);
+}
+
+#[test]
+fn a_protected_entry_that_flattens_the_position_cancels_its_stop() {
+    for (price, tif) in [("0.12", TimeInForce::Ioc), ("0.14", TimeInForce::Gtc)] {
+        let mut exchange = Exchange::new("ADA", "0.125");
+        exchange.long(&json!("100"));
+        assert_eq!(
+            exchange.limit(
+                "entry",
+                Side::Sell,
+                &json!("100"),
+                price,
+                tif,
+                Role::Protected(&json!("0.15")),
+            ),
+            Answer::Accepted
+        );
+        exchange.candle("0.141");
+        assert_eq!(exchange.position(), "0");
+        assert_eq!(
+            exchange.status("entry-stop"),
+            "reduceOnlyCanceled",
+            "{tif:?}"
+        );
+        assert_eq!(exchange.venue.open_orders().count(), 0);
+    }
+}
+
+#[test]
+fn a_partial_fill_keeps_its_place_ahead_of_a_later_order() {
+    let mut exchange = Exchange::new("ADA", "0.125");
+    for (key, price) in [("first", "0.12"), ("second", "0.11")] {
+        assert_eq!(
+            exchange.limit(
+                key,
+                Side::Buy,
+                &json!("100"),
+                price,
+                TimeInForce::Gtc,
+                Role::Entry,
+            ),
+            Answer::Accepted
+        );
+    }
+    for (depth, price) in [("40", "0.119"), ("20", "0.109")] {
+        exchange.venue.limit_next_fill_to(depth.parse().unwrap());
+        exchange.candle(price);
+    }
+    assert_eq!(exchange.filled("first"), "60");
+    assert_eq!(exchange.filled("second"), "100");
+}

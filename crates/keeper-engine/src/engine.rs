@@ -1361,10 +1361,11 @@ impl Engine {
                 }
                 Outcome::Skipped => {}
                 Outcome::Evaluated(intents) | Outcome::Controlled { intents, .. } => {
-                    if let Some(control) = outcome.control() {
-                        if ledger.ending.is_none() {
-                            ledger.control(control, entry.event.time);
-                        }
+                    if let Some(control) = outcome.control()
+                        && ledger.ending.is_none()
+                    {
+                        ledger.control(control, entry.event.time);
+                        step.sync = ledger.ending.is_some();
                     }
                     for intent in intents {
                         if ledger.ending.is_some() {

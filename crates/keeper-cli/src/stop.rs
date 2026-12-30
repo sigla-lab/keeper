@@ -201,14 +201,10 @@ fn carry_out(data: &Data, command: &Command) -> Result<()> {
         Verdict::Accepted(Durability::InMemoryOnly) => {
             Err("it could not be stored, so nothing has changed".into())
         }
-        Verdict::Refused(Refusal::UnknownDeployment)
-            if matches!(command.what, Tightening::End(_)) =>
-        {
-            let Tightening::End(id) = &command.what else {
-                unreachable!()
-            };
-            Err(unknown(id))
-        }
+        Verdict::Refused(Refusal::UnknownDeployment) => match &command.what {
+            Tightening::End(id) | Tightening::Pause(id) => Err(unknown(id)),
+            Tightening::EngageKillSwitch => Err(Refusal::UnknownDeployment.into()),
+        },
         Verdict::Refused(refusal) | Verdict::Repeated(Err(refusal)) => Err(refusal.into()),
         Verdict::Accepted(Durability::Stored) | Verdict::Repeated(Ok(())) | Verdict::End { .. } => {
             tell(&command.what, Durability::Stored)

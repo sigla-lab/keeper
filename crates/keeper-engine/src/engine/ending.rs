@@ -1,16 +1,17 @@
 //! Engine-owned settlement, shared by commands and strategy controls.
 
-use super::{Account, CommandId, Engine, Error, Mandate, Refusal, Status, Timestamp};
-use super::{Durability, Verdict};
+use super::{
+    Account, CommandId, Durability, Engine, Error, Mandate, Refusal, Status, Timestamp, Verdict,
+};
 use crate::Hash;
 use crate::gate;
-use crate::ledger::Ledger;
-use crate::ledger::PauseReason;
+use crate::ledger::{Ledger, PauseReason};
 use crate::store::{Progress, WriteRecord, WriteState};
 use keeper_events::{
     Decimal, Intent, IntentKey, LimitOrder, OrderKind, PlaceOrder, Side, TimeInForce,
 };
 use keeper_hyperliquid::Cloid;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What remained at the venue when this attempt settled.
@@ -29,7 +30,6 @@ pub struct EndReceipt {
     pub remaining: Option<Vec<RemainingOrder>>,
     pub error: Option<String>,
 }
-use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Ending {
@@ -92,16 +92,7 @@ impl Account {
     }
 
     pub(super) fn check_end(&self) -> Result<(), Error> {
-        if self.deployment.status() == Status::Ended
-            || self
-                .ledger
-                .ending
-                .as_ref()
-                .is_some_and(|end| end.receipt.remaining.is_none())
-        {
-            return Err(Refusal::WrongState.into());
-        }
-        Ok(())
+        check_end(self.deployment.status(), &self.ledger)
     }
 }
 
@@ -155,6 +146,14 @@ impl Engine {
             return Ok(());
         }
         let mut ledger = account.ledger.clone();
+        for cloid in orders.keys() {
+            if !ledger.orders.values().any(|order| order.cloid == *cloid)
+                && self.owner(*cloid)?.is_some_and(|(owner, _)| owner == *id)
+            {
+                // A venue order that belongs to us has not reached the ledger.
+                return Ok(());
+            }
+        }
         if ledger.markets.iter().any(|(market, state)| {
             state.holding.size != positions.get(market).copied().unwrap_or_default()
         }) || ledger
@@ -352,14 +351,7 @@ impl Engine {
         if !self.accounts.contains_key(id) && mandate.is_none() {
             let (_, _, mut ledger) = self.store.ledger(id)?.ok_or(Refusal::UnknownDeployment)?;
             let record = self.store.record(id)?.ok_or(Refusal::UnknownDeployment)?;
-            if record.status == Status::Ended
-                || ledger
-                    .ending
-                    .as_ref()
-                    .is_some_and(|end| end.receipt.remaining.is_none())
-            {
-                return Err(Refusal::WrongState.into());
-            }
+            check_end(record.status, &ledger)?;
             let seq = self.store.last(id)?.map_or(0, |(seq, _)| seq);
             begin(&mut ledger, command, false, seq, now);
             self.store.request_end(id, now, &ledger, command, None)??;
@@ -382,8 +374,18 @@ impl Engine {
         let account = self.account(id)?;
         account.ledger = ledger;
         account.stale = false;
+        // The request is already durable. If preparing the cancellations fails,
+        // the next poll continues from the same ledger.
+        drop(self.absorb(id, now));
         Ok(())
     }
+}
+
+fn check_end(status: Status, ledger: &Ledger) -> Result<(), Error> {
+    if status == Status::Ended || ledger.end_receipt().is_some_and(|end| end.error.is_none()) {
+        return Err(Refusal::WrongState.into());
+    }
+    Ok(())
 }
 
 fn begin(ledger: &mut Ledger, command: CommandId, close: bool, seq: u64, now: Timestamp) {

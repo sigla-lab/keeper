@@ -112,7 +112,7 @@ impl Engine {
     /// Carries out a command, unless that was done before. All checks are made once
     /// more, because time has passed since [`Engine::examine`].
     ///
-    /// `circumstances` do not matter for a release. After an error nothing has changed,
+    /// `circumstances` do not matter for a release or a close. After an error nothing has changed,
     /// and the same command may be given again.
     pub fn loosen(
         &mut self,

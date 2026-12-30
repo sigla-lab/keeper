@@ -611,8 +611,9 @@ impl Deployment {
                     }
                     Err(failure) => (Outcome::Failed(failure), None, None),
                 };
-            store.settle(&self.id, event, &outcome, state.as_deref(), view.as_deref())?;
-            if let Some(status) = outcome.status() {
+            let status =
+                store.settle(&self.id, event, &outcome, state.as_deref(), view.as_deref())?;
+            if let Some(status) = status {
                 self.status = status;
             }
             if view.is_some() {

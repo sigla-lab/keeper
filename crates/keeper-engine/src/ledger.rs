@@ -952,7 +952,8 @@ impl Ledger {
     }
 
     /// Picks the orders the engine has to cancel by itself: strays, and if
-    /// `opening` is set, those that would open something. Each comes with the
+    /// `opening` is set, those that would open something. Ending withdraws
+    /// every resting order except a protective stop. Each comes with the
     /// number of the attempt.
     pub(crate) fn withdraw_orders(&mut self, now: Timestamp, opening: bool) -> Vec<(Write, u32)> {
         self.orders

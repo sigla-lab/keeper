@@ -31,11 +31,15 @@ key or Hyperliquid. Time comes from `event.time` only.
   - `pause(reason)` pauses the deployment as a user request would. The reason
     is 1 to 256 UTF-8 bytes and goes into status. Opening orders are withdrawn.
     Reduce-only orders and stops stay. A paired phone must sign a resume.
-  - `end(false)` ends the deployment and releases its markets. The engine
-    withdraws opening orders and leaves the position alone. The strategy
-    receives no further events. Late reports can still update the ledger.
-  - `end(true)` asks to close the position too. Until closing is supported,
-    Keeper pauses with a reason instead of claiming the deployment ended.
+  - `end(false)` asks the engine to end the deployment, keeping positions and
+    stop losses. It cancels the other resting orders, including reduce-only
+    limits. The strategy receives no further events and the engine ignores
+    any writes in that output. Late reports still update the ledger.
+  - `end(true)` asks the engine to close the positions too. This follows the
+    same [settlement rules](../commands.md#ending-a-deployment) as a signed
+    close. Each market gets at most one reduce-only IOC. If a position remains,
+    the deployment stays paused and the user can ask for a new attempt.
+    Only a successful settlement releases the markets.
 - **`view`** is optional JSON for a device. Keeper keeps the latest valid
   text exactly as returned, including whitespace. Missing, malformed or
   larger than 16 KiB (16,384 UTF-8 bytes) leaves the previous view in place.
@@ -109,7 +113,7 @@ The deployment is paused (`paused`) or over (`ended`).
 
 - From here on the engine rejects everything that could increase risk. Cancelling
   and reduce-only orders still go through, including those returned for this event.
-- While paused, the strategy still hears about its own orders and funding, but
+- During an ordinary pause the strategy still hears about its own orders and funding, but
   gets no market data and no timers.
 
 ### `candle-closed`

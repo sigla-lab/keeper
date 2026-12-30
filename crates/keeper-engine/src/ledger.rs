@@ -770,9 +770,9 @@ impl Ledger {
             }
             OrderStatus::Filled | OrderStatus::Canceled | OrderStatus::Rejected => {
                 let partial_ioc = update.status == OrderStatus::Filled && !rests(&order.terms);
-                order.awaiting_comparison = (update.status == OrderStatus::Canceled || partial_ioc)
+                order.awaiting_comparison = (partial_ioc
+                    || (update.status == OrderStatus::Canceled && !order.terms.reduce_only))
                     && self.order_ids.contains_key(&update.order)
-                    && !order.terms.reduce_only
                     && !order.terms.size.is_zero();
                 if !partial_ioc || !order.awaiting_comparison {
                     order.observe_size(update.remaining_size);

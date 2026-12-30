@@ -1540,16 +1540,15 @@ impl<X: Exchange> Live<X> {
 
     fn hear_ended(&mut self, mut update: keeper_hyperliquid_client::OrderUpdate) {
         // A lookup supplies the terminal detail, not the quantity traded.
+        // It may also be the first time we hear of the oid. Both lookup paths
+        // supply the cloid they asked for, even if the response omitted it.
         update.remaining_size = self
             .engine
-            .owner_by_id(update.order_id)
-            .and_then(|(id, key)| {
-                self.engine
-                    .ledger(&id)?
-                    .sent_orders()
-                    .find(|order| order.terms.key == key)
-                    .map(|order| order.terms.size)
-            })
+            .deployments()
+            .filter_map(|id| self.engine.ledger(id))
+            .flat_map(|ledger| ledger.sent_orders())
+            .find(|order| Some(order.cloid) == update.cloid)
+            .map(|order| order.terms.size)
             .unwrap_or_default();
         if update.status == Some(keeper_events::OrderStatus::Filled) {
             update.remaining_size = Decimal::ZERO;

@@ -408,7 +408,7 @@ impl Venue {
         }
     }
 
-    fn cancel(&mut self, cloid: Cloid) -> Status {
+    pub fn cancel(&mut self, cloid: Cloid) -> Status {
         let price = self.find(cloid).map(|order| order.state.limit_price);
         if price.is_some() && price == self.stubborn {
             return Status::Error("Too many requests".into());

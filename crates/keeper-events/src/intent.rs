@@ -93,6 +93,36 @@ pub struct PlaceOrder {
     pub attached_stop: Option<AttachedStop>,
 }
 
+impl PlaceOrder {
+    /// The keys reserved together by this placement.
+    pub fn order_keys(&self) -> impl Iterator<Item = &IntentKey> {
+        std::iter::once(&self.key).chain(self.attached_stop.iter().map(|stop| &stop.key))
+    }
+
+    /// The stop has its own key and the original size, even after a partial fill.
+    #[must_use]
+    pub fn attached_order(&self) -> Option<Self> {
+        let stop = self.attached_stop.as_ref()?;
+        Some(Self {
+            key: stop.key.clone(),
+            market: self.market.clone(),
+            side: match self.side {
+                Side::Buy => Side::Sell,
+                Side::Sell => Side::Buy,
+            },
+            size: self.size,
+            kind: OrderKind::Trigger(TriggerOrder {
+                trigger_price: stop.trigger_price,
+                direction: TriggerDirection::StopLoss,
+                position_level: false,
+                limit_price: None,
+            }),
+            reduce_only: true,
+            attached_stop: None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachedStop {

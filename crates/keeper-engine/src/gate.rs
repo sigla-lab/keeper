@@ -138,6 +138,7 @@ pub(crate) fn judge(
     kill_switch: bool,
     ledger: &mut Ledger,
     cloid: Cloid,
+    attached_cloid: Option<Cloid>,
     intent: &Intent,
 ) -> Result<Write, Rejection> {
     let gate = Gate {
@@ -164,7 +165,7 @@ pub(crate) fn judge(
 
     let keeps_size = matches!(intent, Intent::ModifyOrder(change) if change.size.is_none());
     let mut next = ledger.clone();
-    next.add_write(cloid, &write, keeps_size);
+    next.add_write(cloid, attached_cloid, &write, keeps_size);
     if !write.reduces_risk() {
         within(envelope, &write, Some(ledger), &next)?;
     }
@@ -198,7 +199,7 @@ fn within(
     }
 
     let max = envelope.max_open_orders;
-    if matches!(write, Write::Place(order) if rests(order))
+    if matches!(write, Write::Place(order) if rests(order) || order.attached_stop.is_some())
         && after.open_orders().count() > usize::try_from(max).unwrap_or(usize::MAX)
     {
         return Err(refuse(
@@ -499,6 +500,7 @@ mod tests {
                 self.kill_switch,
                 &mut self.ledger,
                 cloid,
+                None,
                 intent,
             )
             .map_err(|rejection| {

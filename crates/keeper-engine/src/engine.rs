@@ -33,7 +33,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use keeper_events::{
-    Decimal, EventPayload, IntentKey, IntentOutcome, IntentResult, MarketInfo, OrderStatus,
+    Decimal, EventPayload, Intent, IntentKey, IntentOutcome, IntentResult, MarketInfo, OrderStatus,
     OrderUpdate, Position, RejectedBy, Rejection, Start, StartCause, StopCause, Timestamp,
 };
 use keeper_hyperliquid::Cloid;
@@ -232,6 +232,8 @@ pub enum Durability {
 pub struct Request {
     /// Names the write. For [`Write::Place`], this is the client order id.
     pub id: Cloid,
+    /// The attached stop's client order id, in the same action.
+    pub attached_cloid: Option<Cloid>,
     pub write: Write,
     /// When it was handed out to be sent.
     pub submitted_at: Timestamp,
@@ -693,6 +695,7 @@ impl Engine {
                         ledger.mark_sent(&write);
                         let request = Request {
                             id: record.cloid,
+                            attached_cloid: attached_cloid(account.tag, &id, &write),
                             write,
                             submitted_at: now,
                             nonce,
@@ -726,10 +729,12 @@ impl Engine {
                     && !self.in_flight.contains(&record.cloid)
                     && self.accounts.contains_key(id)
             })
-            .filter_map(|(_, record)| {
+            .filter_map(|(id, record)| {
+                let write = record.write?;
                 Some(Request {
                     id: record.cloid,
-                    write: record.write?,
+                    attached_cloid: attached_cloid(self.tag(&id)?, &id, &write),
+                    write,
                     submitted_at: record.submitted_at?,
                     nonce: record.nonce?,
                 })
@@ -806,6 +811,9 @@ impl Engine {
     /// The deployment and the key an order belongs to. `None` if Keeper did not
     /// place it. Whether the first bytes look like Keeper's does not matter.
     pub fn owner(&self, order: Cloid) -> Result<Option<(String, IntentKey)>, Error> {
+        if let Some(owner) = self.store.attached_owner(order)? {
+            return Ok(Some(owner));
+        }
         Ok(self.store.write(order)?.and_then(|(id, record)| {
             // A write that was refused has no order, but the same key.
             matches!(record.write, Some(Write::Place(_))).then_some((id, record.key?))
@@ -1323,15 +1331,35 @@ impl Engine {
                     }
                     for intent in intents {
                         let Some(key) = intent.key() else { continue };
-                        let used = |record: &WriteRecord| record.key.as_ref() == Some(key);
-                        if step.added.iter().any(used)
-                            || self.store.write_of_key(id, key)?.is_some()
-                        {
+                        let stop = match intent {
+                            Intent::PlaceOrder(order) => order.attached_stop.as_ref(),
+                            _ => None,
+                        };
+                        let mut used = false;
+                        for key in std::iter::once(key).chain(stop.map(|stop| &stop.key)) {
+                            if step
+                                .added
+                                .iter()
+                                .any(|record| record.key.as_ref() == Some(key))
+                                || step.attached.iter().any(|(child, _, _)| child == key)
+                                || self.store.write_of_key(id, key)?.is_some()
+                                || self.store.attached_to(id, key)?.is_some()
+                            {
+                                used = true;
+                                break;
+                            }
+                        }
+                        if used {
                             continue;
                         }
                         let cloid = tag.cloid(id, key.as_str(), 0);
+                        let child = stop.map(|stop| {
+                            let child = tag.cloid(id, stop.key.as_str(), 1);
+                            step.attached.push((stop.key.clone(), child, cloid));
+                            child
+                        });
                         let verdict =
-                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, intent);
+                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, child, intent);
                         let (state, write, rejection) = match verdict {
                             Ok(write) => (WriteState::Pending, Some(write), None),
                             Err(rejection) => (WriteState::Settled, None, Some(rejection)),
@@ -1467,16 +1495,38 @@ impl Engine {
         update: Option<&OrderUpdate>,
     ) -> Result<bool, Error> {
         self.refresh(id)?;
-        let record = self
-            .store
-            .write_of_key(id, key)?
-            .filter(|record| matches!(record.write, None | Some(Write::Place(_))))
-            .ok_or_else(|| Error::Unexpected(format!("there is no order {key}")))?;
+        let attached = self.store.attached_to(id, key)?;
+        let record = match attached {
+            Some((parent, _)) => self.store.write(parent)?.map(|(_, record)| record),
+            None => self.store.write_of_key(id, key)?,
+        }
+        .filter(|record| matches!(record.write, None | Some(Write::Place(_))))
+        .ok_or_else(|| Error::Unexpected(format!("there is no order {key}")))?;
         if record.state == WriteState::Settled {
             if record.rejection.is_some() {
-                self.stray(id, now, &record, time, update)?;
+                if let Some((_, child)) = attached
+                    && let Some(Write::Place(parent)) = &record.write
+                    && let Some(stop) = parent.attached_order()
+                {
+                    let child = WriteRecord {
+                        cloid: child,
+                        key: Some(key.clone()),
+                        write: Some(Write::Place(stop)),
+                        ..record.clone()
+                    };
+                    self.stray(id, now, &child, time, update)?;
+                } else {
+                    self.stray(id, now, &record, time, update)?;
+                }
+                return Ok(
+                    update.is_some_and(|update| update.status == OrderStatus::Rejected)
+                        && record
+                            .rejection
+                            .as_ref()
+                            .is_some_and(|rejection| rejection.by == RejectedBy::Venue),
+                );
             }
-            return Ok(record.rejection.is_none());
+            return Ok(true);
         }
         if let Some(update) = update.filter(|update| update.status == OrderStatus::Rejected) {
             let detail = &update.detail;
@@ -1486,7 +1536,8 @@ impl Engine {
                 message: format!("Hyperliquid refused the order: {detail}"),
             };
             self.settle(id, now, record, Some(rejection))?;
-            return Ok(false);
+            self.absorb(id, now)?;
+            return Ok(true);
         }
         self.settle(id, now, record, None)?;
         self.absorb(id, now)?;
@@ -1553,6 +1604,16 @@ impl Engine {
         pause_at_drawdown_limit(&account.envelope, &mut ledger, now);
         self.advance(id, now, ledger, &Progress::default())
     }
+}
+
+fn attached_cloid(tag: Tag, id: &str, write: &Write) -> Option<Cloid> {
+    let Write::Place(order) = write else {
+        return None;
+    };
+    order
+        .attached_stop
+        .as_ref()
+        .map(|stop| tag.cloid(id, stop.key.as_str(), 1))
 }
 
 fn pause_at_drawdown_limit(envelope: &Envelope, ledger: &mut Ledger, now: Timestamp) {

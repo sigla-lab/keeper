@@ -64,6 +64,9 @@ pub struct Manifest {
     /// May the user accept a position change and resume?
     #[serde(default = "allow_recovery")]
     pub resume_after_position_change: bool,
+    /// Deliver a filled opening IOC's terminal report after its fills.
+    #[serde(default)]
+    pub wait_for_ioc_fills: bool,
 }
 
 const fn allow_recovery() -> bool {

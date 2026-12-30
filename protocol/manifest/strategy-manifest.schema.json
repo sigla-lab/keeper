@@ -115,6 +115,11 @@
       "type": "boolean",
       "default": true
     },
+    "wait_for_ioc_fills": {
+      "description": "Deliver the filled update for an opening IOC after all its fills and any untraded remainder are accounted for.",
+      "type": "boolean",
+      "default": false
+    },
     "builder_fee": {
       "description": "The builder fee on this strategy's orders.",
       "type": "object",

@@ -187,6 +187,7 @@ mod tests {
         let expiry = |write| {
             let request = Request {
                 id: ID,
+                attached_cloid: None,
                 write,
                 submitted_at: 1_000,
                 nonce: 1_000,

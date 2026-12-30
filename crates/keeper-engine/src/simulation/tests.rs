@@ -455,7 +455,10 @@ fn puppet_with_recovery(script: &str, resume: bool) -> (Arc<Strategy>, String) {
         "interface": "sigla:strategy@0.2.0",
         "markets": [{
             "market": { "param": "market" },
-            "channels": [{ "type": "candle", "interval": "1m" }]
+            "channels": [
+                { "type": "candle", "interval": "1m" },
+                { "type": "quote", "min_interval_ms": 100 }
+            ]
         }],
         "intents": ["place-order", "modify-order", "cancel-order", "set-leverage", "set-timer"],
         "params": [
@@ -619,37 +622,233 @@ candle-1 place hold buy 0.001 91000 ioc
 ";
 
 #[test]
-fn unsupported_stops_are_refused_without_opening_an_unprotected_position() {
-    let mut stage = Stage::new(
-        "start leverage l 1
-         candle-1 place entry buy 0.001 91000 ioc stop guard 80000
-         candle-1 position-stop exit 80000",
+fn a_waiting_child_takes_a_slot_until_the_parent_is_canceled() {
+    let script = "start leverage l 1
+        candle-1 place entry buy 0.001 88000 gtc stop guard 80000
+        candle-2 place extra buy 0.001 87000 gtc
+        candle-3 cancel withdraw entry
+        candle-4 place later buy 0.001 87000 gtc";
+    let mut one = Stage::with(script, |e| e.max_open_orders = 1);
+    one.flat("90000");
+    assert!(one.simulation.venue.arrived().is_empty());
+    assert_eq!(
+        rejections(&one.simulation, "test"),
+        [("entry".into(), "too-many-open-orders".into())]
     );
+
+    let mut two = Stage::with(script, |e| e.max_open_orders = 2);
+    two.flat("90000");
+    assert_eq!(two.book(), ["entry", "guard"]);
+    let child = two
+        .engine_ref()
+        .tag("test")
+        .unwrap()
+        .cloid("test", "guard", 1);
+    let mut two = two.restart();
+    assert_eq!(
+        two.engine_ref().owner(child).unwrap(),
+        Some(("test".into(), "guard".parse().unwrap()))
+    );
+    two.flat("90000");
+    assert_eq!(
+        rejections(&two.simulation, "test"),
+        [("extra".into(), "too-many-open-orders".into())]
+    );
+    two.flat("90000");
+    assert!(two.book().is_empty());
+    two.flat("90000");
+    assert_eq!(two.book(), ["later"]);
+    assert_consistent(&two.simulation, "test");
+}
+
+#[test]
+fn a_stop_reaches_the_strategy_only_after_the_parent_result() {
+    let script = "start leverage l 1
+        candle-1 place entry buy 0.001 91000 ioc stop guard 80000
+        candle-2 position-stop exit 79000";
+    let runs = [(); 2].map(|()| {
+        let mut stage = Stage::new(script);
+        stage.simulation.venue.inject([Some(Fault::AnswerLost)]);
+        stage.flat("90000");
+        assert_eq!(stage.book(), ["guard"]);
+        assert_eq!(
+            stage.heard(),
+            [
+                "start",
+                "l-accepted",
+                "candle-1",
+                "entry-accepted",
+                "entry-filled",
+                "entry-fill",
+                "guard-open",
+            ]
+        );
+        let mut stage = stage.restart();
+        stage.flat("90000");
+        assert_eq!(stage.book(), ["guard", "exit"]);
+        stage.candle("78000", "90000", "88000");
+        assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+        assert!(stage.book().is_empty());
+        assert!(stage.heard().ends_with(&[
+            "guard-triggered".into(),
+            "guard-filled".into(),
+            "guard-fill".into(),
+            "exit-reduceOnlyCanceled".into(),
+            "candle-3".into(),
+        ]));
+        let engine = stage.engine_ref();
+        let child = engine.tag("test").unwrap().cloid("test", "guard", 1);
+        assert_eq!(
+            engine.owner(child).unwrap(),
+            Some(("test".into(), "guard".parse().unwrap()))
+        );
+        assert_consistent(&stage.simulation, "test");
+        let log = engine.store().log("test", 0).unwrap();
+        let events: Vec<_> = log
+            .iter()
+            .map(|entry| (entry.event.time, &entry.event.payload))
+            .collect();
+        (
+            serde_json::to_string(&events).unwrap(),
+            format!("{log:?}"),
+            engine.deployment("test").unwrap().state().to_vec(),
+        )
+    });
+    assert_eq!(runs[0], runs[1]);
+}
+
+#[test]
+fn an_ioc_child_occupies_the_only_slot_even_after_a_partial_fill() {
+    let mut stage = Stage::with(
+        "start leverage l 1
+        candle-1 place entry buy 0.002 91000 ioc stop guard 80000
+        candle-2 place extra buy 0.001 85000 gtc",
+        |e| e.max_open_orders = 1,
+    );
+    stage.simulation.venue.limit_next_fill_to(number("0.001"));
     stage.flat("90000");
-    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    let stop = ledger.open_orders().next().unwrap();
+    assert_eq!(stop.terms.size, number("0.002"));
+    assert!(!stop.waiting_for_parent());
+    stage.flat("90000");
     assert_eq!(
         rejections(&stage.simulation, "test"),
-        [
-            ("exit".into(), "not-simulated".into()),
-            ("entry".into(), "not-simulated".into()),
-        ]
+        [("extra".into(), "too-many-open-orders".into())]
     );
-    let orders = stage.simulation.venue.arrived();
-    let entry = orders
-        .iter()
-        .find(|(_, order)| order.key.as_str() == "entry")
+    stage.flat("80000");
+    assert!(stage.book().is_empty());
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn a_child_key_is_reserved_even_after_a_restart_and_a_final_fill() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place entry buy 0.001 91000 ioc stop guard 80000
+        candle-1 place guard buy 0.001 88000 gtc
+        candle-1 place duplicate buy 0.001 88000 gtc stop guard 79000
+        candle-3 place guard buy 0.001 91000 ioc
+        candle-3 place another buy 0.001 91000 ioc stop entry 79000",
+    );
+    stage.flat("90000");
+    assert_eq!(stage.book(), ["guard"]);
+    stage.flat("80000");
+    let mut stage = stage.restart();
+    stage.flat("90000");
+    assert_eq!(stage.simulation.venue.arrived().len(), 1);
+    assert!(stage.book().is_empty());
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    assert_eq!(
+        stage
+            .heard()
+            .iter()
+            .filter(|name| name.ends_with("-accepted"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_stop_uses_the_mark_and_ignores_earlier_extremes() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place entry buy 0.001 88000 gtc stop guard 80000",
+    );
+    stage.flat("90000");
+    stage.candle("75000", "90000", "85000");
+    assert_eq!(stage.book(), ["guard"]);
+    let now = stage.now() + 1;
+    stage
+        .simulation
+        .input(
+            "test",
+            Input::Event {
+                time: now,
+                payload: EventPayload::Quote(keeper_events::Quote {
+                    market: "BTC".into(),
+                    mark_price: number("80000"),
+                    mid_price: Some(number("85000")),
+                    oracle_price: None,
+                }),
+            },
+        )
         .unwrap();
-    let stop = entry.1.attached_stop.as_ref().unwrap();
-    assert_eq!(stop.key.as_str(), "guard");
-    assert_eq!(stop.trigger_price, number("80000"));
-    let exit = orders
-        .iter()
-        .find(|(_, order)| order.key.as_str() == "exit")
+    assert!(stage.book().is_empty());
+    assert_eq!(stage.simulation.venue.position("BTC"), Decimal::ZERO);
+    assert_consistent(&stage.simulation, "test");
+}
+
+#[test]
+fn a_rejected_child_is_evidence_for_one_accepted_parent() {
+    let mut stage = Stage::new(
+        "start leverage l 1
+        candle-1 place entry buy 0.001 88000 gtc stop guard 80000",
+    );
+    let now = stage.now() + MINUTE;
+    stage
+        .engine()
+        .handle(
+            "test",
+            now,
+            EventPayload::CandleClosed(candle(0, "90000", "90000", "90000")),
+        )
         .unwrap();
-    assert!(exit.1.reduce_only && exit.1.size.is_zero());
+    let request = stage.engine().next_request(now).unwrap().unwrap();
+    let mut stage = stage.restart();
+    assert_eq!(
+        stage.engine_ref().unresolved().unwrap(),
+        std::slice::from_ref(&request)
+    );
+    let report = EventPayload::OrderUpdate(keeper_events::OrderUpdate {
+        order: "guard".parse().unwrap(),
+        market: "BTC".into(),
+        status: keeper_events::OrderStatus::Rejected,
+        remaining_size: number("0.001"),
+        detail: "minTradeNtlRejected".into(),
+        time: now,
+    });
+    for _ in 0..2 {
+        stage.engine().handle("test", now, report.clone()).unwrap();
+    }
+    stage
+        .engine()
+        .answered(now, request.id, Answer::Accepted)
+        .unwrap();
     assert!(
-        matches!(&exit.1.kind, keeper_events::OrderKind::Trigger(trigger) if trigger.position_level)
+        stage
+            .heard()
+            .ends_with(&["entry-accepted".into(), "guard-minTradeNtlRejected".into()])
     );
+    let ledger = stage.engine_ref().ledger("test").unwrap();
+    assert_eq!(
+        ledger
+            .open_orders()
+            .map(|order| order.terms.key.as_str())
+            .collect::<Vec<_>>(),
+        ["entry"]
+    );
+    assert!(stage.engine_ref().unresolved().unwrap().is_empty());
 }
 
 #[test]

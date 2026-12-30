@@ -25,8 +25,8 @@ strategy!(Grid);
 
 impl Params {
     fn start_mark(&self, start: &Start) -> Result<Decimal, String> {
-        if !matches!(start.cause, StartCause::Deployed) || self.direction != Direction::Long {
-            return Err("Only new long grids are supported".into());
+        if !matches!(start.cause, StartCause::Deployed) {
+            return Err("Only new grids are supported".into());
         }
         let market = start
             .markets
@@ -40,8 +40,13 @@ impl Params {
             return Err("Market class, size precision or leverage has changed".into());
         }
         let mark = decimal(market.mark_price.as_deref().ok_or("Missing start mark")?)?;
-        if mark < self.lower || mark > self.upper {
-            return Err("The start mark is outside the grid".into());
+        if mark <= Decimal::ZERO
+            || match self.direction {
+                Direction::Long => mark < self.lower,
+                Direction::Short => mark > self.upper,
+            }
+        {
+            return Err("The start mark is beyond the grid on the loss side".into());
         }
         Ok(mark)
     }
@@ -82,15 +87,63 @@ struct Cell {
     phase: Phase,
     stop_canceled: bool,
     opening_attempt: u8,
+    inventory: Option<Inventory>,
     attempt: u8,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Inventory {
+    #[serde(with = "decimal_text")]
+    limit: Decimal,
+    stop_attempt: u8,
+    retries: u8,
+    ended: bool,
+    #[serde(with = "decimal_text")]
+    unfilled: Decimal,
+    placed_at: u64,
+}
+
 impl Cell {
+    fn refused_inventory(&mut self, index: usize, key: &str, code: &str) -> bool {
+        if self.phase != Phase::Opening
+            || key != self.key(index, "open")
+            || !matches!(code, "ioc-cancel" | "iocCancelRejected" | "never-arrived")
+        {
+            return false;
+        }
+        let Some(inventory) = &mut self.inventory else {
+            return false;
+        };
+        inventory.ended = true;
+        true
+    }
+
+    fn pause_if_exhausted(&self, index: usize, size: Decimal, effects: &mut Effects) -> bool {
+        if self.phase != Phase::Opening
+            || !self
+                .inventory
+                .as_ref()
+                .is_some_and(|i| i.ended && i.retries == MAX_TOP_UPS)
+        {
+            return false;
+        }
+        let gap = decimal_to_text(size - self.filled);
+        let message = format!(
+            "Grid cell {index} is still short by {gap} after {MAX_TOP_UPS} inventory attempts"
+        );
+        effects.intents.push(notify("Grid paused", message.clone()));
+        effects.control = Some(Control::Pause(message));
+        true
+    }
+
     fn key(&self, index: usize, leg: &str) -> String {
-        let attempt = if matches!(leg, "open" | "stop") {
-            self.opening_attempt
-        } else {
-            self.attempt
+        let attempt = match leg {
+            "open" => self.opening_attempt,
+            "stop" => self
+                .inventory
+                .as_ref()
+                .map_or(self.opening_attempt, |i| i.stop_attempt),
+            _ => self.attempt,
         };
         format!("{index}-{}-{leg}-{attempt}", self.round)
     }
@@ -101,6 +154,11 @@ impl Cell {
                 if key == self.key(index, "open") && self.opening_attempt < MAX_ATTEMPTS =>
             {
                 self.opening_attempt += 1;
+                if let Some(inventory) = &mut self.inventory
+                    && self.filled.is_zero()
+                {
+                    inventory.stop_attempt = self.opening_attempt;
+                }
                 Some(self.open(index, params, size))
             }
             Phase::Closing if key == self.key(index, "close") && self.attempt < MAX_ATTEMPTS => {
@@ -182,10 +240,18 @@ impl Cell {
         Intent::PlaceOrder(PlaceOrder {
             key: self.key(index, "close"),
             market: params.market.clone(),
-            side: Side::Sell,
+            side: if params.direction == Direction::Long {
+                Side::Sell
+            } else {
+                Side::Buy
+            },
             size: decimal_to_text(size),
             kind: OrderKind::Limit(LimitOrder {
-                price: decimal_to_text(self.upper),
+                price: decimal_to_text(if params.direction == Direction::Long {
+                    self.upper
+                } else {
+                    self.lower
+                }),
                 time_in_force: TimeInForce::Gtc,
             }),
             reduce_only: true,
@@ -194,17 +260,29 @@ impl Cell {
     }
 
     fn open(&self, index: usize, params: &Params, size: Decimal) -> Intent {
+        let resting_price = match params.direction {
+            Direction::Long => self.lower,
+            Direction::Short => self.upper,
+        };
+        let (price, time_in_force) = match &self.inventory {
+            Some(inventory) => (inventory.limit, TimeInForce::Ioc),
+            None => (resting_price, TimeInForce::Gtc),
+        };
         Intent::PlaceOrder(PlaceOrder {
             key: self.key(index, "open"),
             market: params.market.clone(),
-            side: Side::Buy,
-            size: decimal_to_text(size),
+            side: if params.direction == Direction::Long {
+                Side::Buy
+            } else {
+                Side::Sell
+            },
+            size: decimal_to_text(size - self.filled),
             kind: OrderKind::Limit(LimitOrder {
-                price: decimal_to_text(self.lower),
-                time_in_force: TimeInForce::Gtc,
+                price: decimal_to_text(price),
+                time_in_force,
             }),
             reduce_only: false,
-            attached_stop: Some(AttachedStop {
+            attached_stop: self.filled.is_zero().then(|| AttachedStop {
                 key: self.key(index, "stop"),
                 trigger_price: decimal_to_text(params.stop_loss),
             }),
@@ -213,6 +291,7 @@ impl Cell {
 }
 
 const MAX_ATTEMPTS: u8 = 3;
+const MAX_TOP_UPS: u8 = 5;
 
 impl State {
     fn request_leverage(&mut self, params: &Params) -> Intent {
@@ -276,11 +355,19 @@ impl Strategy for Grid {
                         stop_canceled: false,
                         opening_attempt: 1,
                         attempt: 1,
-                        phase: if line[0] <= mark {
-                            Phase::Opening
-                        } else {
-                            Phase::Idle
-                        },
+                        phase: Phase::Opening,
+                        inventory: (match params.direction {
+                            Direction::Long => line[0] > mark,
+                            Direction::Short => line[1] < mark,
+                        })
+                        .then(|| Inventory {
+                            limit: params.entry_limit(mark),
+                            stop_attempt: 1,
+                            retries: 0,
+                            ended: false,
+                            unfilled: Decimal::ZERO,
+                            placed_at: event.time,
+                        }),
                     })
                     .collect();
                 effects.intents.push(state.request_leverage(params));
@@ -296,7 +383,14 @@ impl Strategy for Grid {
                     if result.key.contains("-cancel-") && rejection.code == "order-not-open" {
                         return Ok(());
                     }
-                    if rejection.code == "never-arrived"
+                    if let Some((index, cell)) =
+                        state.cells.iter_mut().enumerate().find(|(index, cell)| {
+                            cell.phase == Phase::Opening && cell.key(*index, "open") == result.key
+                        })
+                        && cell.refused_inventory(index, &result.key, &rejection.code)
+                    {
+                        cell.pause_if_exhausted(index, state.size, effects);
+                    } else if rejection.code == "never-arrived"
                         && let Some(retry) = state.retry(params, &result.key)
                     {
                         effects.intents.push(retry);
@@ -317,6 +411,43 @@ impl Strategy for Grid {
                     }
                 }
             }
+            EventPayload::CandleClosed(candle) if !state.paused => {
+                for (index, cell) in state.cells.iter_mut().enumerate() {
+                    if cell.pause_if_exhausted(index, state.size, effects) {
+                        break;
+                    }
+                    if cell.phase == Phase::Opening
+                        && let Some(inventory) = &mut cell.inventory
+                        && inventory.ended
+                        && candle.close_time > inventory.placed_at
+                    {
+                        inventory.limit = params.entry_limit(decimal(&candle.close)?);
+                        inventory.ended = false;
+                        inventory.unfilled = Decimal::ZERO;
+                        inventory.placed_at = candle.close_time;
+                        inventory.retries += 1;
+                        cell.opening_attempt += 1;
+                        if cell.filled.is_zero() {
+                            inventory.stop_attempt = cell.opening_attempt;
+                        }
+                        effects.intents.push(cell.open(index, params, state.size));
+                    }
+                }
+            }
+            EventPayload::OrderUpdate(update) if matches!(update.status, OrderStatus::Filled) => {
+                for (index, cell) in state.cells.iter_mut().enumerate() {
+                    if cell.phase == Phase::Opening
+                        && update.order == cell.key(index, "open")
+                        && let Some(inventory) = &mut cell.inventory
+                    {
+                        inventory.ended = true;
+                        inventory.unfilled = decimal(&update.remaining_size)?;
+                        if !state.paused && inventory.unfilled + cell.filled == state.size {
+                            cell.pause_if_exhausted(index, state.size, effects);
+                        }
+                    }
+                }
+            }
             EventPayload::Fill(fill) => {
                 for (index, cell) in state.cells.iter_mut().enumerate() {
                     if let Some(profit) =
@@ -325,12 +456,23 @@ impl Strategy for Grid {
                         state.grid_profit += profit;
                         state.completed_rounds += 1;
                     }
+                    if !state.paused
+                        && cell
+                            .inventory
+                            .as_ref()
+                            .is_some_and(|i| i.unfilled + cell.filled == state.size)
+                    {
+                        cell.pause_if_exhausted(index, state.size, effects);
+                    }
                 }
             }
             EventPayload::OrderUpdate(update)
                 if matches!(update.status, OrderStatus::Canceled | OrderStatus::Rejected) =>
             {
                 for (index, cell) in state.cells.iter_mut().enumerate() {
+                    if cell.refused_inventory(index, &update.order, &update.detail) {
+                        continue;
+                    }
                     if cell.canceled(index, &update.order, &update.detail) && !state.paused {
                         effects.control = Some(Control::Pause(format!(
                             "Order {} ended early",
@@ -346,6 +488,7 @@ impl Strategy for Grid {
                 cell.round += 1;
                 cell.stop_canceled = false;
                 cell.opening_attempt = 1;
+                cell.inventory = None;
                 cell.attempt = 1;
                 if state.paused {
                     cell.phase = Phase::Idle;

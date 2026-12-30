@@ -1,7 +1,7 @@
 //! The same calculation checks a deployment and supplies the preview vectors.
 
 use keeper_strategy_sdk::strategy::MarketClass;
-use keeper_strategy_sdk::{Decimal, decimal, floor_price, floor_size};
+use keeper_strategy_sdk::{Decimal, ceil_price, decimal, floor_price, floor_size};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 // The manifest already checks this for deployments. The native preview
@@ -128,6 +128,18 @@ impl Params {
             return Err("Fee rates must be fractions of the trade value".into());
         }
         Ok(())
+    }
+
+    pub fn entry_limit(&self, price: Decimal) -> Decimal {
+        let slippage = self.entry_slippage / Decimal::ONE_HUNDRED;
+        match self.direction {
+            Direction::Long => self.floor(price * (Decimal::ONE + slippage)),
+            Direction::Short => ceil_price(
+                price * (Decimal::ONE - slippage),
+                MarketClass::Perp,
+                self.market_size_decimals,
+            ),
+        }
     }
 
     fn floor(&self, price: Decimal) -> Decimal {

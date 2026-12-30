@@ -1,9 +1,8 @@
 # Perpetual grid
 
-The component runs a new long grid on a main Hyperliquid perpetual with the
-start mark inside the range. The preview also supports shorts. The manifest
-subscribes to one-minute candles and selects the reduced builder fee. Build
-with `cargo run -p keeper-strategy-build -- grid`.
+The component runs a new long or short grid on a main Hyperliquid perpetual.
+The manifest subscribes to one-minute candles and selects the reduced builder
+fee. Build with `cargo run -p keeper-strategy-build -- grid`.
 
 ## Inputs and checks
 
@@ -93,23 +92,46 @@ has to pass the engine's gate and the exchange's margin check.
 
 ## Replay and view
 
-At the start, a mark on an interior line belongs to the cell above it. The
-upper endpoint belongs to the last cell. After leverage is confirmed the
-strategy submits a GTC buy with an attached stop at each lower line at or
-below the mark. Higher cells stay idle. A complete buy gets a GTC reduce-only
-sell of the same size at the upper line. A complete sell books the round and
-requests cancellation of the stop. The next buy waits for the stop's canceled
-status, including automatic cancellation when the position goes flat.
+The start mark determines which cells need inventory. A mark on an interior
+line belongs to the higher cell for a long and the lower cell for a short.
+The endpoints belong to the adjacent cells.
+
+| Direction | Below the mark | Containing the mark | Above the mark |
+| --- | --- | --- | --- |
+| Long | Buy at lower line | Buy at lower line | Buy now, sell at upper line |
+| Short | Sell now, buy at lower line | Sell at upper line | Sell at upper line |
+
+A long above the range or a short below it starts with all entries resting.
+A long below the range or a short above it ends with a notice before setting
+leverage. After leverage is confirmed, each cell places its own opening order
+with a stop. Resting entries use GTC. An immediate entry uses IOC. For a buy,
+floor the mark times (1 + slippage / 100) to a valid tick. For a sell, round
+the mark times (1 − slippage / 100) up to a valid tick.
+
+A partial IOC activates its attached stop for the original size. Each next
+one-minute close can trigger one IOC for the missing size, priced from that
+close. The existing stop covers the gap, so the top-up has no second stop.
+An IOC rejected without a trade leaves no stop. Its replacement carries one.
+After five unsuccessful top-ups the grid pauses and reports the cell and
+missing size. A refusal such as insufficient margin pauses the grid at once.
+
+Only fills count toward the cell size. A terminal report may arrive first.
+Keeper continues to mark the account and handle fills and risk-reducing
+orders while opening IOC fills are uncertain. The strategy skips those
+closes, including repeats after a restart. If the fifth result is ambiguous,
+the first fresh close after reconciliation can confirm the gap and pause.
+
+A full entry gets one reduce-only GTC exit at the opposite line. A full exit
+books the round and requests cancellation of the stop. The next entry waits
+for the canceled status, including automatic cancellation when flat.
 
 The key is `cell-round-leg-attempt`. Cell indices start at zero, rounds and
-attempts at one. Legs are `open`, `stop`, `close` and `cancel`. The stop shares
-its parent's attempt. A request proved never to have reached the venue may
-use a new attempt, up to three attempts per write. A lost answer is looked
-up by the engine. The strategy counts only fills, since the final order
-status can arrive before the last fill.
+attempts at one. Legs are `open`, `stop`, `close` and `cancel`. A stop keeps
+the attempt of the order that supplied it. For resting legs, a request proved
+never to have reached the venue may use a new attempt, up to three per write.
+A lost answer is looked up by the engine.
 
-A device can use this example after a first round at 100 → 110 with a
-second cell waiting to sell.
+This example shows a two-cell long grid after one round at 100 → 110.
 
 ```json
 {
@@ -117,9 +139,7 @@ second cell waiting to sell.
   "completed_rounds": 1,
   "cells": [
     {"state": "opening", "round": 2},
-    {"state": "closing", "round": 1},
-    {"state": "idle", "round": 1},
-    {"state": "idle", "round": 1}
+    {"state": "closing", "round": 1}
   ]
 }
 ```
@@ -127,15 +147,14 @@ second cell waiting to sell.
 - `grid_profit` is the sum in USDC of completed sells minus completed buys
   and their signed fill fees. A fill fee already includes the builder fee.
   Funding and the value of open positions belong to account P&L.
-- `completed_rounds` counts fully sold cells across all rounds.
+- `completed_rounds` counts fully closed cells across all rounds.
 - `cells` runs from lowest to highest. `round` identifies the current cycle.
-  `idle` means no entry scheduled, `opening` means waiting for the full buy,
-  `closing` means waiting for the full sell, and `canceling_stop` means the
-  sell is complete but its stop has yet to be confirmed canceled.
+  `idle` means no entry scheduled, `opening` means waiting for the full entry,
+  `closing` means waiting for the full exit, and `canceling_stop` means the
+  exit is complete but its stop has yet to be confirmed canceled.
 
-This replay covers in-range long starts. Initial inventory, short execution,
-out-of-range starts, position-level protection, stop settlement and resuming
-a paused grid require further work. **A partially filled resting entry does
+Position-level protection, stop settlement and resuming a paused grid
+require further work. **A partially filled resting entry does
 not arm its attached stop.** This package is for replay only.
 
 Hyperliquid references

@@ -567,10 +567,20 @@ impl Engine {
                 }
             }
             EventPayload::CandleClosed(candle) => {
+                self.refresh(id)?;
+                let account = self.account(id)?;
+                if account
+                    .ledger
+                    .blocks_close(&candle.market, candle.close_time)
+                {
+                    let mut ledger = account.ledger.clone();
+                    ledger.skip_close(candle);
+                    self.record_price(id, now, ledger)?;
+                    return self.work(id, now, |_, _| Ok(()));
+                }
                 // While it runs, the log has the price.
-                if self.account(id)?.deployment.status() == Status::Paused {
-                    let time = candle.close_time;
-                    self.follow_price(id, now, &candle.market, candle.close, time)?;
+                if account.deployment.status() == Status::Paused {
+                    self.follow_price(id, now, &candle.market, candle.close, candle.close_time)?;
                 }
             }
             EventPayload::Quote(quote) => {
@@ -1798,7 +1808,11 @@ impl Engine {
         let account = self.account(id)?;
         let mut ledger = account.ledger.clone();
         ledger.set_price(market, price, time);
-        pause_at_drawdown_limit(&account.envelope, &mut ledger, now);
+        self.record_price(id, now, ledger)
+    }
+
+    fn record_price(&mut self, id: &str, now: Timestamp, mut ledger: Ledger) -> Result<(), Error> {
+        pause_at_drawdown_limit(&self.account(id)?.envelope, &mut ledger, now);
         self.advance(id, now, ledger, &Progress::default())
     }
 }

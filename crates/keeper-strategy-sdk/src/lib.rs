@@ -57,7 +57,7 @@ pub use bindings::exports;
 pub use bindings::exports::sigla::strategy::strategy;
 #[doc(hidden)]
 pub use component::{evaluate, read_params};
-pub use market::{floor_price, floor_size};
+pub use market::{ceil_price, floor_price, floor_size};
 pub use rust_decimal::Decimal;
 /// For fields of [`Strategy::Params`] and [`Strategy::State`]:
 /// `#[serde(with = "keeper_strategy_sdk::decimal_text")]`.

@@ -21,6 +21,31 @@ pub fn floor_size(size: Decimal, size_decimals: u32) -> Decimal {
 /// spot) less those of the size. A whole number is always valid.
 #[must_use]
 pub fn floor_price(price: Decimal, class: MarketClass, size_decimals: u32) -> Decimal {
+    round_price(
+        price,
+        class,
+        size_decimals,
+        RoundingStrategy::ToNegativeInfinity,
+    )
+}
+
+/// The smallest valid price at or above a positive sell limit.
+#[must_use]
+pub fn ceil_price(price: Decimal, class: MarketClass, size_decimals: u32) -> Decimal {
+    round_price(
+        price,
+        class,
+        size_decimals,
+        RoundingStrategy::ToPositiveInfinity,
+    )
+}
+
+fn round_price(
+    price: Decimal,
+    class: MarketClass,
+    size_decimals: u32,
+    rounding: RoundingStrategy,
+) -> Decimal {
     if price <= Decimal::ZERO {
         return Decimal::ZERO;
     }
@@ -34,7 +59,7 @@ pub fn floor_price(price: Decimal, class: MarketClass, size_decimals: u32) -> De
     let decimals = u32::try_from(figures)
         .unwrap_or(u32::MAX)
         .min(max_decimals.saturating_sub(size_decimals));
-    price.round_dp_with_strategy(decimals, RoundingStrategy::ToNegativeInfinity)
+    price.round_dp_with_strategy(decimals, rounding)
 }
 
 #[cfg(test)]

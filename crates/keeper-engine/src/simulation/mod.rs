@@ -106,7 +106,11 @@ impl Simulation {
                         // The fills are from before the candle closed.
                         steps.extend(self.take_reports()?);
                     }
-                    EventPayload::Quote(_) | EventPayload::Funding(_) => {}
+                    EventPayload::Quote(quote) => {
+                        self.venue.mark(&quote.market, quote.mark_price, time);
+                        steps.extend(self.take_reports()?);
+                    }
+                    EventPayload::Funding(_) => {}
                     _ => return Err(SimulationError::Unexpected),
                 }
                 steps.extend(self.engine.handle(deployment, time, payload)?);

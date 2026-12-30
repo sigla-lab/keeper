@@ -57,7 +57,7 @@ impl Tag {
     /// The id for one write of a deployment. The same input gives the same id,
     /// for good.
     ///
-    /// `leg` tells apart the orders of one intent. All intents have one so far.
+    /// `leg` tells apart the orders of one intent. The parent is leg 0, its stop leg 1.
     #[must_use]
     pub fn cloid(self, deployment: &str, key: &str, leg: u8) -> Cloid {
         let mut hash = Sha256::new();

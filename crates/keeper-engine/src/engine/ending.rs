@@ -241,7 +241,9 @@ impl Engine {
                 let key: IntentKey = format!("close:{}", hex::encode(&hash.as_bytes()[..24]))
                     .parse()
                     .expect("a short hex key");
-                if self.store.write_of_key(id, &key)?.is_none() {
+                if self.store.write_of_key(id, &key)?.is_none()
+                    && self.store.attached_to(id, &key)?.is_none()
+                {
                     break key;
                 }
                 n += 1;
@@ -266,11 +268,17 @@ impl Engine {
         for (cloid, order) in places {
             let key = order.key.clone();
             let intent = Intent::PlaceOrder(order);
-            let (state, write, rejection) =
-                match gate::judge(&account.envelope, self.is_stopped(), ledger, cloid, &intent) {
-                    Ok(write) => (WriteState::Pending, Some(write), None),
-                    Err(rejection) => (WriteState::Settled, None, Some(rejection)),
-                };
+            let (state, write, rejection) = match gate::judge(
+                &account.envelope,
+                self.is_stopped(),
+                ledger,
+                cloid,
+                None,
+                &intent,
+            ) {
+                Ok(write) => (WriteState::Pending, Some(write), None),
+                Err(rejection) => (WriteState::Settled, None, Some(rejection)),
+            };
             step.added.push(WriteRecord {
                 cloid,
                 key: Some(key),

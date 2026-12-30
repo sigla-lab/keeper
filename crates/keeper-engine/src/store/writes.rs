@@ -67,6 +67,8 @@ pub(crate) struct WriteRecord {
 pub(crate) struct Progress {
     /// New writes.
     pub added: Vec<WriteRecord>,
+    /// Child key, its client order id and the write that places it.
+    pub attached: Vec<(IntentKey, Cloid, Cloid)>,
     /// A write that is in another state now.
     pub moved: Option<WriteRecord>,
     /// The strategy was told what became of this one.
@@ -272,6 +274,16 @@ impl Store {
                         write.key.is_none() || ending,
                     ])?;
             }
+            for (key, cloid, parent) in &step.attached {
+                transaction
+                    .prepare_cached("INSERT INTO attached_stops VALUES (?1, ?2, ?3, ?4)")?
+                    .execute(params![
+                        cloid.to_string(),
+                        id,
+                        key.as_str(),
+                        parent.to_string()
+                    ])?;
+            }
             if let Some(write) = &step.moved {
                 transaction
                     .prepare_cached(
@@ -318,6 +330,38 @@ impl Store {
             .query_row(params![id, key.as_str()], columns)
             .optional()?
             .map(write_record)
+            .transpose()
+    }
+
+    /// An attached stop's parent write and the child's own id.
+    pub(crate) fn attached_to(&self, id: &str, key: &IntentKey) -> Result<Option<(Cloid, Cloid)>> {
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT parent, cloid FROM attached_stops WHERE deployment = ?1 AND key = ?2",
+            )?
+            .query_row(params![id, key.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        row.map(|(parent, child)| {
+            Ok((
+                parent.parse().map_err(|error| corrupt(&error))?,
+                child.parse().map_err(|error| corrupt(&error))?,
+            ))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn attached_owner(&self, cloid: Cloid) -> Result<Option<(String, IntentKey)>> {
+        let row = self
+            .connection
+            .prepare_cached("SELECT deployment, key FROM attached_stops WHERE cloid = ?1")?
+            .query_row([cloid.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        row.map(|(id, key)| Ok((id, key.parse().map_err(|error| corrupt(&error))?)))
             .transpose()
     }
 

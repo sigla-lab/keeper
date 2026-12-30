@@ -62,9 +62,19 @@ pub const MAX_UNSYNCED_MS: u64 = 60_000;
 /// disk was seen to take 10 seconds.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
-/// Kept in `PRAGMA user_version`. No program that wrote an earlier version was
-/// ever released, so there is no way from there to here.
-const SCHEMA_VERSION: i64 = 7;
+/// Kept in `PRAGMA user_version`.
+const SCHEMA_VERSION: i64 = 8;
+
+/// A child has its own identity, but shares the parent's write and answer.
+const ATTACHED_STOPS: &str = "
+CREATE TABLE attached_stops (
+  cloid      TEXT PRIMARY KEY,
+  deployment TEXT NOT NULL REFERENCES ledgers (deployment),
+  key        TEXT NOT NULL,
+  parent     TEXT NOT NULL REFERENCES writes (cloid),
+  UNIQUE (deployment, key)
+) STRICT, WITHOUT ROWID;
+";
 
 const SCHEMA: &str = "
 CREATE TABLE deployments (
@@ -320,9 +330,12 @@ impl Store {
         let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             SCHEMA_VERSION => {}
-            0 => {
+            0 | 7 => {
                 let transaction = connection.transaction()?;
-                transaction.execute_batch(SCHEMA)?;
+                if version == 0 {
+                    transaction.execute_batch(SCHEMA)?;
+                }
+                transaction.execute_batch(ATTACHED_STOPS)?;
                 transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 transaction.commit()?;
             }

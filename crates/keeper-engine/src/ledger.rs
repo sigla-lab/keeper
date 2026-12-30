@@ -275,6 +275,9 @@ pub struct Order {
     pub cloid: Cloid,
     /// As it is now. The size is what is not filled yet.
     pub terms: PlaceOrder,
+    /// A dormant stop remains on the book even if the position goes flat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_for: Option<IntentKey>,
     pub(crate) stage: Stage,
     /// Only one at a time. With two, nobody could tell which came last.
     pub(crate) change: Option<Change>,
@@ -311,6 +314,12 @@ impl Order {
             if trigger.direction == keeper_events::TriggerDirection::StopLoss)
     }
 
+    /// Whether the stop still needs its parent to fill before it can trigger.
+    #[must_use]
+    pub const fn waiting_for_parent(&self) -> bool {
+        self.waiting_for.is_some()
+    }
+
     pub(crate) const fn is_over(&self) -> bool {
         self.over
     }
@@ -319,6 +328,7 @@ impl Order {
         Self {
             cloid,
             terms,
+            waiting_for: None,
             stage: Stage::Pending,
             change: None,
             as_of: 0,
@@ -728,6 +738,15 @@ impl Ledger {
         let Some(order) = self.orders.get_mut(&update.order) else {
             return;
         };
+        let activates = update.status == OrderStatus::Filled
+            || (update.status == OrderStatus::Canceled
+                && update.remaining_size < order.terms.size
+                && !rests(&order.terms));
+        let child = order
+            .terms
+            .attached_stop
+            .as_ref()
+            .map(|stop| stop.key.clone());
         match update.status {
             OrderStatus::Open | OrderStatus::Triggered => {
                 // Otherwise the fills have shown more already.
@@ -751,6 +770,12 @@ impl Ledger {
                     self.orders.remove(&update.order);
                 }
             }
+        }
+        if activates
+            && let Some(key) = child
+            && let Some(stop) = self.orders.get_mut(&key)
+        {
+            stop.waiting_for = None;
         }
     }
 
@@ -779,8 +804,20 @@ impl Ledger {
                 &mut order.terms.size
             };
             *left = (*left - fill.size).max(Decimal::ZERO);
+            let activates = order.terms.size.is_zero() || !rests(&order.terms);
+            let child = order
+                .terms
+                .attached_stop
+                .as_ref()
+                .map(|stop| stop.key.clone());
             if order.over && order.missing.is_zero() {
                 self.orders.remove(&fill.order);
+            }
+            if activates
+                && let Some(key) = child
+                && let Some(child) = self.orders.get_mut(&key)
+            {
+                child.waiting_for = None;
             }
         }
     }
@@ -788,9 +825,21 @@ impl Ledger {
     /// Takes in a write that was allowed.
     ///
     /// `keeps_size` says that a change does not name a size.
-    pub(crate) fn add_write(&mut self, cloid: Cloid, write: &Write, keeps_size: bool) {
+    pub(crate) fn add_write(
+        &mut self,
+        cloid: Cloid,
+        attached_cloid: Option<Cloid>,
+        write: &Write,
+        keeps_size: bool,
+    ) {
         match write {
             Write::Place(terms) => {
+                if let Some(child) = terms.attached_order() {
+                    let mut stop =
+                        Order::new(attached_cloid.expect("a stop has its own id"), child);
+                    stop.waiting_for = Some(terms.key.clone());
+                    self.orders.insert(stop.terms.key.clone(), stop);
+                }
                 let order = Order::new(cloid, terms.clone());
                 self.orders.insert(terms.key.clone(), order);
             }
@@ -825,10 +874,12 @@ impl Ledger {
     }
 
     pub(crate) fn mark_sent(&mut self, write: &Write) {
-        if let Write::Place(terms) = write
-            && let Some(order) = self.orders.get_mut(&terms.key)
-        {
-            order.stage = Stage::Sent;
+        if let Write::Place(terms) = write {
+            for key in terms.order_keys() {
+                if let Some(order) = self.orders.get_mut(key) {
+                    order.stage = Stage::Sent;
+                }
+            }
         }
     }
 
@@ -864,10 +915,12 @@ impl Ledger {
     ) {
         match write {
             Write::Place(terms) => {
-                if rejection.is_some() {
-                    self.orders.remove(&terms.key);
-                } else if let Some(order) = self.orders.get_mut(&terms.key) {
-                    order.stage = Stage::Placed;
+                for key in terms.order_keys() {
+                    if rejection.is_some() {
+                        self.orders.remove(key);
+                    } else if let Some(order) = self.orders.get_mut(key) {
+                        order.stage = Stage::Placed;
+                    }
                 }
             }
             Write::Modify { to, .. } => {
@@ -995,7 +1048,7 @@ mod tests {
             attached_stop: None,
         });
         let cloid = keeper_hyperliquid::HexBytes([0; 16]);
-        ledger.add_write(cloid, &write, false);
+        ledger.add_write(cloid, None, &write, false);
         ledger.settle_write(cloid, &write, 0, false, None);
         ledger
     }

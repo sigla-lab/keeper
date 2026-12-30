@@ -110,6 +110,11 @@
         }
       ]
     },
+    "resume_after_position_change": {
+      "description": "Whether the user can accept a change of position and resume.",
+      "type": "boolean",
+      "default": true
+    },
     "builder_fee": {
       "description": "The builder fee on this strategy's orders.",
       "type": "object",

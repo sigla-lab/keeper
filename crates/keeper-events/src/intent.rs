@@ -5,7 +5,7 @@ use crate::{IntentKey, Timer, TimerId};
 
 /// What a strategy wants done.
 ///
-/// Whoever holds one can rely on the rules of the interface: sizes, prices and
+/// Whoever holds one can rely on the rules of the interface: ordinary sizes, prices and
 /// leverage are positive, a [`ModifyOrder`] changes something, and the market
 /// and the kind are declared in the manifest. Whether it is *allowed* is for the
 /// gate to say.
@@ -89,6 +89,16 @@ pub struct PlaceOrder {
     pub size: Decimal,
     pub kind: OrderKind,
     pub reduce_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_stop: Option<AttachedStop>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachedStop {
+    pub key: IntentKey,
+    #[serde(with = "crate::decimal")]
+    pub trigger_price: Decimal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +140,9 @@ pub struct TriggerOrder {
     #[serde(with = "crate::decimal")]
     pub trigger_price: Decimal,
     pub direction: TriggerDirection,
+    /// Close the position at trigger time. The order size is zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub position_level: bool,
     /// Worst acceptable price once triggered. `None` sends a market order.
     #[serde(default, with = "crate::decimal::option")]
     pub limit_price: Option<Decimal>,

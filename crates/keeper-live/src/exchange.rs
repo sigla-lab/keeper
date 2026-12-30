@@ -2,7 +2,7 @@
 //! its place.
 
 use keeper_agent_key::AgentSigner;
-use keeper_events::Timestamp;
+use keeper_events::{Decimal, Timestamp};
 use keeper_hyperliquid::{Action, Address, Cloid, L1Request, Network, OidOrCloid, Status};
 use keeper_hyperliquid_client::{
     AccountState, Client, Event, Feed, FeedConfig, FundsMode, Leverage, Market, NamedAgent,
@@ -40,8 +40,9 @@ pub trait Exchange: 'static {
     async fn order(&self, order: Cloid) -> Read<Option<OrderState>>;
     async fn open_orders(&self) -> Read<Vec<OpenOrder>>;
     async fn state(&self) -> Read<AccountState>;
-    async fn spot_usdc(&self) -> Read<keeper_events::Decimal>;
+    async fn spot_usdc(&self) -> Read<Decimal>;
     async fn funds_mode(&self) -> Read<FundsMode>;
+    async fn mark_price(&self, market: &str) -> Read<Decimal>;
     async fn leverage(&self, market: &str) -> Read<Leverage>;
     async fn max_builder_fee(&self, builder: Address) -> Read<u32>;
     /// What Hyperliquid takes the agent for.
@@ -142,12 +143,16 @@ impl Exchange for Hyperliquid {
         self.client.account_state(self.account).await
     }
 
-    async fn spot_usdc(&self) -> Read<keeper_events::Decimal> {
+    async fn spot_usdc(&self) -> Read<Decimal> {
         self.client.spot_usdc(self.account).await
     }
 
     async fn funds_mode(&self) -> Read<FundsMode> {
         self.client.funds_mode(self.account).await
+    }
+
+    async fn mark_price(&self, market: &str) -> Read<Decimal> {
+        self.client.mark_price(self.account, market).await
     }
 
     async fn leverage(&self, market: &str) -> Read<Leverage> {

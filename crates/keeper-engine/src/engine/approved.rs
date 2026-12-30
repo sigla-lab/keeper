@@ -190,6 +190,14 @@ impl Engine {
                 if account.ledger.drawdown_reached() {
                     return Err(Refusal::DrawdownLimit.into());
                 }
+                if !account.deployment.manifest().resume_after_position_change
+                    && current
+                        .causes
+                        .iter()
+                        .any(|cause| cause.reason == crate::PauseReason::PositionMismatch)
+                {
+                    return Err(Refusal::PositionMismatch.into());
+                }
                 Ok(())
             }
         }

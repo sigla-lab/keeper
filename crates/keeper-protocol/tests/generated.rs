@@ -39,6 +39,8 @@ fn generated_code_is_up_to_date() {
     prost_build::Config::new()
         .out_dir(&fresh)
         .include_file("mod.rs")
+        // The deployment carries an envelope, a view and the reasons for a pause.
+        .boxed(".sigla.keeper.status.v1.StatusChange.change.deployment")
         // Hold a secret; src/lib.rs implements `Debug` without it.
         .skip_debug([
             ".sigla.keeper.local.v1.InviteOpened",

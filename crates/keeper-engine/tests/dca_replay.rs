@@ -39,6 +39,7 @@ fn replay(strategy: Arc<Strategy>) -> (Vec<Step>, Deployment, Store) {
 fn intents(step: &Step) -> &[Intent] {
     match &step.outcome {
         Outcome::Evaluated(intents) => intents,
+        Outcome::Controlled { .. } | Outcome::Skipped => panic!("unexpected DCA control"),
         Outcome::Failed(failure) => panic!("event {}: {failure}", step.event.seq),
     }
 }

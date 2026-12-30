@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 
 /// The interface this engine implements.
-const INTERFACE: &str = "sigla:strategy@0.1.0";
+const INTERFACE: &str = "sigla:strategy@0.2.0";
 const MANIFEST_VERSION: u32 = 1;
 /// JavaScript has all integers up to here.
 const LARGEST_INTEGER: u64 = 9_007_199_254_740_991;
@@ -61,6 +61,13 @@ pub struct Manifest {
     params: Vec<Param>,
     pub backtest: Backtest,
     pub builder_fee: BuilderFee,
+    /// May the user accept a position change and resume?
+    #[serde(default = "allow_recovery")]
+    pub resume_after_position_change: bool,
+}
+
+const fn allow_recovery() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -516,7 +523,7 @@ mod tests {
             ("/backtest", json!({ "fidelity": "candles" })),
             ("/builder_fee/tier", json!("5 bps")),
             ("/manifest_version", json!(2)),
-            ("/interface", json!("sigla:strategy@0.2.0")),
+            ("/interface", json!("sigla:strategy@0.1.0")),
             ("/markets/0/market/param", json!("total_amount")),
             ("/params/1/name", json!("market")),
             ("/params/3/default", json!(59)),

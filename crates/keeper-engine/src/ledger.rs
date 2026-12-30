@@ -66,6 +66,8 @@ impl TryFrom<String> for StopId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PauseReason {
+    /// The strategy asked for it.
+    StrategyRequested,
     /// Someone asked for it.
     Requested,
     /// Hyperliquid has other positions or orders than this ledger leads to.
@@ -363,6 +365,8 @@ pub struct Ledger {
     /// Time of the first one.
     deployed_at: Timestamp,
     pub(crate) pause: Option<Pause>,
+    #[serde(default)]
+    pub(crate) ended_at: Option<Timestamp>,
     /// The id of the last pause. Stays when the deployment goes on.
     last_pause: Option<StopId>,
     /// The latest engagement of the kill switch that has paused this, or that was over
@@ -403,6 +407,7 @@ impl Ledger {
             started_at: 0,
             deployed_at: 0,
             pause: None,
+            ended_at: None,
             last_pause: None,
             engagement: None,
             markets: BTreeMap::new(),
@@ -439,9 +444,12 @@ impl Ledger {
     }
 
     /// When it was last started, resumed or paused, or got another reason to be
-    /// paused.
+    /// paused, or when it ended.
     #[must_use]
     pub fn standing_since(&self) -> Timestamp {
+        if let Some(ended) = self.ended_at {
+            return ended;
+        }
         self.pause
             .as_ref()
             .map_or(self.started_at, |pause| pause.changed_at)
@@ -517,6 +525,24 @@ impl Ledger {
         reached
     }
 
+    pub(crate) fn control(&mut self, control: &crate::Control, now: Timestamp) {
+        let reason = match control {
+            crate::Control::Pause(reason) => reason.clone(),
+            crate::Control::End {
+                close_position: false,
+            } => {
+                self.ended_at = Some(now);
+                self.pause = None;
+                self.hurry_withdrawals();
+                return;
+            }
+            crate::Control::End {
+                close_position: true,
+            } => "ending with a position close is not supported yet".into(),
+        };
+        self.add_pause(self.cursor, now, PauseReason::StrategyRequested, reason);
+    }
+
     /// Adds a reason to pause. Tells whether that changed anything.
     ///
     /// A request and the kill switch always count as a new pause: whoever stops
@@ -528,6 +554,9 @@ impl Ledger {
         reason: PauseReason,
         message: String,
     ) -> bool {
+        if self.ended_at.is_some() {
+            return false;
+        }
         let mut causes = self
             .pause
             .take_if(|pause| {
@@ -654,6 +683,12 @@ impl Ledger {
                     pending_leverage: None,
                 });
             market.max_leverage = info.max_leverage;
+            if let Some(price) = info.mark_price
+                && time >= market.price_at
+            {
+                market.price = Some(price);
+                market.price_at = time;
+            }
             // The user may have changed it during a pause.
             market.leverage = None;
             if market.holding.size != reported.size {
@@ -918,6 +953,7 @@ mod tests {
                     class: MarketClass::Perp,
                     size_decimals: 5,
                     max_leverage: Some(40),
+                    mark_price: None,
                 }],
                 positions: vec![],
             },
@@ -932,6 +968,7 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
             }),
             reduce_only: false,
+            attached_stop: None,
         });
         let cloid = keeper_hyperliquid::HexBytes([0; 16]);
         ledger.add_write(cloid, &write, false);
@@ -1046,6 +1083,7 @@ mod tests {
                 class: MarketClass::Perp,
                 size_decimals: 5,
                 max_leverage: Some(40),
+                mark_price: None,
             }],
             positions: vec![keeper_events::Position {
                 market: "BTC".into(),

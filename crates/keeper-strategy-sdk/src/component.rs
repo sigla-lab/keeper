@@ -1,7 +1,7 @@
 //! What stands between a [`Strategy`] and the interface.
 
-use crate::Strategy;
 use crate::strategy::{Event, Output, Setup};
+use crate::{Effects, Strategy};
 
 pub fn read_params<S: Strategy>(setup: &Setup) -> Result<S::Params, String> {
     if setup.script.is_some() {
@@ -25,10 +25,12 @@ pub fn evaluate<S: Strategy>(
     } else {
         serde_json::from_slice(state).map_err(|error| format!("state: {error}"))?
     };
-    let mut intents = Vec::new();
-    S::evaluate(params, &mut state, event, &mut intents)?;
+    let mut effects = Effects::default();
+    S::evaluate(params, &mut state, event, &mut effects)?;
     Ok(Output {
         state: serde_json::to_vec(&state).map_err(|error| format!("state: {error}"))?,
-        intents,
+        intents: effects.intents,
+        control: effects.control,
+        view: effects.view,
     })
 }

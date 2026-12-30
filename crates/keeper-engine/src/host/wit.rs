@@ -13,7 +13,7 @@ wasmtime::component::bindgen!({
 });
 
 use exports::sigla::strategy::strategy as wit;
-pub(super) use wit::{Output, Setup};
+pub(super) use wit::{Control, Output, Setup};
 
 // ---- In ----
 
@@ -127,6 +127,7 @@ fn market_info(info: &events::MarketInfo) -> wit::MarketInfo {
         },
         size_decimals: info.size_decimals,
         max_leverage: info.max_leverage,
+        mark_price: info.mark_price.map(decimal::text),
     }
 }
 
@@ -166,17 +167,7 @@ fn convert(intent: wit::Intent, declared: &Declared, now: Timestamp) -> Result<I
     use wit::Intent as From;
 
     let intent = match intent {
-        From::PlaceOrder(order) => Intent::PlaceOrder(events::PlaceOrder {
-            key: name(order.key)?,
-            market: market(order.market, declared)?,
-            side: match order.side {
-                wit::Side::Buy => events::Side::Buy,
-                wit::Side::Sell => events::Side::Sell,
-            },
-            size: positive("size", &order.size)?,
-            kind: order_kind(&order.kind)?,
-            reduce_only: order.reduce_only,
-        }),
+        From::PlaceOrder(order) => Intent::PlaceOrder(place_order(order, declared)?),
         From::ModifyOrder(change) => {
             let optional =
                 |what, value: Option<String>| value.map(|value| positive(what, &value)).transpose();
@@ -240,6 +231,48 @@ fn convert(intent: wit::Intent, declared: &Declared, now: Timestamp) -> Result<I
     Ok(intent)
 }
 
+fn place_order(order: wit::PlaceOrder, declared: &Declared) -> Result<events::PlaceOrder, String> {
+    let kind = order_kind(&order.kind)?;
+    let key = name(order.key)?;
+    let size = if matches!(&kind, events::OrderKind::Trigger(trigger) if trigger.position_level) {
+        if !order.reduce_only
+            || decimal::parse(&order.size).map_err(|err| err.to_string())? != Decimal::ZERO
+        {
+            return Err("a position-level trigger must be reduce-only with size zero".into());
+        }
+        Decimal::ZERO
+    } else {
+        positive("size", &order.size)?
+    };
+    let attached_stop = if let Some(stop) = order.attached_stop {
+        if order.reduce_only || !matches!(kind, events::OrderKind::Limit(_)) {
+            return Err("only an opening limit order can have an attached stop".into());
+        }
+        let stop_key = name(stop.key)?;
+        if key == stop_key {
+            return Err("the attached stop needs its own key".into());
+        }
+        Some(events::AttachedStop {
+            key: stop_key,
+            trigger_price: positive("stop price", &stop.trigger_price)?,
+        })
+    } else {
+        None
+    };
+    Ok(events::PlaceOrder {
+        key,
+        market: market(order.market, declared)?,
+        side: match order.side {
+            wit::Side::Buy => events::Side::Buy,
+            wit::Side::Sell => events::Side::Sell,
+        },
+        size,
+        kind,
+        reduce_only: order.reduce_only,
+        attached_stop,
+    })
+}
+
 fn order_kind(kind: &wit::OrderKind) -> Result<events::OrderKind, String> {
     Ok(match kind {
         wit::OrderKind::Limit(limit) => events::OrderKind::Limit(events::LimitOrder {
@@ -252,6 +285,7 @@ fn order_kind(kind: &wit::OrderKind) -> Result<events::OrderKind, String> {
         }),
         wit::OrderKind::Trigger(trigger) => events::OrderKind::Trigger(events::TriggerOrder {
             trigger_price: positive("trigger price", &trigger.trigger_price)?,
+            position_level: trigger.position_level,
             direction: match trigger.direction {
                 wit::TriggerDirection::TakeProfit => events::TriggerDirection::TakeProfit,
                 wit::TriggerDirection::StopLoss => events::TriggerDirection::StopLoss,

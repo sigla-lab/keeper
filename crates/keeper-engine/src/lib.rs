@@ -39,7 +39,9 @@ pub use engine::{
     Tightening, Verdict,
 };
 pub use envelope::{Envelope, StrategyVersion};
-pub use host::{Failure, FailureKind, HostError, InvalidComponent, Limits, Strategy, StrategyHost};
+pub use host::{
+    Control, Failure, FailureKind, HostError, InvalidComponent, Limits, Strategy, StrategyHost,
+};
 pub use ledger::{
     Holding, Ledger, MarketState, Order, Pause, PauseCause, PauseReason, StopId, Write,
 };

@@ -252,7 +252,7 @@ fn apply_change(status: &mut StatusSnapshot, change: StatusChange) {
         Change::KillSwitch(new) => status.kill_switch = Some(new),
         Change::Deployment(new) => {
             let id = new.deployment_id.clone();
-            put(&mut status.deployments, new, |old| old.deployment_id == id);
+            put(&mut status.deployments, *new, |old| old.deployment_id == id);
         }
         Change::Ledger(new) => {
             let id = new.deployment_id.clone();

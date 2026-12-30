@@ -41,7 +41,7 @@ static FAULTY: LazyLock<Package> = LazyLock::new(|| {
         "publisher": "test",
         "title": "Faulty",
         "description": "Misbehaves on request.",
-        "interface": "sigla:strategy@0.1.0",
+        "interface": "sigla:strategy@0.2.0",
         "markets": [{
             "market": { "param": "market" },
             "channels": [{ "type": "candle", "interval": "1m" }]
@@ -67,6 +67,7 @@ fn start(cause: StartCause) -> EventPayload {
             class: MarketClass::Perp,
             size_decimals: 5,
             max_leverage: Some(40),
+            mark_price: None,
         }],
         positions: vec![],
     })

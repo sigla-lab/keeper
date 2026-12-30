@@ -89,7 +89,7 @@ impl Standing {
         Self {
             kill_switch,
             drawdown_reached: ledger.drawdown_reached,
-            paused: ledger.pause.is_some(),
+            paused: ledger.pause.is_some() || ledger.ended_at.is_some(),
         }
     }
 
@@ -462,6 +462,7 @@ mod tests {
                 class: MarketClass::Perp,
                 size_decimals: 5,
                 max_leverage,
+                mark_price: None,
             };
             desk.hear(EventPayload::Start(Start {
                 cause: StartCause::Deployed,
@@ -546,6 +547,7 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
             }),
             reduce_only: false,
+            attached_stop: None,
         }
     }
 
@@ -557,6 +559,7 @@ mod tests {
         Intent::PlaceOrder(PlaceOrder {
             kind: OrderKind::Trigger(TriggerOrder {
                 trigger_price: number("80000"),
+                position_level: false,
                 direction: TriggerDirection::StopLoss,
                 limit_price: limit_price.map(number),
             }),
@@ -623,6 +626,7 @@ mod tests {
         let take_profit = Intent::PlaceOrder(PlaceOrder {
             kind: OrderKind::Trigger(TriggerOrder {
                 trigger_price: number("200000"),
+                position_level: false,
                 direction: TriggerDirection::TakeProfit,
                 limit_price: Some(Decimal::ONE),
             }),

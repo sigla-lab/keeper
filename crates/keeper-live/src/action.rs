@@ -61,6 +61,9 @@ fn order(id: Cloid, terms: &PlaceOrder, asset: u32) -> Result<Order, String> {
     let wire = |name: &str, value| {
         WireDecimal::try_from(value).map_err(|error| format!("the {name} {value} is {error}"))
     };
+    if terms.attached_stop.is_some() {
+        return Err("attached stops are not supported yet".into());
+    }
     let OrderKind::Limit(limit) = &terms.kind else {
         return Err("trigger orders are not supported yet".into());
     };
@@ -102,6 +105,7 @@ mod tests {
                 time_in_force: TimeInForce::Ioc,
             }),
             reduce_only,
+            attached_stop: None,
         }
     }
 
@@ -153,6 +157,7 @@ mod tests {
         let mut trigger = place(true);
         trigger.kind = OrderKind::Trigger(TriggerOrder {
             trigger_price: "1".parse().unwrap(),
+            position_level: false,
             direction: TriggerDirection::StopLoss,
             limit_price: None,
         });
@@ -162,7 +167,17 @@ mod tests {
             order: ID,
             to: place(false),
         };
-        for write in [Write::Place(trigger), Write::Place(fine), modify] {
+        let mut protected = place(false);
+        protected.attached_stop = Some(keeper_events::AttachedStop {
+            key: "stop".parse().unwrap(),
+            trigger_price: "80000".parse().unwrap(),
+        });
+        for write in [
+            Write::Place(trigger),
+            Write::Place(fine),
+            Write::Place(protected),
+            modify,
+        ] {
             assert!(action(ID, &write, 3, None).is_err(), "{write:?}");
         }
     }

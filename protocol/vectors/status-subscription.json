@@ -537,6 +537,152 @@
         "live": {}
       },
       "encoded": "0801120d08abd5aad5aad5aad5aa0110042a00"
+    },
+    {
+      "name": "status-before-view",
+      "type": "sigla.keeper.status.v1.StatusSnapshot",
+      "json": {
+        "takenAtMs": "1798333200000",
+        "killSwitch": {},
+        "deployments": [
+          {
+            "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+            "envelope": {
+              "strategy": {
+                "publisher": "sigla",
+                "id": "example",
+                "version": "0.2.0",
+                "componentSha256": "Dw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8=",
+                "manifestSha256": "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA="
+              },
+              "markets": [
+                "BTC"
+              ],
+              "allocatedUsdc": "1000",
+              "maxLeverage": 1,
+              "maxOpenOrders": 1,
+              "maxDrawdownPercent": "30",
+              "paramsSha256": "ScntLfJr7jPLnS47CuTr4C/rGkXhNMciPWnVSWXThKw="
+            },
+            "params": "{\"market\":\"BTC\"}",
+            "state": "DEPLOYMENT_STATE_RUNNING",
+            "startedAtMs": "1798333200000",
+            "stateChangedAtMs": "1798333200000",
+            "resumeAfterPositionChange": false
+          }
+        ],
+        "ledgers": [
+          {
+            "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+            "tradedUsdc": "0",
+            "realizedPnlUsdc": "0",
+            "feesUsdc": "0",
+            "fundingUsdc": "0"
+          }
+        ]
+      },
+      "encoded": "0880ed8ba8ab3412001acb010a1027a9997721aa170df6f38add8c64ea8c1292010a5b0a057369676c6112076578616d706c651a05302e322e3022200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f2a20101010101010101010101010101010101010101010101010101010101010101012034254431a043130303020012801320233303a2049c9ed2df26bee33cb9d2e3b0ae4ebe02feb1a45e134c7223d69d54965d384ac1a107b226d61726b6574223a22425443227d20013880ed8ba8ab344080ed8ba8ab345000221e0a1027a9997721aa170df6f38add8c64ea8c3a01304201304a0130520130"
+    },
+    {
+      "name": "status-with-view",
+      "type": "sigla.keeper.status.v1.StatusSnapshot",
+      "json": {
+        "takenAtMs": "1798333260000",
+        "killSwitch": {},
+        "deployments": [
+          {
+            "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+            "envelope": {
+              "strategy": {
+                "publisher": "sigla",
+                "id": "example",
+                "version": "0.2.0",
+                "componentSha256": "Dw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8=",
+                "manifestSha256": "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA="
+              },
+              "markets": [
+                "BTC"
+              ],
+              "allocatedUsdc": "1000",
+              "maxLeverage": 1,
+              "maxOpenOrders": 1,
+              "maxDrawdownPercent": "30",
+              "paramsSha256": "ScntLfJr7jPLnS47CuTr4C/rGkXhNMciPWnVSWXThKw="
+            },
+            "params": "{\"market\":\"BTC\"}",
+            "state": "DEPLOYMENT_STATE_PAUSED",
+            "startedAtMs": "1798333200000",
+            "stateChangedAtMs": "1798333260000",
+            "pauseReasons": [
+              "PAUSE_REASON_STRATEGY_REQUESTED"
+            ],
+            "pauseId": "VXSTstHwDy5NbIuqyegHJg==",
+            "strategyView": "{ \"rounds\": 3 }",
+            "resumeAfterPositionChange": false,
+            "strategyPauseReason": "missing-funds"
+          }
+        ],
+        "ledgers": [
+          {
+            "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+            "tradedUsdc": "0",
+            "realizedPnlUsdc": "0",
+            "feesUsdc": "0",
+            "fundingUsdc": "0"
+          }
+        ]
+      },
+      "encoded": "08e0c18fa8ab3412001a80020a1027a9997721aa170df6f38add8c64ea8c1292010a5b0a057369676c6112076578616d706c651a05302e322e3022200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f2a20101010101010101010101010101010101010101010101010101010101010101012034254431a043130303020012801320233303a2049c9ed2df26bee33cb9d2e3b0ae4ebe02feb1a45e134c7223d69d54965d384ac1a107b226d61726b6574223a22425443227d20022a01063210557493b2d1f00f2e4d6c8baac9e807263880ed8ba8ab3440e0c18fa8ab344a0f7b2022726f756e6473223a2033207d50005a0d6d697373696e672d66756e6473221e0a1027a9997721aa170df6f38add8c64ea8c3a01304201304a0130520130"
+    },
+    {
+      "name": "delta-with-view",
+      "type": "sigla.keeper.status.v1.StatusUpdate",
+      "json": {
+        "protocolVersion": 1,
+        "cursor": {
+          "generation": "12297829382473034411",
+          "sequence": "2"
+        },
+        "delta": {
+          "changedAtMs": "1798333260000",
+          "changes": [
+            {
+              "deployment": {
+                "deploymentId": "J6mZdyGqFw3284rdjGTqjA==",
+                "envelope": {
+                  "strategy": {
+                    "publisher": "sigla",
+                    "id": "example",
+                    "version": "0.2.0",
+                    "componentSha256": "Dw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8=",
+                    "manifestSha256": "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA="
+                  },
+                  "markets": [
+                    "BTC"
+                  ],
+                  "allocatedUsdc": "1000",
+                  "maxLeverage": 1,
+                  "maxOpenOrders": 1,
+                  "maxDrawdownPercent": "30",
+                  "paramsSha256": "ScntLfJr7jPLnS47CuTr4C/rGkXhNMciPWnVSWXThKw="
+                },
+                "params": "{\"market\":\"BTC\"}",
+                "state": "DEPLOYMENT_STATE_PAUSED",
+                "startedAtMs": "1798333200000",
+                "stateChangedAtMs": "1798333260000",
+                "pauseReasons": [
+                  "PAUSE_REASON_STRATEGY_REQUESTED"
+                ],
+                "pauseId": "VXSTstHwDy5NbIuqyegHJg==",
+                "strategyView": "{ \"rounds\": 3 }",
+                "resumeAfterPositionChange": false,
+                "strategyPauseReason": "missing-funds"
+              }
+            }
+          ]
+        }
+      },
+      "encoded": "0801120d08abd5aad5aad5aad5aa011002228d0208e0c18fa8ab341283021280020a1027a9997721aa170df6f38add8c64ea8c1292010a5b0a057369676c6112076578616d706c651a05302e322e3022200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f2a20101010101010101010101010101010101010101010101010101010101010101012034254431a043130303020012801320233303a2049c9ed2df26bee33cb9d2e3b0ae4ebe02feb1a45e134c7223d69d54965d384ac1a107b226d61726b6574223a22425443227d20022a01063210557493b2d1f00f2e4d6c8baac9e807263880ed8ba8ab3440e0c18fa8ab344a0f7b2022726f756e6473223a2033207d50005a0d6d697373696e672d66756e6473"
     }
   ],
   "signatures": [],
@@ -725,6 +871,22 @@
       "before": "status-1",
       "after": "status-1",
       "result": "subscribe-again"
+    },
+    {
+      "name": "strategy-pauses-with-a-view",
+      "history": [
+        "status-before-view",
+        "status-with-view"
+      ],
+      "kept_deltas": 1,
+      "request": "subscribe-from-1",
+      "updates": [
+        "delta-with-view",
+        "live-2"
+      ],
+      "before": "status-before-view",
+      "after": "status-with-view",
+      "result": "live"
     }
   ]
 }

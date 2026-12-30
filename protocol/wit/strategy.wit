@@ -2,7 +2,7 @@
 ///
 /// When each event is sent, what each intent does and how failure is reported
 /// is in README.md next to this file. Comments here only cover formats.
-package sigla:strategy@0.1.0;
+package sigla:strategy@0.2.0;
 
 /// Everything is declared in this one exported interface on purpose: a
 /// component built for the world below then imports nothing, not even types.
@@ -99,6 +99,8 @@ interface strategy {
     size-decimals: u32,
     /// `none` where the market has no leverage.
     max-leverage: option<u32>,
+    /// The mark at start, absent in older replays.
+    mark-price: option<decimal>,
   }
 
   enum market-class {
@@ -252,6 +254,13 @@ interface strategy {
     size: decimal,
     kind: order-kind,
     reduce-only: bool,
+    attached-stop: option<attached-stop>,
+  }
+
+  /// A reduce-only stop loss with its own key for updates and fills.
+  record attached-stop {
+    key: intent-key,
+    trigger-price: decimal,
   }
 
   enum side {
@@ -283,6 +292,8 @@ interface strategy {
     direction: trigger-direction,
     /// Worst acceptable price once triggered. `none` sends a market order.
     limit-price: option<decimal>,
+    /// Close the whole position at trigger time. Requires reduce-only and size zero.
+    position-level: bool,
   }
 
   enum trigger-direction {
@@ -333,15 +344,25 @@ interface strategy {
 
   // ---- Calls ----
 
+  variant control {
+    /// The reason to show the user.
+    pause(string),
+    /// Whether to close the remaining position.
+    end(bool),
+  }
+
   record output {
     state: list<u8>,
     intents: list<intent>,
+    control: option<control>,
+    /// JSON for the user, up to 16 KiB of UTF-8.
+    view: option<string>,
   }
 
   /// Called once on every new instance, before anything else.
   init: func(setup: setup) -> result<_, string>;
 
-  /// The strategy: `(state, event) -> (new state, intents)`.
+  /// The strategy: `(state, event) -> (new state, intents, control, view)`.
   evaluate: func(state: list<u8>, event: event) -> result<output, string>;
 }
 

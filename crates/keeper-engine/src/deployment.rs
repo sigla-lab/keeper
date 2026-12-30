@@ -156,6 +156,7 @@ pub struct Deployment {
     /// Position and time of the latest event.
     last: (u64, Timestamp),
     state: Vec<u8>,
+    view: Option<String>,
     timers: BTreeMap<TimerId, Timestamp>,
     /// Events that are in the log but were not evaluated yet.
     unsettled: Vec<Event>,
@@ -189,6 +190,7 @@ impl Deployment {
                 status: Status::New,
                 running_since: 0,
                 state: Vec::new(),
+                view: None,
             },
         )?;
         if !created {
@@ -217,6 +219,7 @@ impl Deployment {
             status: Status::Running,
             running_since: now,
             state: Vec::new(),
+            view: None,
         };
         let event = Event {
             seq: 1,
@@ -250,6 +253,7 @@ impl Deployment {
             running_since: record.running_since,
             last,
             state: record.state,
+            view: record.view,
             timers: store
                 .timers(id)?
                 .into_iter()
@@ -310,6 +314,12 @@ impl Deployment {
     #[must_use]
     pub fn state(&self) -> &[u8] {
         &self.state
+    }
+
+    /// The last valid JSON view, unchanged from the strategy's output.
+    #[must_use]
+    pub fn view(&self) -> Option<&str> {
+        self.view.as_deref()
     }
 
     /// When [`Deployment::poll`] has something to do next. `None` if it has to be
@@ -429,21 +439,28 @@ impl Deployment {
     /// and depends on limits that may be different today.
     pub fn verify(&self, store: &Store) -> Result<(), Error> {
         let mut state = Vec::new();
+        let mut view = None;
         for entry in store.log(&self.id, 0)? {
-            let Some(Outcome::Evaluated(intents)) = entry.outcome else {
+            let Some(outcome @ (Outcome::Evaluated(_) | Outcome::Controlled { .. })) =
+                entry.outcome
+            else {
                 continue;
             };
             let output = self
                 .strategy
                 .evaluate_again(&self.params, &self.declared, &state, &entry.event)?
                 .ok()
-                .filter(|output| output.intents == intents)
+                .filter(|output| {
+                    outcome.intents() == output.intents
+                        && outcome.control() == output.control.as_ref()
+                })
                 .ok_or(Error::Diverged {
                     seq: Some(entry.event.seq),
                 })?;
             state = output.state;
+            view = output.view.or(view);
         }
-        if state == self.state {
+        if state == self.state && view == self.view {
             Ok(())
         } else {
             Err(Error::Diverged { seq: None })
@@ -560,30 +577,53 @@ impl Deployment {
     /// Evaluates the events that have no outcome yet.
     fn settle(&mut self, store: &mut Store) -> Result<(), Error> {
         while let Some(event) = self.unsettled.first() {
-            let (outcome, state) =
+            if self.status == Status::Ended
+                && !matches!(event.payload, EventPayload::Stop(StopCause::Ended))
+            {
+                store.settle(&self.id, event, &Outcome::Skipped, None, None)?;
+                self.done.push(Step {
+                    event: self.unsettled.remove(0),
+                    outcome: Outcome::Skipped,
+                });
+                continue;
+            }
+            let (outcome, state, view) =
                 match self
                     .strategy
                     .evaluate(&self.params, &self.declared, &self.state, event)?
                 {
-                    Ok(output) => (Outcome::Evaluated(output.intents), Some(output.state)),
-                    Err(failure) => (Outcome::Failed(failure), None),
+                    Ok(output) => {
+                        let outcome = match output.control {
+                            Some(control) => Outcome::Controlled {
+                                intents: output.intents,
+                                control,
+                            },
+                            None => Outcome::Evaluated(output.intents),
+                        };
+                        (outcome, Some(output.state), output.view)
+                    }
+                    Err(failure) => (Outcome::Failed(failure), None, None),
                 };
-            store.settle(&self.id, event, &outcome, state.as_deref())?;
+            store.settle(&self.id, event, &outcome, state.as_deref(), view.as_deref())?;
+            if let Some(status) = outcome.status() {
+                self.status = status;
+            }
+            if view.is_some() {
+                self.view = view;
+            }
 
             if let Some(state) = state {
                 self.state = state;
             }
-            if let Outcome::Evaluated(intents) = &outcome {
-                for intent in intents {
-                    match intent {
-                        Intent::SetTimer(timer) => {
-                            self.timers.insert(timer.id.clone(), timer.at);
-                        }
-                        Intent::CancelTimer(id) => {
-                            self.timers.remove(id);
-                        }
-                        _ => {}
+            for intent in outcome.intents() {
+                match intent {
+                    Intent::SetTimer(timer) => {
+                        self.timers.insert(timer.id.clone(), timer.at);
                     }
+                    Intent::CancelTimer(id) => {
+                        self.timers.remove(id);
+                    }
+                    _ => {}
                 }
             }
             self.done.push(Step {
@@ -597,6 +637,14 @@ impl Deployment {
 
 /// Whether a start describes every market the strategy trades.
 fn check_markets(declared: &Declared, start: &Start) -> Result<(), Error> {
+    for info in &start.markets {
+        if let Some(price) = info.mark_price {
+            crate::bounds::check_number("mark price", price).map_err(Error::ImplausibleNumber)?;
+            if price <= keeper_events::Decimal::ZERO {
+                return Err(Error::ImplausibleNumber(format!("mark price {price}")));
+            }
+        }
+    }
     for entry in &declared.markets {
         if !start.markets.iter().any(|info| info.market == entry.market) {
             return Err(Error::Unexpected(format!(

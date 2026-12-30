@@ -87,7 +87,7 @@ pub mod status_change {
         KillSwitch(super::KillSwitchStatus),
         /// Key: deployment_id.
         #[prost(message, tag = "2")]
-        Deployment(super::DeploymentStatus),
+        Deployment(::prost::alloc::boxed::Box<super::DeploymentStatus>),
         /// Key: deployment_id.
         #[prost(message, tag = "3")]
         Ledger(super::LedgerSummary),
@@ -159,6 +159,15 @@ pub struct DeploymentStatus {
     /// milliseconds.
     #[prost(int64, tag = "8")]
     pub state_changed_at_ms: i64,
+    /// The last valid view the strategy supplied, as JSON text. For display only.
+    #[prost(string, optional, tag = "9")]
+    pub strategy_view: ::core::option::Option<::prost::alloc::string::String>,
+    /// Missing on older Keepers, where the default is true.
+    #[prost(bool, optional, tag = "10")]
+    pub resume_after_position_change: ::core::option::Option<bool>,
+    /// The strategy's explanation while STRATEGY_REQUESTED is among the causes.
+    #[prost(string, optional, tag = "11")]
+    pub strategy_pause_reason: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// What a deployment has done so far, from Keeper's own records.
 ///
@@ -301,6 +310,8 @@ pub enum PauseReason {
     DrawdownLimit = 4,
     /// The kill switch was engaged. Releasing it does not end the pause.
     KillSwitch = 5,
+    /// The strategy asked to pause the deployment.
+    StrategyRequested = 6,
 }
 impl PauseReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -315,6 +326,7 @@ impl PauseReason {
             Self::StrategyFailed => "PAUSE_REASON_STRATEGY_FAILED",
             Self::DrawdownLimit => "PAUSE_REASON_DRAWDOWN_LIMIT",
             Self::KillSwitch => "PAUSE_REASON_KILL_SWITCH",
+            Self::StrategyRequested => "PAUSE_REASON_STRATEGY_REQUESTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -326,6 +338,7 @@ impl PauseReason {
             "PAUSE_REASON_STRATEGY_FAILED" => Some(Self::StrategyFailed),
             "PAUSE_REASON_DRAWDOWN_LIMIT" => Some(Self::DrawdownLimit),
             "PAUSE_REASON_KILL_SWITCH" => Some(Self::KillSwitch),
+            "PAUSE_REASON_STRATEGY_REQUESTED" => Some(Self::StrategyRequested),
             _ => None,
         }
     }

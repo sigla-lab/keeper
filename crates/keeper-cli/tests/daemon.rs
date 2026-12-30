@@ -9,7 +9,7 @@ use keeper_engine::{
     Engine, Envelope, Hash, Installation, Limits, Origin, Package, PauseReason, Phone, Store,
     StrategyHost, StrategyVersion,
 };
-use keeper_events::{MarketClass, MarketInfo};
+use keeper_events::{Decimal, MarketClass, MarketInfo};
 use keeper_hyperliquid::{HexBytes, Network};
 use keeper_strategy_build::{Source, component};
 
@@ -152,6 +152,7 @@ fn a_kill_switch_engaged_while_nothing_runs_pauses_the_deployments() {
         class: MarketClass::Perp,
         size_decimals: 5,
         max_leverage: Some(40),
+        mark_price: Some(Decimal::from(50_000)),
     };
     let mut engine = Engine::open(store).unwrap();
     let (origin, markets) = (Origin::CommandLine, vec![market]);

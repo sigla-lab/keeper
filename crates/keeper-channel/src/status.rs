@@ -96,6 +96,12 @@ pub fn of_engine(engine: &Engine, now: Timestamp) -> Result<StatusSnapshot, Stat
                 .map_or_else(Vec::new, |pause| pause.0.to_vec()),
             started_at_ms: time(ledger.deployed_at()),
             state_changed_at_ms: time(ledger.standing_since()),
+            strategy_view: deployment.view().map(str::to_owned),
+            resume_after_position_change: Some(deployment.manifest().resume_after_position_change),
+            strategy_pause_reason: causes
+                .iter()
+                .find(|cause| cause.reason == PauseReason::StrategyRequested)
+                .map(|cause| cause.message.clone()),
         });
         let writes = engine.open_writes(id)?;
         let summary = LedgerSummary {
@@ -191,6 +197,7 @@ const fn pause_reason(reason: PauseReason) -> proto::PauseReason {
         PauseReason::StrategyFailed => proto::PauseReason::StrategyFailed,
         PauseReason::DrawdownLimit => proto::PauseReason::DrawdownLimit,
         PauseReason::KillSwitch => proto::PauseReason::KillSwitch,
+        PauseReason::StrategyRequested => proto::PauseReason::StrategyRequested,
     }
 }
 
@@ -208,7 +215,7 @@ pub fn changes(old: &StatusSnapshot, new: &StatusSnapshot) -> Vec<StatusChange> 
     }
     let id = |deployment: &DeploymentStatus| deployment.deployment_id.clone();
     let (changed, removed) = compare(&old.deployments, &new.deployments, id);
-    changes.extend(changed.into_iter().map(Change::Deployment));
+    changes.extend(changed.into_iter().map(Box::new).map(Change::Deployment));
     // Its ledger goes with it.
     changes.extend(removed.into_iter().map(Change::RemovedDeploymentId));
     let id = |ledger: &LedgerSummary| ledger.deployment_id.clone();

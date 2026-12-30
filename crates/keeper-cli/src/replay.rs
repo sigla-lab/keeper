@@ -211,7 +211,8 @@ pub fn run(arguments: &Arguments) -> Result<(), Box<dyn Error>> {
                 print(&Line::Event { seq, time, payload })?;
             }
             match outcome {
-                Outcome::Evaluated(intents) => {
+                Outcome::Skipped => {}
+                Outcome::Evaluated(intents) | Outcome::Controlled { intents, .. } => {
                     for intent in intents {
                         print(&Line::Intent { seq, time, intent })?;
                     }

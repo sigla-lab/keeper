@@ -278,6 +278,24 @@ Sends the user a notification. Best effort: the engine may drop or combine
 notifications when there are too many. There is no `intent-result`, so never let
 anything depend on it.
 
+## Recovery after restart
+
+A manifest with `recovery: true` requires the additional export in
+[recovery.wit](recovery.wit). It uses the same strategy types and the same
+sandbox. A component without the declaration must omit that export.
+
+On restart, Keeper first brings the ledger up to date and compares it with
+the account and the book. Unanswered requests must be looked up. A pending
+order is still local and cannot count as protection. After comparison, Keeper
+records a recovery input in the log. It calls `init` and then `reconcile` on
+a fresh instance. A replay uses that input again, including the recorded marks
+and the keys of active reduce-only stops. A child waiting for its parent, a
+trigger already fired and an unsent order are excluded.
+
+Recovery is neither a new deployment nor a signed resume. A paused strategy
+stays paused. The same checks on state, intents, control and view apply to
+`reconcile` as to `evaluate`. An ordinary replay file cannot supply this input.
+
 ## Changing the interface
 
 A component only fits a host that has the same types. A new field or a new case is

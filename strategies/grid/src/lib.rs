@@ -3,10 +3,10 @@
 use keeper_strategy_sdk::strategy::{
     AttachedStop, CancelOrder, Control, Event, EventPayload, Fill, Intent, IntentOutcome,
     LimitOrder, MarketClass, OrderKind, OrderStatus, PlaceOrder, SetLeverage, Side, Start,
-    StartCause, TimeInForce,
+    StartCause, TimeInForce, TriggerDirection, TriggerOrder,
 };
 use keeper_strategy_sdk::{
-    Decimal, Effects, Strategy, decimal, decimal_text, decimal_to_text, notify, strategy,
+    Decimal, Effects, Strategy, decimal, decimal_text, decimal_to_text, notify,
 };
 mod plan;
 pub use plan::Estimate;
@@ -21,9 +21,71 @@ pub fn estimate(params: &str) -> Result<Estimate, String> {
 use serde::{Deserialize, Serialize};
 
 struct Grid;
-strategy!(Grid);
+mod component {
+    use super::{Effects, Grid, Params, State};
+    use keeper_strategy_sdk::{evaluate, export, read_params, recovery, strategy};
+    use std::sync::OnceLock;
+
+    struct Component;
+    static PARAMS: OnceLock<Params> = OnceLock::new();
+
+    impl strategy::Guest for Component {
+        fn init(setup: strategy::Setup) -> Result<(), String> {
+            PARAMS
+                .set(read_params::<Grid>(&setup)?)
+                .map_err(|_| "init was called twice".into())
+        }
+
+        fn evaluate(state: Vec<u8>, event: strategy::Event) -> Result<strategy::Output, String> {
+            evaluate::<Grid>(PARAMS.get().ok_or("init was not called")?, &state, &event)
+        }
+    }
+
+    impl recovery::Guest for Component {
+        fn reconcile(
+            state: Vec<u8>,
+            _time: u64,
+            _markets: Vec<strategy::MarketInfo>,
+            armed: Vec<String>,
+        ) -> Result<strategy::Output, String> {
+            let params = PARAMS.get().ok_or("init was not called")?;
+            let mut state: State =
+                serde_json::from_slice(&state).map_err(|error| error.to_string())?;
+            let mut effects = Effects::default();
+            state.reconcile(params, &armed, &mut effects);
+            Ok(strategy::Output {
+                state: serde_json::to_vec(&state).map_err(|error| error.to_string())?,
+                intents: effects.intents,
+                control: effects.control,
+                view: effects.view,
+            })
+        }
+    }
+
+    export!(Component);
+}
 
 impl Params {
+    fn stop(&self, key: String, size: Decimal) -> Intent {
+        Intent::PlaceOrder(PlaceOrder {
+            key,
+            market: self.market.clone(),
+            side: match self.direction {
+                Direction::Long => Side::Sell,
+                Direction::Short => Side::Buy,
+            },
+            size: decimal_to_text(size),
+            kind: OrderKind::Trigger(TriggerOrder {
+                direction: TriggerDirection::StopLoss,
+                trigger_price: decimal_to_text(self.stop_loss),
+                limit_price: None,
+                position_level: size.is_zero(),
+            }),
+            reduce_only: true,
+            attached_stop: None,
+        })
+    }
+
     fn start_mark(&self, start: &Start) -> Result<Decimal, String> {
         if !matches!(start.cause, StartCause::Deployed) {
             return Err("Only new grids are supported".into());
@@ -56,6 +118,15 @@ impl Params {
 struct State {
     leverage_attempt: u8,
     paused: bool,
+    outside: bool,
+    flattened: bool,
+    #[serde(with = "decimal_text")]
+    position: Decimal,
+    backstop: Option<String>,
+    backstop_attempt: u64,
+    backstop_retries: u8,
+    backstop_replaced: bool,
+    backstop_disabled: bool,
     cells: Vec<Cell>,
     completed_rounds: u64,
     #[serde(with = "decimal_text")]
@@ -86,6 +157,9 @@ struct Cell {
     net: Decimal,
     phase: Phase,
     stop_canceled: bool,
+    stop_replaced: bool,
+    replacement_key: Option<String>,
+    rebuilding: bool,
     opening_attempt: u64,
     inventory: Option<Inventory>,
     attempt: u8,
@@ -138,6 +212,11 @@ impl Cell {
     }
 
     fn key(&self, index: usize, leg: &str) -> String {
+        if leg == "stop"
+            && let Some(key) = &self.replacement_key
+        {
+            return key.clone();
+        }
         let attempt = match leg {
             "open" => self.opening_attempt,
             "stop" => self
@@ -207,7 +286,7 @@ impl Cell {
         intents: &mut Vec<Intent>,
     ) -> Result<Option<Decimal>, String> {
         let leg = match self.phase {
-            Phase::Opening => "open",
+            Phase::Opening | Phase::Idle => "open",
             Phase::Closing => "close",
             _ => return Ok(None),
         };
@@ -221,12 +300,16 @@ impl Cell {
             Side::Sell => value,
         } - decimal(&fill.fee)?;
         self.filled += quantity;
-        if self.filled != size {
+        if self.phase == Phase::Idle || self.filled != size {
             return Ok(None);
         }
         self.filled = Decimal::ZERO;
         if self.phase == Phase::Opening {
             self.phase = Phase::Closing;
+            if self.rebuilding {
+                self.rebuilding = false;
+                self.replace_stop(index, params, size, intents);
+            }
             intents.push(self.close(index, params, size));
             return Ok(None);
         }
@@ -236,6 +319,19 @@ impl Cell {
             intents.push(self.cancel(index));
         }
         Ok(Some(std::mem::take(&mut self.net)))
+    }
+
+    fn replace_stop(
+        &mut self,
+        index: usize,
+        params: &Params,
+        size: Decimal,
+        intents: &mut Vec<Intent>,
+    ) {
+        let key = format!("{index}-{}-stop-replacement", self.round);
+        self.replacement_key = Some(key.clone());
+        self.stop_canceled = false;
+        intents.push(params.stop(key, size));
     }
 
     fn close(&self, index: usize, params: &Params, size: Decimal) -> Intent {
@@ -296,6 +392,63 @@ const MAX_ATTEMPTS: u8 = 3;
 const MAX_TOP_UPS: u8 = 5;
 
 impl State {
+    fn reconcile(&mut self, params: &Params, armed: &[String], effects: &mut Effects) {
+        if self.position.is_zero()
+            || self
+                .backstop
+                .as_ref()
+                .is_some_and(|key| armed.contains(key))
+        {
+            return;
+        }
+        let unprotected: Decimal = self
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(index, cell)| {
+                matches!(cell.phase, Phase::Opening | Phase::Idle)
+                    && cell.inventory.is_none()
+                    && cell.filled < self.size
+                    && !armed.contains(&cell.key(*index, "stop"))
+            })
+            .map(|(_, cell)| cell.filled)
+            .sum();
+        if self.flattened && !unprotected.is_zero() && unprotected == self.position.abs() {
+            effects.intents.push(notify(
+                "Grid ending",
+                "Closing the unprotected remainder after reconnecting.",
+            ));
+            effects.control = Some(Control::End(true));
+        } else {
+            self.protect(params, effects);
+            if !unprotected.is_zero() {
+                let message =
+                    "Unprotected partial entry after reconnecting. Check the remaining position.";
+                effects.intents.push(notify("Grid paused", message));
+                effects.control = Some(Control::Pause(message.into()));
+            }
+        }
+    }
+
+    fn is_stop(&self, key: &str) -> bool {
+        self.backstop.as_deref() == Some(key)
+            || self
+                .cells
+                .iter()
+                .enumerate()
+                .any(|(i, cell)| cell.key(i, "stop") == key)
+    }
+
+    fn protect(&mut self, params: &Params, effects: &mut Effects) {
+        if self.position.is_zero() || self.backstop.is_some() || self.backstop_disabled {
+            return;
+        }
+        self.backstop_attempt += 1;
+        let key = format!("backstop-{}", self.backstop_attempt);
+        self.backstop = Some(key.clone());
+        effects.intents.push(params.stop(key, Decimal::ZERO));
+    }
+
     fn request_leverage(&mut self, params: &Params) -> Intent {
         self.leverage_attempt += 1;
         Intent::SetLeverage(SetLeverage {
@@ -317,6 +470,28 @@ impl State {
             .get_mut(index)?
             .retry(index, key, params, self.size)
     }
+}
+
+fn repair(replaced: &mut bool, effects: &mut Effects) -> bool {
+    if *replaced {
+        let message = "The stop was canceled again. The grid will not replace it.";
+        effects.intents.push(notify("Grid paused", message));
+        effects.control = Some(Control::Pause(message.into()));
+        return false;
+    }
+    *replaced = true;
+    effects
+        .intents
+        .push(notify("Grid stop canceled", "Replacing the stop once."));
+    true
+}
+
+fn stop_grid(effects: &mut Effects) {
+    effects.intents.push(notify(
+        "Grid stop triggered",
+        "Ending the grid and closing the remaining position.",
+    ));
+    effects.control = Some(Control::End(true));
 }
 
 impl Strategy for Grid {
@@ -345,6 +520,7 @@ impl Strategy for Grid {
                 };
                 let plan = params.plan()?;
                 state.size = plan.size;
+                state.outside = mark < params.lower || mark > params.upper;
                 state.cells = plan
                     .lines
                     .windows(2)
@@ -355,6 +531,9 @@ impl Strategy for Grid {
                         filled: Decimal::ZERO,
                         net: Decimal::ZERO,
                         stop_canceled: false,
+                        stop_replaced: false,
+                        replacement_key: None,
+                        rebuilding: false,
                         opening_attempt: 1,
                         attempt: 1,
                         phase: Phase::Opening,
@@ -377,10 +556,35 @@ impl Strategy for Grid {
                 state.paused = true;
                 state.leverage_attempt = 0;
             }
+            EventPayload::IntentResult(result)
+                if state.backstop.as_deref() == Some(&result.key) =>
+            {
+                if let IntentOutcome::Rejected(rejection) = &result.outcome {
+                    if rejection.code == "never-arrived"
+                        && state.backstop_retries < MAX_ATTEMPTS - 1
+                    {
+                        state.backstop_retries += 1;
+                        state.backstop = None;
+                        state.protect(params, effects);
+                    } else {
+                        effects.control = Some(Control::Pause(format!(
+                            "Position stop failed: {}",
+                            rejection.code
+                        )));
+                    }
+                } else {
+                    state.backstop_retries = 0;
+                }
+            }
             EventPayload::IntentResult(result) if !state.paused => {
                 if let IntentOutcome::Rejected(rejection) = &result.outcome {
                     // A stop may already have been canceled on flattening. Only
                     // the stop update permits a new entry, even after this reply.
+                    if result.key.contains("-withdraw-")
+                        && matches!(rejection.code.as_str(), "order-not-open" | "missing-order")
+                    {
+                        return Ok(());
+                    }
                     if result.key.contains("-cancel-") && rejection.code == "order-not-open" {
                         return Ok(());
                     }
@@ -413,6 +617,16 @@ impl Strategy for Grid {
                 }
             }
             EventPayload::CandleClosed(candle) if !state.paused => {
+                let price = decimal(&candle.close)?;
+                let outside = price < params.lower || price > params.upper;
+                let before_stop = match params.direction {
+                    Direction::Long => price > params.stop_loss,
+                    Direction::Short => price < params.stop_loss,
+                };
+                if outside && !state.outside && before_stop {
+                    effects.intents.push(notify("Grid outside its range", "The grid keeps its orders and position. Trading continues when the price returns."));
+                }
+                state.outside = outside;
                 for (index, cell) in state.cells.iter_mut().enumerate() {
                     if cell.phase == Phase::Opening
                         && let Some(inventory) = &mut cell.inventory
@@ -420,7 +634,7 @@ impl Strategy for Grid {
                         && inventory.retries < MAX_TOP_UPS
                         && candle.close_time > inventory.placed_at
                     {
-                        inventory.limit = params.entry_limit(decimal(&candle.close)?);
+                        inventory.limit = params.entry_limit(price);
                         inventory.placed_at = candle.close_time;
                         inventory.ended = false;
                         inventory.retries += 1;
@@ -431,6 +645,13 @@ impl Strategy for Grid {
                         effects.intents.push(cell.open(index, params, state.size));
                     }
                 }
+            }
+            EventPayload::OrderUpdate(update)
+                if matches!(update.status, OrderStatus::Triggered)
+                    && state.is_stop(&update.order) =>
+            {
+                stop_grid(effects);
+                return Ok(());
             }
             EventPayload::OrderUpdate(update) if matches!(update.status, OrderStatus::Filled) => {
                 for (index, cell) in state.cells.iter_mut().enumerate() {
@@ -448,6 +669,24 @@ impl Strategy for Grid {
                 }
             }
             EventPayload::Fill(fill) => {
+                // A terminal report may retire the current key before its fill
+                // arrives. The engine has already checked ownership of the key.
+                if fill.order.starts_with("backstop-") || fill.order.contains("-stop-") {
+                    stop_grid(effects);
+                    return Ok(());
+                }
+                let amount = decimal(&fill.size)?;
+                state.position += if matches!(fill.side, Side::Buy) {
+                    amount
+                } else {
+                    -amount
+                };
+                if state.position.is_zero() {
+                    state.flattened = true;
+                    state.backstop_replaced = false;
+                    state.backstop_disabled = false;
+                }
+                state.protect(params, effects);
                 for (index, cell) in state.cells.iter_mut().enumerate() {
                     if let Some(profit) =
                         cell.fill(index, params, state.size, fill, &mut effects.intents)?
@@ -460,8 +699,59 @@ impl Strategy for Grid {
             EventPayload::OrderUpdate(update)
                 if matches!(update.status, OrderStatus::Canceled | OrderStatus::Rejected) =>
             {
+                if state.backstop.as_deref() == Some(&update.order) {
+                    state.backstop = None;
+                    if update.detail == "reduceOnlyCanceled" {
+                        if !state.position.is_zero() {
+                            state.protect(params, effects);
+                        }
+                    } else if update.detail == "canceled" && !state.position.is_zero() {
+                        state.backstop_disabled = !repair(&mut state.backstop_replaced, effects);
+                        state.protect(params, effects);
+                    } else {
+                        effects.control = Some(Control::Pause("Position stop was removed".into()));
+                    }
+                }
                 for (index, cell) in state.cells.iter_mut().enumerate() {
                     if cell.refused_inventory(index, &update.order, &update.detail) {
+                        continue;
+                    }
+                    if update.detail == "canceled"
+                        && update.order == cell.key(index, "stop")
+                        && !(state.paused && cell.phase == Phase::Opening)
+                        && matches!(cell.phase, Phase::Closing | Phase::Opening)
+                    {
+                        cell.stop_canceled = true;
+                        let replace = repair(&mut cell.stop_replaced, effects);
+                        if replace
+                            && (cell.phase == Phase::Closing
+                                || cell.inventory.is_some() && !cell.filled.is_zero())
+                        {
+                            cell.replace_stop(index, params, state.size, &mut effects.intents);
+                        } else if replace && !state.paused {
+                            cell.rebuilding = true;
+                            effects.intents.push(Intent::CancelOrder(CancelOrder {
+                                key: format!(
+                                    "{index}-{}-withdraw-{}",
+                                    cell.round, cell.opening_attempt
+                                ),
+                                order: cell.key(index, "open"),
+                            }));
+                        }
+                        continue;
+                    }
+                    if cell.rebuilding && update.order == cell.key(index, "open") {
+                        cell.rebuilding = false;
+                        if !cell.filled.is_zero() {
+                            cell.phase = Phase::Idle;
+                            effects.control = Some(Control::Pause(
+                                "Entry filled during stop replacement".into(),
+                            ));
+                        } else if !state.paused {
+                            cell.opening_attempt += 1;
+                            cell.stop_canceled = false;
+                            effects.intents.push(cell.open(index, params, state.size));
+                        }
                         continue;
                     }
                     if cell.canceled(index, &update.order, &update.detail) && !state.paused {
@@ -478,6 +768,9 @@ impl Strategy for Grid {
             if cell.phase == Phase::CancelingStop && cell.stop_canceled {
                 cell.round += 1;
                 cell.stop_canceled = false;
+                cell.stop_replaced = false;
+                cell.replacement_key = None;
+                cell.rebuilding = false;
                 cell.opening_attempt = 1;
                 cell.inventory = None;
                 cell.attempt = 1;

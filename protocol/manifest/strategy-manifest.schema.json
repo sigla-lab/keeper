@@ -115,6 +115,11 @@
       "type": "boolean",
       "default": true
     },
+    "recovery": {
+      "description": "The component exports sigla:recovery/recovery@0.1.0.",
+      "type": "boolean",
+      "default": false
+    },
     "wait_for_ioc_fills": {
       "description": "Deliver the filled update for an opening IOC after all its fills and any untraded remainder are accounted for.",
       "type": "boolean",

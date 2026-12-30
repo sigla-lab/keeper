@@ -386,6 +386,26 @@ impl SimulatedVenue {
     }
 
     /// The open sizes by client order id, as seen by the exchange.
+    /// Reconcile a restarted deployment against the simulated book and account.
+    pub fn reconcile(
+        &self,
+        engine: &mut crate::Engine,
+        id: &str,
+        now: Timestamp,
+    ) -> Result<Vec<crate::Step>, crate::Error> {
+        let positions = self
+            .markets
+            .keys()
+            .map(|name| (name.clone(), self.position(name)))
+            .collect();
+        let marks = self
+            .markets
+            .iter()
+            .filter_map(|(name, market)| market.mark.map(|mark| (name.clone(), mark)))
+            .collect();
+        engine.reconcile(id, now, &positions, &self.open_sizes(), &marks)
+    }
+
     pub(super) fn open_sizes(&self) -> BTreeMap<Cloid, Decimal> {
         self.book
             .iter()
@@ -482,6 +502,13 @@ impl SimulatedVenue {
             other.terms.market == name && other.terms.reduce_only && other.waiting_for.is_none()
         }) {
             self.cancel(index, "reduceOnlyCanceled", time);
+        }
+    }
+
+    /// Cancel an order directly at the exchange, as the account owner could.
+    pub fn cancel_external(&mut self, id: Cloid, now: Timestamp) {
+        if let Some(index) = self.find(id) {
+            self.cancel(index, "canceled", now);
         }
     }
 
@@ -899,7 +926,11 @@ impl SimulatedVenue {
         if order.size <= Decimal::ZERO || order.size.checked_mul(limit.price).is_none() {
             return Err(("lot-size", "Order has invalid size."));
         }
-        if order.size * limit.price < MIN_VALUE {
+        // A full reduce-only IOC can flatten a position worth less than $10.
+        let flattening = order.reduce_only
+            && limit.time_in_force == TimeInForce::Ioc
+            && order.size == self.reducible(order);
+        if order.size * limit.price < MIN_VALUE && !flattening {
             let code = if order.reduce_only {
                 "minTradeNtlRejected"
             } else {

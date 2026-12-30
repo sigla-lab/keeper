@@ -48,7 +48,8 @@ pub fn check(payload: &EventPayload) -> Result<(), String> {
             check_amount("gross profit", exit.gross_pnl)?;
             check_amount("forfeited margin", exit.forfeited_margin)
         }
-        EventPayload::Stop(_)
+        EventPayload::Reconciled { .. }
+        | EventPayload::Stop(_)
         | EventPayload::IntentResult(_)
         | EventPayload::TimerFired(_)
         | EventPayload::TimerMissed(_) => Ok(()),

@@ -77,7 +77,8 @@ impl Simulation {
     /// Goes on at `now`. The exchange reports everything that ever happened there
     /// once more, as it does after a restart.
     #[must_use]
-    pub fn new(engine: Engine, mut venue: SimulatedVenue, now: Timestamp) -> Self {
+    pub fn new(mut engine: Engine, mut venue: SimulatedVenue, now: Timestamp) -> Self {
+        engine.simulate();
         Self::fund(&engine, &mut venue);
         venue.reconnect();
         Self {
@@ -235,6 +236,20 @@ impl Simulation {
                 steps.extend(self.engine.answered(self.now, request.id, answer)?);
             }
             if !found {
+                let ids: Vec<_> = self
+                    .engine
+                    .deployments()
+                    .filter(|id| self.engine.recovering(id))
+                    .map(str::to_owned)
+                    .collect();
+                for id in ids {
+                    let recovered = self.venue.reconcile(&mut self.engine, &id, self.now)?;
+                    found |= !recovered.is_empty();
+                    steps.extend(recovered);
+                }
+                if found {
+                    continue;
+                }
                 let checks = self.engine.end_checks()?;
                 if checks.is_empty() {
                     return Ok(steps);

@@ -23,6 +23,7 @@ pub struct Snapshot {
     pub fills: Vec<Fill>,
     /// Of the markets that were asked for.
     pub leverages: BTreeMap<String, Leverage>,
+    pub marks: BTreeMap<String, Decimal>,
 }
 
 impl Snapshot {
@@ -41,6 +42,7 @@ impl Snapshot {
             fills: Vec::new(),
             state: exchange.state().await?,
             leverages,
+            marks: BTreeMap::new(),
         })
     }
 
@@ -51,6 +53,7 @@ impl Snapshot {
         markets: Vec<String>,
         known: Vec<(Cloid, Option<u64>)>,
         remainders: BTreeMap<u64, Timestamp>,
+        recovery_markets: Vec<String>,
     ) -> Result<Self, ReadError> {
         let mut snapshot = Self::take(exchange, markets).await?;
         if let Some(&since) = remainders.values().min() {
@@ -86,6 +89,10 @@ impl Snapshot {
                 update.cloid = Some(cloid);
                 snapshot.ended.push(update);
             }
+        }
+        for market in recovery_markets {
+            let mark = exchange.mark_price(&market).await?;
+            snapshot.marks.insert(market, mark);
         }
         Ok(snapshot)
     }

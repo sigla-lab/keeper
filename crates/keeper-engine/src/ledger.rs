@@ -193,6 +193,8 @@ impl Holding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketState {
     pub holding: Holding,
+    #[serde(default)]
+    pub(crate) class: Option<keeper_events::MarketClass>,
     /// The latest price seen: a mark price or the close of a candle.
     #[serde(with = "decimal::option")]
     pub price: Option<Decimal>,
@@ -212,6 +214,12 @@ pub struct MarketState {
 }
 
 impl MarketState {
+    /// The time of the mark or candle close currently used for this market.
+    #[must_use]
+    pub const fn price_at(&self) -> Timestamp {
+        self.price_at
+    }
+
     /// Whether the leverage is confirmed, or there is none.
     pub(crate) const fn is_leverage_known(&self) -> bool {
         self.max_leverage.is_none() || self.leverage.is_some() && self.pending_leverage.is_none()
@@ -297,6 +305,10 @@ impl Order {
     #[must_use]
     pub const fn is_placed(&self) -> bool {
         matches!(self.stage, Stage::Placed | Stage::Triggered)
+    }
+
+    pub(crate) fn armed(&self) -> bool {
+        self.stage == Stage::Placed && !self.waiting_for_parent() && self.protects()
     }
 
     pub(crate) fn protects(&self) -> bool {
@@ -395,8 +407,11 @@ pub struct Ledger {
     pub(crate) orders: BTreeMap<IntentKey, Order>,
     /// Applied to the book already, but still owed to the strategy. The order
     /// stays in the book until every fill or untraded remainder is accounted for.
+    #[serde(default, alias = "deferred_iocs")]
+    deferred_terminals: BTreeMap<IntentKey, OrderUpdate>,
+    /// A canceled child must follow the parent's delayed terminal report.
     #[serde(default)]
-    deferred_iocs: BTreeMap<IntentKey, OrderUpdate>,
+    deferred_children: BTreeMap<IntentKey, IntentKey>,
     /// Retained after settlement so late fills can still be routed.
     #[serde(default)]
     pub(crate) order_ids: BTreeMap<IntentKey, u64>,
@@ -449,7 +464,8 @@ impl Ledger {
             engagement: None,
             markets: BTreeMap::new(),
             orders: BTreeMap::new(),
-            deferred_iocs: BTreeMap::new(),
+            deferred_terminals: BTreeMap::new(),
+            deferred_children: BTreeMap::new(),
             order_ids: BTreeMap::new(),
             address_requests: 0,
             pending_address_requests: 0,
@@ -592,8 +608,19 @@ impl Ledger {
     }
 
     /// Follows the equity and tells whether it has just fallen to the limit.
-    pub(crate) fn check_drawdown(&mut self, allocated: Decimal, max_percent: Decimal) -> bool {
-        let equity = self.equity(allocated);
+    pub(crate) fn check_drawdown(
+        &mut self,
+        allocated: Decimal,
+        max_percent: Decimal,
+        execution: Option<&Fill>,
+    ) -> bool {
+        let mut equity = self.equity(allocated);
+        if let Some(fill) = execution
+            && let Some(market) = self.markets.get(&fill.market)
+            && fill.time >= market.price_at
+        {
+            equity += market.holding.unrealized(fill.price) - market.unrealized();
+        }
         self.peak = self.peak.max(equity);
         let reached = equity * Decimal::ONE_HUNDRED
             <= self.peak * (Decimal::ONE_HUNDRED - max_percent)
@@ -702,7 +729,8 @@ impl Ledger {
             }
             EventPayload::OrderUpdate(update) => {
                 if update.status.is_final() {
-                    self.deferred_iocs.remove(&update.order);
+                    self.deferred_terminals.remove(&update.order);
+                    self.deferred_children.remove(&update.order);
                 }
                 self.order_update(update);
             }
@@ -720,6 +748,13 @@ impl Ledger {
                         PauseReason::PositionMismatch,
                         format!("{} was liquidated. The position is now flat.", exit.market),
                     );
+                }
+            }
+            EventPayload::Reconciled { markets, .. } => {
+                for market in markets {
+                    if let Some(mark) = market.mark_price {
+                        self.set_price(&market.market, mark, event.time);
+                    }
                 }
             }
             EventPayload::Stop(_)
@@ -763,6 +798,7 @@ impl Ledger {
                 .entry(info.market.clone())
                 .or_insert(MarketState {
                     holding: Holding::default(),
+                    class: Some(info.class),
                     price: None,
                     price_at: 0,
                     size_decimals: Some(info.size_decimals),
@@ -771,6 +807,7 @@ impl Ledger {
                     leverage: None,
                     pending_leverage: None,
                 });
+            market.class = Some(info.class);
             market.max_leverage = info.max_leverage;
             market.size_decimals = Some(info.size_decimals);
             if let Some(price) = info.mark_price
@@ -792,8 +829,24 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn has_deferred_ioc(&self, key: &IntentKey) -> bool {
-        self.deferred_iocs.contains_key(key)
+    pub(crate) fn has_deferred_terminal(&self, key: &IntentKey) -> bool {
+        self.deferred_terminals.contains_key(key)
+    }
+
+    pub(crate) fn awaiting_entry_cancellation(&self, key: &IntentKey) -> bool {
+        if self
+            .orders
+            .get(key)
+            .and_then(|order| order.waiting_for.as_ref())
+            .is_some_and(|parent| self.deferred_terminals.contains_key(parent))
+        {
+            return true;
+        }
+        self.orders.get(key).is_some_and(|order| {
+            !order.is_over()
+                && !order.terms.reduce_only
+                && (self.order_ids.contains_key(key) || !order.missing.is_zero())
+        })
     }
 
     pub(crate) fn is_opening_ioc(&self, key: &IntentKey) -> bool {
@@ -804,16 +857,28 @@ impl Ledger {
 
     /// Keep the original report, including its exchange time and size. The
     /// stop must become active immediately, even when the fills come later.
-    pub(crate) fn defer_ioc(&mut self, update: &OrderUpdate) {
+    pub(crate) fn defer_terminal(&mut self, update: &OrderUpdate) {
+        if let Some(parent) = self
+            .orders
+            .get(&update.order)
+            .and_then(|order| order.waiting_for.as_ref())
+        {
+            self.deferred_children
+                .insert(update.order.clone(), parent.clone());
+        }
         self.order_update(update);
-        self.deferred_iocs
+        self.deferred_terminals
             .insert(update.order.clone(), update.clone());
     }
 
-    pub(crate) fn ready_ioc(&self) -> Option<&OrderUpdate> {
-        self.deferred_iocs
-            .values()
-            .find(|update| !self.orders.contains_key(&update.order))
+    pub(crate) fn ready_terminal(&self) -> Option<&OrderUpdate> {
+        self.deferred_terminals.values().find(|update| {
+            !self.orders.contains_key(&update.order)
+                && self
+                    .deferred_children
+                    .get(&update.order)
+                    .is_none_or(|parent| !self.deferred_terminals.contains_key(parent))
+        })
     }
 
     fn order_update(&mut self, update: &OrderUpdate) {

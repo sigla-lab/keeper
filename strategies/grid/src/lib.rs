@@ -2,8 +2,8 @@
 
 use keeper_strategy_sdk::strategy::{
     AttachedStop, CancelOrder, Control, Event, EventPayload, Fill, Intent, IntentOutcome,
-    LimitOrder, MarketClass, OrderKind, OrderStatus, PlaceOrder, SetLeverage, Side, Start,
-    StartCause, TimeInForce,
+    IntentResult, LimitOrder, MarketClass, OrderKind, OrderStatus, PlaceOrder, RejectedBy,
+    SetLeverage, Side, Start, StartCause, TimeInForce,
 };
 use keeper_strategy_sdk::{
     Decimal, Effects, Strategy, decimal, decimal_text, decimal_to_text, notify, strategy,
@@ -86,7 +86,7 @@ struct Cell {
     net: Decimal,
     phase: Phase,
     stop_canceled: bool,
-    opening_attempt: u8,
+    opening_attempt: u64,
     inventory: Option<Inventory>,
     attempt: u8,
 }
@@ -95,7 +95,11 @@ struct Cell {
 struct Inventory {
     #[serde(with = "decimal_text")]
     limit: Decimal,
-    stop_attempt: u8,
+    stop_attempt: u64,
+    // Even a refused proposal consumes its key. Keep the last issued key apart
+    // from the opening order whose fills still belong to this cell.
+    issued: u64,
+    pending: bool,
     retries: u8,
     ended: bool,
     #[serde(with = "decimal_text")]
@@ -104,6 +108,30 @@ struct Inventory {
 }
 
 impl Cell {
+    fn settle_proposal(&mut self, index: usize, result: &IntentResult) -> bool {
+        let Some(inventory) = &mut self.inventory else {
+            return false;
+        };
+        let proposal = inventory.issued;
+        if !inventory.pending || result.key != format!("{index}-{}-open-{proposal}", self.round) {
+            return false;
+        }
+        inventory.pending = false;
+        if matches!(&result.outcome, IntentOutcome::Rejected(rejection)
+            if matches!(rejection.by, RejectedBy::Engine) && rejection.code == "ioc-unconfirmed")
+        {
+            return true;
+        }
+        self.opening_attempt = proposal;
+        if self.filled.is_zero() {
+            inventory.stop_attempt = proposal;
+        }
+        inventory.ended = false;
+        inventory.unfilled = Decimal::ZERO;
+        inventory.retries += 1;
+        false
+    }
+
     fn refused_inventory(&mut self, index: usize, key: &str, code: &str) -> bool {
         if self.phase != Phase::Opening
             || key != self.key(index, "open")
@@ -148,7 +176,7 @@ impl Cell {
                 .inventory
                 .as_ref()
                 .map_or(self.opening_attempt, |i| i.stop_attempt),
-            _ => self.attempt,
+            _ => u64::from(self.attempt),
         };
         format!("{index}-{}-{leg}-{attempt}", self.round)
     }
@@ -156,13 +184,15 @@ impl Cell {
     fn retry(&mut self, index: usize, key: &str, params: &Params, size: Decimal) -> Option<Intent> {
         match self.phase {
             Phase::Opening
-                if key == self.key(index, "open") && self.opening_attempt < MAX_ATTEMPTS =>
+                if key == self.key(index, "open")
+                    && self.opening_attempt < u64::from(MAX_ATTEMPTS) =>
             {
                 self.opening_attempt += 1;
                 if let Some(inventory) = &mut self.inventory
                     && self.filled.is_zero()
                 {
                     inventory.stop_attempt = self.opening_attempt;
+                    inventory.issued = self.opening_attempt;
                 }
                 Some(self.open(index, params, size))
             }
@@ -273,8 +303,12 @@ impl Cell {
             Some(inventory) => (inventory.limit, TimeInForce::Ioc),
             None => (resting_price, TimeInForce::Gtc),
         };
+        let attempt = self
+            .inventory
+            .as_ref()
+            .map_or(self.opening_attempt, |i| i.issued);
         Intent::PlaceOrder(PlaceOrder {
-            key: self.key(index, "open"),
+            key: format!("{index}-{}-open-{attempt}", self.round),
             market: params.market.clone(),
             side: if params.direction == Direction::Long {
                 Side::Buy
@@ -288,7 +322,7 @@ impl Cell {
             }),
             reduce_only: false,
             attached_stop: self.filled.is_zero().then(|| AttachedStop {
-                key: self.key(index, "stop"),
+                key: format!("{index}-{}-stop-{attempt}", self.round),
                 trigger_price: decimal_to_text(params.stop_loss),
             }),
         })
@@ -368,6 +402,8 @@ impl Strategy for Grid {
                         .then(|| Inventory {
                             limit: params.entry_limit(mark),
                             stop_attempt: 1,
+                            issued: 1,
+                            pending: false,
                             retries: 0,
                             ended: false,
                             unfilled: Decimal::ZERO,
@@ -382,6 +418,14 @@ impl Strategy for Grid {
                 state.leverage_attempt = 0;
             }
             EventPayload::IntentResult(result) if !state.paused => {
+                if state
+                    .cells
+                    .iter_mut()
+                    .enumerate()
+                    .any(|(index, cell)| cell.settle_proposal(index, result))
+                {
+                    return Ok(());
+                }
                 if let IntentOutcome::Rejected(rejection) = &result.outcome {
                     // A stop may already have been canceled on flattening. Only
                     // the stop update permits a new entry, even after this reply.
@@ -424,17 +468,14 @@ impl Strategy for Grid {
                     if cell.phase == Phase::Opening
                         && let Some(inventory) = &mut cell.inventory
                         && inventory.ended
+                        && !inventory.pending
                         && candle.close_time > inventory.placed_at
                     {
                         inventory.limit = params.entry_limit(decimal(&candle.close)?);
-                        inventory.ended = false;
-                        inventory.unfilled = Decimal::ZERO;
                         inventory.placed_at = candle.close_time;
-                        inventory.retries += 1;
-                        cell.opening_attempt += 1;
-                        if cell.filled.is_zero() {
-                            inventory.stop_attempt = cell.opening_attempt;
-                        }
+                        // A new key even if the previous proposal never left Keeper.
+                        inventory.issued += 1;
+                        inventory.pending = true;
                         effects.intents.push(cell.open(index, params, state.size));
                     }
                 }

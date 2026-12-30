@@ -1052,7 +1052,7 @@ fn the_fifth_gap_order_either_completes_the_cell_or_pauses_with_a_notice() {
 
 #[test]
 fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
-    use keeper_events::{EventPayload, OrderStatus};
+    use keeper_events::{CandleInterval, EventPayload, IntentOutcome, OrderStatus, RejectedBy};
     for live in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("keeper.db");
@@ -1097,24 +1097,50 @@ fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
         let mut engine = Engine::open(Store::open(&db).unwrap()).unwrap();
         engine.load("grid", GRID.clone()).unwrap();
         let mut now = START;
-        for price in ["126", "127"] {
+        let mut unwanted = flat(now, "126");
+        unwanted.interval = CandleInterval::M5;
+        assert!(matches!(
+            engine.handle(
+                "grid",
+                unwanted.close_time,
+                EventPayload::CandleClosed(unwanted)
+            ),
+            Err(keeper_engine::Error::Unexpected(_))
+        ));
+        // Wait past the old eight-bit attempt counter, including a restart
+        // between the first refusal and the missing fill.
+        let mut refused = std::collections::BTreeSet::new();
+        for minute in 1..=if live { 260 } else { 1 } {
+            let price = if minute == 1 { "126" } else { "127" };
             let candle = flat(now, price);
             now = candle.close_time;
-            engine
+            let steps = engine
                 .handle("grid", now, EventPayload::CandleClosed(candle))
                 .unwrap();
+            assert!(steps.iter().any(|step| matches!(&step.event.payload,
+                EventPayload::CandleClosed(candle) if candle.close_time == now)));
+            let result = steps
+                .iter()
+                .find_map(|step| match &step.event.payload {
+                    EventPayload::IntentResult(result) => Some(result),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(matches!(&result.outcome, IntentOutcome::Rejected(rejection)
+                if rejection.by == RejectedBy::Engine && rejection.code == "ioc-unconfirmed"));
+            assert!(refused.insert(result.key.clone()));
             assert_eq!(
                 engine.ledger("grid").unwrap().markets()["ETH"].price,
                 Some(number(price))
             );
             assert!(engine.next_request(now).unwrap().is_none());
-            if price == "126" {
+            if minute == 1 {
+                drop(engine);
+                engine = Engine::open(Store::open(&db).unwrap()).unwrap();
+                engine.load("grid", GRID.clone()).unwrap();
                 engine
                     .handle("grid", now, EventPayload::Fill(last_fill.take().unwrap()))
                     .unwrap();
-                if !live {
-                    break;
-                }
             }
         }
         let keys = engine
@@ -1125,7 +1151,7 @@ fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
             .collect::<Vec<_>>();
         assert_eq!(keys.len(), usize::from(live));
         engine.confirm_remainders("grid", now, &keys).unwrap();
-        let repeated = flat(now - 60_000, "127");
+        let repeated = flat(now - 60_000, if live { "127" } else { "126" });
         engine
             .handle("grid", now, EventPayload::CandleClosed(repeated))
             .unwrap();
@@ -1139,6 +1165,7 @@ fn an_unconfirmed_ioc_cannot_be_topped_up_across_a_restart_or_a_late_fill() {
         let keeper_engine::Write::Place(gap) = request.write else {
             panic!("expected an order")
         };
+        assert!(!refused.contains(&gap.key));
         assert_eq!(gap.size, number("0.6"));
         assert!(gap.attached_stop.is_none());
         assert!(matches!(gap.kind, OrderKind::Limit(limit) if limit.price == number("128.64")));

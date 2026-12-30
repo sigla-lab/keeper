@@ -116,10 +116,12 @@ After five unsuccessful top-ups the grid pauses and reports the cell and
 missing size. A refusal such as insufficient margin pauses the grid at once.
 
 Only fills count toward the cell size. A terminal report may arrive first.
-Keeper continues to mark the account and handle fills and risk-reducing
-orders while opening IOC fills are uncertain. The strategy skips those
-closes, including repeats after a restart. If the fifth result is ambiguous,
-the first fresh close after reconciliation can confirm the gap and pause.
+Keeper delivers each close and rejects top-ups with `ioc-unconfirmed` while
+an opening IOC on this market still has fills to account for. The grid keeps
+the original order and stop keys for late reports. A refused proposal uses a
+key but leaves the five top-ups available. Only a newer close can propose
+another top-up, even after a restart. If the fifth result is ambiguous, the
+first fresh close after reconciliation can confirm the gap and pause.
 
 A full entry gets one reduce-only GTC exit at the opposite line. A full exit
 books the round and requests cancellation of the stop. The next entry waits

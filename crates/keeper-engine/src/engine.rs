@@ -567,19 +567,8 @@ impl Engine {
                 }
             }
             EventPayload::CandleClosed(candle) => {
-                self.refresh(id)?;
-                let account = self.account(id)?;
-                if account
-                    .ledger
-                    .blocks_close(&candle.market, candle.close_time)
-                {
-                    let mut ledger = account.ledger.clone();
-                    ledger.skip_close(candle);
-                    self.record_price(id, now, ledger)?;
-                    return self.work(id, now, |_, _| Ok(()));
-                }
                 // While it runs, the log has the price.
-                if account.deployment.status() == Status::Paused {
+                if self.account(id)?.deployment.status() == Status::Paused {
                     self.follow_price(id, now, &candle.market, candle.close, candle.close_time)?;
                 }
             }
@@ -1490,6 +1479,8 @@ impl Engine {
             let Some(outcome) = entry.outcome else { break };
             let account = self.account(id)?;
             let (tag, envelope) = (account.tag, account.envelope.clone());
+            let wait_for_fills = account.deployment.manifest().wait_for_ioc_fills
+                && matches!(entry.event.payload, EventPayload::CandleClosed(_));
             let mut ledger = account.ledger.clone();
             let mut step = Progress::default();
 
@@ -1546,8 +1537,14 @@ impl Engine {
                             step.attached.push((stop.key.clone(), child, cloid));
                             child
                         });
-                        let verdict =
-                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, child, intent);
+                        let verdict = if wait_for_fills {
+                            gate::check_candle(&ledger, intent)
+                        } else {
+                            Ok(())
+                        }
+                        .and_then(|()| {
+                            gate::judge(&envelope, kill_switch, &mut ledger, cloid, child, intent)
+                        });
                         let (state, write, rejection) = match verdict {
                             Ok(write) => (WriteState::Pending, Some(write), None),
                             Err(rejection) => (WriteState::Settled, None, Some(rejection)),

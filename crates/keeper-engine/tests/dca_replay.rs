@@ -24,6 +24,116 @@ fn strategy(limits: Limits) -> Arc<Strategy> {
     Arc::new(host.compile(&PACKAGE).expect("the strategy loads"))
 }
 
+#[test]
+fn dca_uses_the_latest_close_while_the_previous_fill_is_missing() {
+    use keeper_engine::{Answer, Engine, Envelope, Hash, Origin, StrategyVersion, Write};
+    use keeper_events::{
+        Candle, CandleInterval, Decimal, MarketClass, MarketInfo, OrderStatus, OrderUpdate,
+    };
+
+    let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+    let strategy = strategy(Limits::LIVE);
+    let params = PACKAGE
+        .manifest
+        .complete_params(
+            r#"{"market":"ETH","amount_per_purchase":"25","total_amount":"100","interval":120}"#,
+        )
+        .unwrap();
+    let envelope = Envelope {
+        strategy: StrategyVersion::of(&strategy),
+        markets: vec!["ETH".into()],
+        allocated_usdc: Decimal::from(100),
+        max_leverage: 1,
+        max_open_orders: 4,
+        max_drawdown_percent: Decimal::from(50),
+        params_hash: Hash::of(params.as_bytes()),
+    };
+    let market = MarketInfo {
+        market: "ETH".into(),
+        class: MarketClass::Perp,
+        size_decimals: 2,
+        max_leverage: Some(25),
+        mark_price: Some(Decimal::from(100)),
+    };
+    engine
+        .start(
+            Origin::Phone,
+            "dca",
+            START,
+            strategy,
+            envelope,
+            &params,
+            vec![market],
+            vec![],
+        )
+        .unwrap();
+    let leverage = engine.next_request(START).unwrap().unwrap();
+    engine
+        .answered(START, leverage.id, Answer::Accepted)
+        .unwrap();
+    let close = |time, price| {
+        EventPayload::CandleClosed(Candle {
+            market: "ETH".into(),
+            interval: CandleInterval::M1,
+            open_time: time - 59_999,
+            close_time: time,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: Decimal::ONE,
+            trades: 1,
+        })
+    };
+    let first = START + 60_000 - 1;
+    engine
+        .handle("dca", first, close(first, Decimal::from(100)))
+        .unwrap();
+    let purchase = engine.next_request(first).unwrap().unwrap();
+    let Write::Place(order) = purchase.write else {
+        panic!("expected a purchase")
+    };
+    engine
+        .answered(first, purchase.id, Answer::Accepted)
+        .unwrap();
+    engine
+        .handle(
+            "dca",
+            first,
+            EventPayload::OrderUpdate(OrderUpdate {
+                order: order.key,
+                market: "ETH".into(),
+                status: OrderStatus::Filled,
+                remaining_size: Decimal::ZERO,
+                detail: "filled".into(),
+                time: first,
+            }),
+        )
+        .unwrap();
+
+    let next = START + 120_000;
+    let EventPayload::CandleClosed(mut unwanted) = close(next - 1, Decimal::from(80)) else {
+        unreachable!()
+    };
+    unwanted.interval = CandleInterval::M5;
+    assert!(matches!(
+        engine.handle("dca", next - 1, EventPayload::CandleClosed(unwanted)),
+        Err(keeper_engine::Error::Unexpected(_))
+    ));
+    engine
+        .handle("dca", next - 1, close(next - 1, Decimal::from(90)))
+        .unwrap();
+    engine.poll(next).unwrap();
+    let purchase = engine.next_request(next).unwrap().unwrap();
+    let Write::Place(order) = purchase.write else {
+        panic!("expected a purchase")
+    };
+    let OrderKind::Limit(limit) = order.kind else {
+        panic!("expected a limit")
+    };
+    assert_eq!(limit.price, Decimal::new(9045, 2));
+}
+
 fn replay(strategy: Arc<Strategy>) -> (Vec<Step>, Deployment, Store) {
     let mut store = Store::in_memory().unwrap();
     let params = PACKAGE.manifest.complete_params(PARAMS).unwrap();

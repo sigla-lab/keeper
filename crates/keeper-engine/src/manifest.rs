@@ -64,6 +64,9 @@ pub struct Manifest {
     /// May the user accept a position change and resume?
     #[serde(default = "allow_recovery")]
     pub resume_after_position_change: bool,
+    /// Wait for the fills of earlier opening IOCs before trading a candle.
+    #[serde(default)]
+    pub wait_for_ioc_fills: bool,
 }
 
 const fn allow_recovery() -> bool {

@@ -198,9 +198,6 @@ pub struct MarketState {
     pub price: Option<Decimal>,
     /// When it had that price.
     price_at: Timestamp,
-    /// History can repeat a close that was unsafe to trade on.
-    #[serde(default)]
-    blocked_through: Option<Timestamp>,
     /// Absent in ledgers saved before the engine could close a position.
     pub(crate) size_decimals: Option<u32>,
     /// The position was taken over from Hyperliquid at this time, and has all
@@ -557,21 +554,6 @@ impl Ledger {
             .map(|(key, _)| key)
     }
 
-    /// A terminal IOC report can get here before its fills. Keep tracking prices
-    /// but skip closes that could cause a strategy to buy the shortfall twice.
-    pub(crate) fn blocks_close(&self, market: &str, time: Timestamp) -> bool {
-        self.markets
-            .get(market)
-            .and_then(|state| state.blocked_through)
-            .is_some_and(|blocked| time <= blocked)
-            || self.orders.values().any(|order| {
-                order.terms.market == market
-                    && !order.terms.reduce_only
-                    && !rests(&order.terms)
-                    && (order.awaiting_comparison || !order.missing.is_zero())
-            })
-    }
-
     /// The margin the deployment needs if everything fills that can. `None` if
     /// there is no telling.
     pub(crate) fn worst_margin(&self) -> Option<Decimal> {
@@ -738,18 +720,6 @@ impl Ledger {
         self.cursor = event.seq;
     }
 
-    pub(crate) fn skip_close(&mut self, candle: &keeper_events::Candle) {
-        if let Some(market) = self.markets.get_mut(&candle.market) {
-            market.blocked_through = Some(
-                market
-                    .blocked_through
-                    .unwrap_or_default()
-                    .max(candle.close_time),
-            );
-        }
-        self.set_price(&candle.market, candle.close, candle.close_time);
-    }
-
     /// Ignores what is older than the price it has: history may be told again.
     pub(crate) fn set_price(&mut self, market: &str, price: Decimal, time: Timestamp) {
         if let Some(market) = self.markets.get_mut(market)
@@ -785,7 +755,6 @@ impl Ledger {
                     holding: Holding::default(),
                     price: None,
                     price_at: 0,
-                    blocked_through: None,
                     size_decimals: Some(info.size_decimals),
                     position_as_of: 0,
                     max_leverage: None,

@@ -20,6 +20,7 @@ fn exact<'de, D: Deserializer<'de>>(de: D) -> Result<Decimal, D::Error> {
 const BUILDER: Decimal = Decimal::from_parts(1, 0, 0, false, 4);
 const MIN_NOTIONAL: Decimal = Decimal::from_parts(11, 0, 0, false, 0);
 const MAX_AMOUNT: Decimal = Decimal::from_parts(0xd4a5_1000, 0xe8, 0, false, 0);
+const STOP_OVERFLOW: &str = "The stop value is too large to calculate liquidation";
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -238,8 +239,13 @@ impl Params {
         let margin = notional / leverage;
         let collateral = margin - notional * maker;
         let liquidation_price = liquidation(&tiers, notional, max_position, collateral, sign);
-        let stop_value = self.stop_loss * max_position;
-        if !stop_is_safe(&tiers, leverage, notional, stop_value, maker, sign) {
+        let stop_value = self
+            .stop_loss
+            .checked_mul(max_position)
+            .ok_or(STOP_OVERFLOW)?;
+        if !stop_is_safe(&tiers, leverage, notional, stop_value, maker, sign)
+            .ok_or(STOP_OVERFLOW)?
+        {
             return Err("The stop must come before liquidation".into());
         }
         let loss = (notional - stop_value) * sign + notional * maker + stop_value * taker;
@@ -265,6 +271,7 @@ impl Params {
 
 /// Compare equity with maintenance at the stop itself. Scale both by a
 /// common denominator so even a repeating rate such as 1/6 preserves ties.
+/// Entry is bounded by the budget, but a short stop can be far above it.
 fn stop_is_safe(
     tiers: &[(Decimal, u32)],
     leverage: Decimal,
@@ -272,22 +279,25 @@ fn stop_is_safe(
     stop: Decimal,
     maker: Decimal,
     sign: Decimal,
-) -> bool {
+) -> Option<bool> {
     let scale = tiers
         .iter()
         .fold(Decimal::TWO * leverage, |scale, (_, limit)| {
             scale * Decimal::from(*limit)
         });
-    let equity = entry * (scale / leverage) - entry * maker * scale + sign * (stop - entry) * scale;
+    let collateral = entry * (scale / leverage) - entry * maker * scale;
+    let change = (sign * (stop - entry)).checked_mul(scale)?;
+    let equity = collateral.checked_add(change)?;
     let mut maintenance = Decimal::ZERO;
     for (i, &(lower, limit)) in tiers.iter().enumerate() {
         if stop <= lower {
             break;
         }
         let upper = tiers.get(i + 1).map_or(stop, |(next, _)| stop.min(*next));
-        maintenance += (upper - lower) * (scale / Decimal::from(2 * limit));
+        let amount = (upper - lower).checked_mul(scale / Decimal::from(2 * limit))?;
+        maintenance = maintenance.checked_add(amount)?;
     }
-    equity > maintenance
+    Some(equity > maintenance)
 }
 
 /// Solve for the notional at which isolated equity equals maintenance.

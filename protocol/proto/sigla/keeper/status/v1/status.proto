@@ -131,6 +131,12 @@ message DeploymentStatus {
   // When `state`, `pause_reasons` or `pause_id` last changed. Unix time in
   // milliseconds.
   int64 state_changed_at_ms = 8;
+  // The last valid view the strategy supplied, as JSON text. For display only.
+  optional string strategy_view = 9;
+  // Missing on older Keepers, where the default is true.
+  optional bool resume_after_position_change = 10;
+  // The strategy's explanation while STRATEGY_REQUESTED is among the causes.
+  optional string strategy_pause_reason = 11;
 }
 
 enum DeploymentState {
@@ -155,6 +161,8 @@ enum PauseReason {
   PAUSE_REASON_DRAWDOWN_LIMIT = 4;
   // The kill switch was engaged. Releasing it does not end the pause.
   PAUSE_REASON_KILL_SWITCH = 5;
+  // The strategy asked to pause the deployment.
+  PAUSE_REASON_STRATEGY_REQUESTED = 6;
 }
 
 // --- Ledger ---

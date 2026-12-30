@@ -373,7 +373,9 @@ impl<X: Exchange> Live<X> {
             return Err(NotReady::ClockIsWrong(self.clock.ahead()).into());
         }
         let exchange = self.exchange.clone();
-        let readings = self.meanwhile(Readings::read(&*exchange)).await??;
+        let readings = self
+            .meanwhile(Readings::read(&*exchange, &new.envelope.markets))
+            .await??;
         self.check_approval(&readings.approval)??;
         let markets = readings.facts.check(&new)?;
         self.approved_fee = readings.approved_fee.or(self.approved_fee);
@@ -506,13 +508,17 @@ impl<X: Exchange> Live<X> {
         if let Some(verdict) = self.engine.examine(now, &wish.command)? {
             return Ok(Some(verdict));
         }
-        let is_quiet = match &wish.command.what {
+        let (is_quiet, markets) = match &wish.command.what {
             Loosening::ReleaseKillSwitch => {
                 return self.loosen(now, &wish.command, Circumstances::default());
             }
-            Loosening::Start { .. } => true,
+            Loosening::Start { envelope, .. } => (true, &envelope.markets),
             // While something is on its way, the positions may differ by it.
-            Loosening::Resume { deployment, .. } => self.is_quiet_about(deployment)?,
+            Loosening::Resume {
+                deployment,
+                envelope,
+                ..
+            } => (self.is_quiet_about(deployment)?, &envelope.markets),
         };
         if !is_quiet || !self.comparison.is_done_once {
             // Whatever was read is too old by then.
@@ -534,8 +540,9 @@ impl<X: Exchange> Live<X> {
         if !wish.is_reading {
             (wish.is_reading, wish.fills) = (true, fills);
             let (exchange, number) = (self.exchange.clone(), wish.number);
+            let markets = markets.clone();
             let read = async move {
-                let readings = Readings::read(&*exchange).await;
+                let readings = Readings::read(&*exchange, &markets).await;
                 Done::Readings(number, Box::new(readings))
             };
             self.work.push(read.boxed_local());

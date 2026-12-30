@@ -72,6 +72,9 @@ fn describe(out: &mut String, deployment: &DeploymentStatus) -> fmt::Result {
         envelope.markets.join(", "),
         moment(deployment.state_changed_at_ms)
     )?;
+    if let Some(reason) = &deployment.strategy_pause_reason {
+        writeln!(out, "  Strategy: {reason:?}")?;
+    }
     for reason in deployment.pause_reasons() {
         let reason = match reason {
             PauseReason::Requested => "someone asked for it",
@@ -79,6 +82,7 @@ fn describe(out: &mut String, deployment: &DeploymentStatus) -> fmt::Result {
             PauseReason::StrategyFailed => "the strategy failed",
             PauseReason::DrawdownLimit => "it lost as much as it may",
             PauseReason::KillSwitch => "the kill switch was engaged",
+            PauseReason::StrategyRequested => "the strategy asked for a pause",
             PauseReason::Unspecified => "unknown",
         };
         writeln!(out, "  paused because: {reason}")?;

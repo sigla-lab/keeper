@@ -475,6 +475,11 @@ impl Exchange for Fake {
         self.read(|venue| venue.agents.clone())
     }
 
+    async fn mark_price(&self, market: &str) -> Result<Decimal, ReadError> {
+        assert_eq!(market, "BTC");
+        self.read(|venue| venue.price)
+    }
+
     async fn markets(&self) -> Result<Vec<Market>, ReadError> {
         self.read(|_| {
             vec![Market {

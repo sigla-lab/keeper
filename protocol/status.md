@@ -68,6 +68,16 @@ How many deltas Keeper keeps is its own choice, since a snapshot always works.
 | `LedgerSummary` | Positions, orders, writes, fills and money, from Keeper's records |
 | `StrategyPackage` | What can be started: publisher, id, version, hashes, and the manifest with the parameter schema |
 
+A deployment carries the strategy's latest valid JSON view as text, exactly as
+returned. It is for display only. Treat the view and the strategy's pause reason
+as untrusted text. A device that does not understand the view can still show the
+ledger. See [the strategy interface](wit/README.md) for the limits.
+
+When `PAUSE_REASON_STRATEGY_REQUESTED` is present, `strategy_pause_reason` explains
+the request. The ordinary rules for resuming still apply. If the deployment is
+paused for `POSITION_MISMATCH` and `resume_after_position_change` is false, do
+not offer to resume it. A missing declaration means true for older packages.
+
 - **Hyperliquid is right about positions and orders, not Keeper.** The summary says what
   Keeper believes. If the two differ, the deployment is paused with `POSITION_MISMATCH`.
 - Nothing depends on the current price, so there is no equity and no unrealized profit. A

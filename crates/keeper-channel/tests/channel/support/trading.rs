@@ -34,6 +34,7 @@ pub fn markets() -> Vec<MarketInfo> {
         class: MarketClass::Perp,
         size_decimals: 5,
         max_leverage: Some(40),
+        mark_price: Some(Decimal::from(50_000)),
     }]
 }
 
@@ -52,14 +53,57 @@ impl Trading {
     }
 
     pub fn on(store: Store) -> Self {
+        Self::with_strategy(store, DCA.clone(), PARAMS)
+    }
+
+    pub fn with_script(script: &str) -> Self {
+        let manifest = serde_json::json!({
+            "manifest_version": 1,
+            "id": "puppet",
+            "version": "0.1.0",
+            "publisher": "test",
+            "title": "Puppet",
+            "description": "Follows a script.",
+            "interface": "sigla:strategy@0.2.0",
+            "resume_after_position_change": false,
+            "markets": [{
+                "market": { "param": "market" },
+                "channels": [{ "type": "candle", "interval": "1m" }]
+            }],
+            "intents": ["place-order"],
+            "params": [
+                { "name": "market", "type": "market", "title": "Market" },
+                {
+                    "name": "script",
+                    "type": "choice",
+                    "title": "Script",
+                    "options": [{ "value": script, "title": "The only one" }]
+                }
+            ],
+            "backtest": { "fidelity": "none" },
+            "builder_fee": { "tier": "standard" }
+        });
+        let params = serde_json::json!({ "market": "BTC", "script": script }).to_string();
+        let bytes = component(Source::Example {
+            package: "keeper-strategy-sdk",
+            name: "puppet",
+        })
+        .unwrap();
+        let package = Package::new(&manifest.to_string(), bytes).unwrap();
+        let host = StrategyHost::new(Limits::LIVE).unwrap();
+        let strategy = Arc::new(host.compile(&package).unwrap());
+        Self::with_strategy(Store::in_memory().unwrap(), strategy, &params)
+    }
+
+    fn with_strategy(store: Store, strategy: Arc<Strategy>, params: &str) -> Self {
         let envelope = Envelope {
-            strategy: StrategyVersion::of(&DCA),
+            strategy: StrategyVersion::of(&strategy),
             markets: vec!["BTC".into()],
             allocated_usdc: "100.50".parse().unwrap(),
             max_leverage: 1,
             max_open_orders: 1,
             max_drawdown_percent: Decimal::from(30),
-            params_hash: Hash::of(PARAMS.as_bytes()),
+            params_hash: Hash::of(params.as_bytes()),
         };
         let mut trading = Self::idle(store);
         trading
@@ -69,9 +113,9 @@ impl Trading {
                 Origin::Phone,
                 ID,
                 START,
-                DCA.clone(),
+                strategy,
                 envelope,
-                PARAMS,
+                params,
                 markets(),
                 vec![],
             )

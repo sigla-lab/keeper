@@ -1,0 +1,144 @@
+# Perpetual grid
+
+The component runs a new long grid on a main Hyperliquid perpetual with the
+start mark inside the range. The preview also supports shorts. The manifest
+subscribes to one-minute candles and selects the reduced builder fee. Build
+with `cargo run -p keeper-strategy-build -- grid`.
+
+## Inputs and checks
+
+[vectors.json](vectors.json) is version 1 of the preview examples. Each case
+has a complete `input` for the manifest and either an `output` or the human
+readable `error` returned by the strategy. The examples use illustrative
+market data. The Rust entry point `keeper_strategy_grid::estimate` takes the
+same complete JSON text. Run `cargo test -p keeper-strategy-grid` to check
+every field, or `cargo test -p keeper-engine --test grid` to run the component
+against the replay exchange.
+
+The user supplies `market`, `direction` (`long` or `short`), `lower`, `upper`,
+`grids` (2–100), `investment` (USDC), `leverage`, `stop_loss` and
+`entry_slippage` (0.01–5 percent, default 0.5). Prices and investment are
+positive. The upper price must exceed the lower. The stop must be strictly
+below the lower price for a long or strictly above the upper price for a short.
+Both bounds and the stop must already be valid ticks.
+
+The other inputs are facts to verify at deployment.
+
+- `market_size_decimals` is the size precision and `market_max_leverage` the
+  first tier's leverage limit. Keeper checks both against the start event.
+- `maker_rate` and `taker_rate` are the user's Hyperliquid rates as fractions
+  before the builder fee. A rebate is negative. Add 0.0001 to each for this
+  package.
+- `tier_2_notional` and `tier_3_notional` are inclusive lower bounds in
+  USDC. Each has a corresponding `tier_N_max_leverage`. Use zero for both
+  fields of an absent tier. Thresholds must increase and limits must
+  decrease. The manifest has slots for up to three tiers.
+
+The caller verifies the fee and tier snapshot, rejects unsupported tables,
+checks available funds, account orders and positions, and derives the
+deployment envelope. The strategy receives no account balances or fee table
+from the host. An incompatible market, absent mark or unsupported start ends
+the deployment with a notification before any write.
+
+## Preview
+
+Prices, sizes, rates, amounts and percentages are decimal strings. Counts and
+leverage are integers. The arrays follow increasing price, including for
+shorts. Set `N = grids`, `A = investment`, `L = leverage`, `S = stop_loss` and
+`s = 1` for longs or `−1` for shorts. All fees below include the builder fee.
+
+1. For each `i` from 0 through N, compute `lower + (upper − lower) × i / N`
+   independently. Floor to the nearest valid perp tick. Non-integral prices
+   have at most five significant digits and at most `6 − market_size_decimals`
+   decimal places. Whole prices are always valid. Adjacent `lines` must differ.
+2. Use `W = upper × (1 + entry_slippage / 100)` for a long or `W = upper`
+   for a short. A buy may pay the worst entry limit and a sell may reserve at
+   the mark. Floor `A × L / (N × W)` to the lot size to get `size` (q).
+   `max_position` (Q) is `N × q`. `reserved_margin` is `Q × W / L`.
+   The full reserve must fit the investment and its notional must permit L.
+   Reject an investment that cannot fund a lot per cell. Require
+   `q × lower ≥ 11` USDC and, for a long, `q × S ≥ 11` too.
+3. Each cell opens at E and closes at C. For a long these are the lower
+   and upper lines, respectively. For a short the order is reversed.
+   `net_per_grid` is `q × (s × (C − E) − E × maker − C × maker)` for each
+   cell. Every result must be positive. The three arrays prefixed with
+   `entry_taker`, `exit_taker` and `both_taker` substitute the taker rate on
+   the indicated legs at the same reference prices. Use the taker rate on an
+   initial IOC or a crossing limit, and the actual execution price when known.
+4. The full position on the opening lines has notional `V = q × sum(E)`.
+   Its `margin` is `V / L`. This differs from the conservative reserve.
+   The isolated collateral estimate is `B = margin − V × maker`.
+   For each tier set `r = 1 / (2 × tier maximum leverage)`. The first
+   deduction d is zero. For each subsequent tier add its threshold times
+   the increase in r. Solve `x = (V − s × (B + d)) / (Q × (1 − s × r))`
+   for the tier containing `Q × x`. `liquidation_price` is x, or null if
+   there is no positive price. Require `s × (S − x) > 0` before rounding.
+5. `stop_loss_usdc` is `s × (V − Q × S) + V × maker + Q × S × taker`.
+   It estimates a full position closing at the stop price. A market stop
+   can slip. `max_drawdown_percent` is `min(100, 100 × stop_loss_usdc / A + 5)`.
+   A rise followed by a fall can fill every cell, even if only one was
+   active at deployment. Use this full loss for the envelope. The envelope
+   also takes the chosen market, investment, leverage and
+   `max_open_orders = 2 × N + 2`.
+
+For the four outputs involving division (`margin`, `reserved_margin`,
+`liquidation_price` and `max_drawdown_percent`), round to 12 decimal places
+with ties to even. Remove trailing zeros. Keep the other outputs exact.
+The preview assumes a full position at the grid lines. Actual collateral
+changes with fills, fees, funding and partial exits. A later order still
+has to pass the engine's gate and the exchange's margin check.
+
+## Replay and view
+
+At the start, a mark on an interior line belongs to the cell above it. The
+upper endpoint belongs to the last cell. After leverage is confirmed the
+strategy submits a GTC buy with an attached stop at each lower line at or
+below the mark. Higher cells stay idle. A complete buy gets a GTC reduce-only
+sell of the same size at the upper line. A complete sell books the round and
+requests cancellation of the stop. The next buy waits for the stop's canceled
+status, including automatic cancellation when the position goes flat.
+
+The key is `cell-round-leg-attempt`. Cell indices start at zero, rounds and
+attempts at one. Legs are `open`, `stop`, `close` and `cancel`. The stop shares
+its parent's attempt. A request proved never to have reached the venue may
+use a new attempt, up to three attempts per write. A lost answer is looked
+up by the engine. The strategy counts only fills, since the final order
+status can arrive before the last fill.
+
+A device can use this example after a first round at 100 → 110 with a
+second cell waiting to sell.
+
+```json
+{
+  "grid_profit": "9.9475",
+  "completed_rounds": 1,
+  "cells": [
+    {"state": "opening", "round": 2},
+    {"state": "closing", "round": 1},
+    {"state": "idle", "round": 1},
+    {"state": "idle", "round": 1}
+  ]
+}
+```
+
+- `grid_profit` is the sum in USDC of completed sells minus completed buys
+  and their signed fill fees. A fill fee already includes the builder fee.
+  Funding and the value of open positions belong to account P&L.
+- `completed_rounds` counts fully sold cells across all rounds.
+- `cells` runs from lowest to highest. `round` identifies the current cycle.
+  `idle` means no entry scheduled, `opening` means waiting for the full buy,
+  `closing` means waiting for the full sell, and `canceling_stop` means the
+  sell is complete but its stop has yet to be confirmed canceled.
+
+This replay covers in-range long starts. Initial inventory, short execution,
+out-of-range starts, position-level protection, stop settlement and resuming
+a paused grid require further work. **A partially filled resting entry does
+not arm its attached stop.** This package is for replay only.
+
+Hyperliquid references
+[Tick and lot size](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) ·
+[Margin tiers](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margin-tiers) ·
+[Liquidations](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations) ·
+[Fees](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees) ·
+[Builder codes](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/builder-codes) ·
+[Stops](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/take-profit-and-stop-loss-orders-tp-sl).

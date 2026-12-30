@@ -76,6 +76,8 @@ pub struct Venue {
     /// Nothing can be read.
     pub is_offline: bool,
     pub silent: bool,
+    pub oid_only: bool,
+    pub reply_delay: Duration,
     pub is_fee_unreadable: bool,
     /// The agent is not approved any more.
     pub is_agent_gone: bool,
@@ -118,6 +120,8 @@ impl Fake {
             listener: None,
             is_offline: false,
             silent: false,
+            oid_only: false,
+            reply_delay: Duration::ZERO,
             is_fee_unreadable: false,
             is_agent_gone: false,
         })))
@@ -175,9 +179,16 @@ impl Venue {
         }
     }
 
-    fn report(&mut self, event: Event) {
+    pub fn report(&mut self, mut event: Event) {
         if self.silent {
             return;
+        }
+        if self.oid_only {
+            match &mut event {
+                Event::Fill(fill) => fill.cloid = None,
+                Event::OrderUpdate(update) => update.cloid = None,
+                _ => {}
+            }
         }
         self.history.push((self.now(), event.clone()));
         self.tell(event);
@@ -294,10 +305,14 @@ impl Venue {
             price <= self.price
         };
         let is_ioc = matches!(order.order_type, OrderType::Limit { tif: Tif::Ioc });
-        let (status, detail) = match (matches, is_ioc) {
-            (true, _) => (OrderStatus::Filled, "filled"),
-            (false, true) => (OrderStatus::Rejected, "iocCancelRejected"),
-            (false, false) => (OrderStatus::Open, "open"),
+        let (status, detail) = if !order.reduce_only && size * price < Decimal::TEN {
+            (OrderStatus::Rejected, "minTradeNtlRejected")
+        } else {
+            match (matches, is_ioc) {
+                (true, _) => (OrderStatus::Filled, "filled"),
+                (false, true) => (OrderStatus::Rejected, "iocCancelRejected"),
+                (false, false) => (OrderStatus::Open, "open"),
+            }
         };
         let oid = 1_000 + self.orders.len() as u64;
         let time = self.now();
@@ -350,6 +365,10 @@ impl Venue {
                 } else {
                     Status::Resting { oid }
                 }
+            }
+            OrderStatus::Rejected if detail == "minTradeNtlRejected" => {
+                self.report(Event::OrderUpdate(update));
+                Status::Error("Order must have minimum value of $10. asset=0".into())
             }
             _ => Status::Error(
                 "Order could not immediately match against any resting orders. asset=0".into(),
@@ -421,7 +440,12 @@ impl Exchange for Fake {
         sleep(Duration::from_millis(200)).await;
         let unknown = Err(SendError::Unknown("timed out".into()));
         match fault {
-            None => self.0.borrow_mut().carry_out(action, nonce, expires_after),
+            None => {
+                let result = self.0.borrow_mut().carry_out(action, nonce, expires_after);
+                let delay = self.0.borrow().reply_delay;
+                sleep(delay).await;
+                result
+            }
             Some(Fault::Lost) => unknown,
             Some(Fault::AnswerLost) => {
                 let _ = self.0.borrow_mut().carry_out(action, nonce, expires_after);

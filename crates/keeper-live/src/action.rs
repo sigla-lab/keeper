@@ -70,8 +70,8 @@ pub fn action(
         },
         // Hyperliquid replaces the order. The new one has the same client order id,
         // the end of the old one is reported under that id as well, and looking the
-        // id up finds the old one. Telling them apart takes the order ids, which
-        // the ledger does not have yet.
+        // id up finds the old one. The ledger associates one venue id with each
+        // key, so it cannot represent the replacement.
         Write::Modify { .. } => return Err("changing an order is not supported yet".into()),
     })
 }

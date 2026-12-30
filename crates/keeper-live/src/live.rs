@@ -212,6 +212,9 @@ pub struct Live<X: Exchange> {
     /// Reports about orders of which it could not be told whose they are, because
     /// the store did not work.
     unsorted: VecDeque<Event>,
+    /// A fill can beat the reply that names its venue id. Hold it until
+    /// the reply, another update or the next comparison binds that id.
+    unbound: BTreeMap<u64, Vec<Event>>,
     /// What the engine was not told yet.
     events: VecDeque<News>,
     answers: VecDeque<(Cloid, Answer)>,
@@ -308,6 +311,7 @@ impl<X: Exchange> Live<X> {
             is_feed_doubtful: false,
             last_candles: BTreeMap::new(),
             unsorted: VecDeque::new(),
+            unbound: BTreeMap::new(),
             events: VecDeque::new(),
             answers: VecDeque::new(),
             prices: BTreeMap::new(),
@@ -748,11 +752,19 @@ impl<X: Exchange> Live<X> {
                     return;
                 }
                 let order = fill.cloid;
-                let Ok(owner) = self.owner(order, fill.order_id, &fill.market) else {
+                let Ok(owner) = self.owner(order, fill.order_id, &fill.market, fill.time) else {
                     self.unsorted.push_back(Event::Fill(fill));
                     return;
                 };
-                let Some((id, key)) = owner else { return };
+                let Some((id, key)) = owner else {
+                    if order.is_none() {
+                        self.unbound
+                            .entry(fill.order_id)
+                            .or_default()
+                            .push(Event::Fill(fill));
+                    }
+                    return;
+                };
                 let line = format!(
                     "fill {} of order {} ({key}): {:?} {} {} at {}, fee {} {}",
                     fill.trade_id,
@@ -784,11 +796,21 @@ impl<X: Exchange> Live<X> {
                 });
             }
             Event::OrderUpdate(update) => {
-                let Ok(owner) = self.owner(update.cloid, update.order_id, &update.market) else {
+                let Ok(owner) =
+                    self.owner(update.cloid, update.order_id, &update.market, update.time)
+                else {
                     self.unsorted.push_back(Event::OrderUpdate(update));
                     return;
                 };
-                let Some((id, key)) = owner else { return };
+                let Some((id, key)) = owner else {
+                    if update.cloid.is_none() {
+                        self.unbound
+                            .entry(update.order_id)
+                            .or_default()
+                            .push(Event::OrderUpdate(update));
+                    }
+                    return;
+                };
                 let line = format!("order {} ({key}) is {}", update.order_id, update.detail);
                 // A name that is new to this version. The comparison finds out what
                 // it means for the position.
@@ -872,19 +894,29 @@ impl<X: Exchange> Live<X> {
         order: Option<Cloid>,
         oid: u64,
         market: &str,
+        time: Timestamp,
     ) -> Result<Option<(String, IntentKey)>, Error> {
         let owner = match order {
-            Some(cloid) => self
-                .engine
-                .bind_order((self.wall)(), cloid, oid)
-                .and_then(|()| self.engine.owner(cloid)),
-            None => Ok(self.engine.owner_by_id(oid)),
+            Some(cloid) => self.engine.owner(cloid)?,
+            None => self.engine.owner_by_id(oid),
         };
-        let owner = owner.inspect_err(|error| {
-            self.trouble(&format!("cannot tell whose order it is: {error}"));
-        })?;
-        if let Some(owner) = owner {
-            return Ok(Some(owner));
+        if let Some((id, key)) = owner {
+            // Another installation can have used this client id earlier.
+            if self.engine.ledger(&id).is_some_and(|ledger| {
+                time.saturating_add(crate::MAX_SKEW_MS) < ledger.deployed_at()
+            }) {
+                return Ok(None);
+            }
+            if let Some(cloid) = order {
+                match self.bind(cloid, oid) {
+                    Err(error @ Error::Unexpected(_)) => {
+                        self.trouble(&error.to_string());
+                        return Ok(None);
+                    }
+                    result => result?,
+                }
+            }
+            return Ok(Some((id, key)));
         }
         // One that is paused for that already does not have to be compared again.
         let is_in_use = self.engine.deployments().any(|id| {
@@ -896,6 +928,32 @@ impl<X: Exchange> Live<X> {
             self.compare_now();
         }
         Ok(None)
+    }
+
+    fn bind(&mut self, cloid: Cloid, oid: u64) -> Result<(), Error> {
+        let now = (self.wall)();
+        if let Err(error) = self.engine.bind_order(now, cloid, oid) {
+            if matches!(error, Error::Unexpected(_))
+                && let Some((id, _)) = self.engine.owner(cloid)?
+            {
+                let _ = self.engine.pause(
+                    &id,
+                    now,
+                    PauseReason::PositionMismatch,
+                    &error.to_string(),
+                )?;
+            }
+            return Err(error);
+        }
+        if self.unbound.contains_key(&oid)
+            && self.engine.owner_by_id(oid).is_some()
+            && let Some(events) = self.unbound.remove(&oid)
+        {
+            for event in events {
+                self.hear(event);
+            }
+        }
+        Ok(())
     }
 
     fn finish(&mut self, done: Done) {
@@ -915,7 +973,7 @@ impl<X: Exchange> Live<X> {
                         .zip(statuses)
                     {
                         if let Status::Resting { oid } | Status::Filled { oid, .. } = status
-                            && let Err(error) = self.engine.bind_order((self.wall)(), cloid, *oid)
+                            && let Err(error) = self.bind(cloid, *oid)
                         {
                             self.trouble(&error.to_string());
                             self.compare_now();
@@ -1345,7 +1403,8 @@ impl<X: Exchange> Live<X> {
 
     /// While everything is quiet, there is nothing to make up for.
     fn note_progress(&mut self, now: Timestamp) {
-        let is_all_told = self.events.is_empty() && self.unsorted.is_empty();
+        let is_all_told =
+            self.events.is_empty() && self.unsorted.is_empty() && self.unbound.is_empty();
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
             self.next_progress = Instant::now() + NOTE_PROGRESS_EVERY;
             let until = now.saturating_sub(LATE_REPORTS_MS);
@@ -1418,7 +1477,7 @@ impl<X: Exchange> Live<X> {
         let now = (self.wall)();
         for open in orders {
             if let Some(cloid) = open.cloid {
-                self.engine.bind_order(now, cloid, open.order_id)?;
+                self.bind(cloid, open.order_id)?;
             }
             self.engine
                 .observe_open(now, open.order_id, open.remaining_size)?;
@@ -1460,6 +1519,15 @@ impl<X: Exchange> Live<X> {
             for update in &snapshot.ended {
                 self.hear_ended(update.clone());
             }
+            self.comparison.next = Instant::now() + RETRY;
+            return;
+        }
+        // Once all submissions have been accounted for, unmatched reports
+        // belong to other traders. Their positions and orders are compared below.
+        if self.searches.is_empty() && self.in_flight == 0 {
+            self.unbound.clear();
+        }
+        if !self.events.is_empty() {
             self.comparison.next = Instant::now() + RETRY;
             return;
         }

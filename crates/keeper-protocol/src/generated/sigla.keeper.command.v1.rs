@@ -301,8 +301,8 @@ pub struct EarlierResult {
     #[prost(enumeration = "CommandRejectionReason", tag = "2")]
     pub reason: i32,
     /// For an accepted end or close, the latest result of that attempt.
-    #[prost(message, optional, tag = "3")]
-    pub end: ::core::option::Option<EndReceipt>,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub end: ::core::option::Option<::prost::alloc::boxed::Box<EndReceipt>>,
 }
 /// An accepted request can be waiting on the venue. A settled receipt is
 /// immutable, even if a later attempt succeeds or a stop later fills.

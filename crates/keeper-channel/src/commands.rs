@@ -47,18 +47,21 @@ async fn answer(request: &[u8], desk: &Desk, peer: &Peer) -> Answer {
     };
     match (desk.obey)(instruction).await {
         Some(Verdict::End { receipt, repeated }) => {
-            let end = Some(crate::status::end_receipt(&receipt));
+            let end = crate::status::end_receipt(&receipt);
             if repeated {
                 Answer::Rejected(CommandRejected {
                     earlier_result: Some(EarlierResult {
                         accepted: true,
-                        end,
+                        end: Some(Box::new(end)),
                         ..Default::default()
                     }),
                     ..rejected(Reason::DuplicateCommandId)
                 })
             } else {
-                Answer::Accepted(CommandAccepted { durable: true, end })
+                Answer::Accepted(CommandAccepted {
+                    durable: true,
+                    end: Some(end),
+                })
             }
         }
         Some(Verdict::Accepted(durability)) => Answer::Accepted(CommandAccepted {

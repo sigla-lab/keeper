@@ -178,7 +178,8 @@ async fn a_browser_can_end_and_recover_the_settled_receipt() {
     assert!(receipt.remaining.as_ref().unwrap().orders.is_empty());
     let repeated = rejection(send(&session, end).await);
     assert_eq!(repeated.reason(), Reason::DuplicateCommandId);
-    assert_eq!(repeated.earlier_result.unwrap().end, Some(receipt));
+    let earlier = repeated.earlier_result.unwrap();
+    assert_eq!(earlier.end.as_deref(), Some(&receipt));
 }
 
 #[tokio::test(flavor = "multi_thread")]

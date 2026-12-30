@@ -12,7 +12,7 @@ use keeper_engine::{
 };
 use keeper_protocol::PROTOCOL_VERSION;
 use keeper_protocol::sigla::keeper::command::v1::{
-    CommandRejectionReason, CommandRequest, EngageKillSwitch, PauseDeployment,
+    CommandRejectionReason, CommandRequest, EndDeployment, EngageKillSwitch, PauseDeployment,
     command_request::Command as Requested, command_response::Result as Answer,
 };
 
@@ -48,6 +48,23 @@ pub struct Pause {
 pub struct KillSwitch {
     #[command(flatten)]
     data: Data,
+}
+
+/// Ends a deployment, keeping its positions and stop losses. Requests cancellation
+/// of all its other orders. Use status to see what remains once they settle.
+#[derive(clap::Args)]
+pub struct End {
+    #[command(flatten)]
+    data: Data,
+    /// The id of the deployment, as `keeperd status` shows it.
+    #[arg(value_parser = deployment_id)]
+    deployment: String,
+}
+
+impl End {
+    pub fn run(&self) -> Result<()> {
+        give(&self.data, &Tightening::End(self.deployment.clone()))
+    }
 }
 
 impl Pause {
@@ -113,17 +130,25 @@ async fn ask(data: &Data, command: &Command) -> Result<Result<()>, LocalError> {
         Tightening::EngageKillSwitch => {
             Requested::EngageKillSwitch(EngageKillSwitch { command_id })
         }
-        Tightening::Pause(id) => {
+        Tightening::Pause(id) | Tightening::End(id) => {
             let status = local::read_status(&socket).await?;
             let mut known = status.deployments.iter();
             let Some(deployment) = known.find(|known| hex::encode(&known.deployment_id) == *id)
             else {
                 return Ok(Err(unknown(id)));
             };
-            Requested::PauseDeployment(PauseDeployment {
-                command_id,
-                deployment_id: deployment.deployment_id.clone(),
-            })
+            let deployment_id = deployment.deployment_id.clone();
+            if matches!(command.what, Tightening::End(_)) {
+                Requested::EndDeployment(EndDeployment {
+                    command_id,
+                    deployment_id,
+                })
+            } else {
+                Requested::PauseDeployment(PauseDeployment {
+                    command_id,
+                    deployment_id,
+                })
+            }
         }
     };
     let request = CommandRequest {
@@ -176,8 +201,16 @@ fn carry_out(data: &Data, command: &Command) -> Result<()> {
         Verdict::Accepted(Durability::InMemoryOnly) => {
             Err("it could not be stored, so nothing has changed".into())
         }
+        Verdict::Refused(Refusal::UnknownDeployment)
+            if matches!(command.what, Tightening::End(_)) =>
+        {
+            let Tightening::End(id) = &command.what else {
+                unreachable!()
+            };
+            Err(unknown(id))
+        }
         Verdict::Refused(refusal) | Verdict::Repeated(Err(refusal)) => Err(refusal.into()),
-        Verdict::Accepted(Durability::Stored) | Verdict::Repeated(Ok(())) => {
+        Verdict::Accepted(Durability::Stored) | Verdict::Repeated(Ok(())) | Verdict::End { .. } => {
             tell(&command.what, Durability::Stored)
         }
     }
@@ -190,6 +223,11 @@ fn unknown(id: &str) -> Box<dyn Error> {
 fn tell(what: &Tightening, durability: Durability) -> Result<()> {
     match what {
         Tightening::Pause(id) => println!("The deployment {id} is paused."),
+        Tightening::End(id) => {
+            println!("End requested for {id}. Positions and stop losses stay.");
+            println!("Use `keeperd status` to see which orders remain after cancellation.");
+            return Ok(());
+        }
         Tightening::EngageKillSwitch => {
             println!("The kill switch is engaged, and every deployment is paused.");
         }

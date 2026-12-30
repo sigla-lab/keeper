@@ -4,7 +4,7 @@ use keeper_engine::{Hash, Obstacle};
 use keeper_events::Decimal;
 use keeper_protocol::context;
 use keeper_protocol::sigla::keeper::command::v1::{
-    ReleaseKillSwitch, ResumeDeployment, StartDeployment,
+    CloseDeployment, ReleaseKillSwitch, ResumeDeployment, StartDeployment,
 };
 use keeper_protocol::sigla::keeper::status::v1::PauseReason;
 use p256::ecdsa::Signature;
@@ -76,6 +76,20 @@ impl Stage {
         }
     }
 
+    fn close(&self, id: u8) -> CloseDeployment {
+        let deployment = self.status().deployments.remove(0);
+        CloseDeployment {
+            protocol_version: PROTOCOL_VERSION,
+            command_id: vec![id; 16],
+            keeper_identity_public_key: self.keeper_key(),
+            issued_at_ms: self.now(),
+            expires_at_ms: self.now() + 5 * MINUTE,
+            engagement_id: self.engagement(),
+            deployment_id: deployment.deployment_id,
+            envelope: deployment.envelope,
+        }
+    }
+
     fn release(&self, id: u8) -> ReleaseKillSwitch {
         ReleaseKillSwitch {
             protocol_version: PROTOCOL_VERSION,
@@ -100,10 +114,54 @@ fn resume(command: &ResumeDeployment) -> CommandRequest {
     request(Requested::ResumeDeployment(signed))
 }
 
+fn close(command: &CloseDeployment) -> CommandRequest {
+    let signed = Phone::sign(PHONE, context::CLOSE_DEPLOYMENT, command.encode_to_vec());
+    request(Requested::CloseDeployment(signed))
+}
+
 fn release(command: &ReleaseKillSwitch) -> CommandRequest {
     let payload = command.encode_to_vec();
     let signed = Phone::sign(PHONE, context::RELEASE_KILL_SWITCH, payload);
     request(Requested::ReleaseKillSwitch(signed))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_needs_the_phone_and_its_own_signature() {
+    let stage = Stage::new().await;
+    let (phone, browser) = (stage.connect(PHONE).await, stage.connect(BROWSER).await);
+    let command = stage.close(1);
+    let good = close(&command);
+    let Some(Requested::CloseDeployment(signed)) = &good.command else {
+        unreachable!()
+    };
+    let mut bad = signed.clone();
+    bad.signature[0] ^= 1;
+    for forged in [
+        SignedCommand {
+            signature: vec![],
+            ..signed.clone()
+        },
+        bad,
+        Phone::sign(PHONE, context::RESUME_DEPLOYMENT, signed.payload.clone()),
+        Phone::sign(8, context::CLOSE_DEPLOYMENT, signed.payload.clone()),
+    ] {
+        let refused = reason(&phone, request(Requested::CloseDeployment(forged))).await;
+        assert_eq!(refused, Reason::InvalidSignature);
+    }
+    assert_eq!(
+        reason(&browser, good.clone()).await,
+        Reason::InvalidSignature
+    );
+    let path = stage.files.path().join("keeper.sock");
+    let socket = Socket::bind(&path).unwrap();
+    tokio::spawn(socket.serve(stage.keeper.desk.clone()));
+    let local = local::give_command(&path, &good).await.unwrap();
+    assert_eq!(rejection(local).reason(), Reason::InvalidSignature);
+    assert_eq!(
+        stage.status().deployments[0].state(),
+        DeploymentState::Running
+    );
+    assert_durable(&send(&phone, good.encode_to_vec()).await);
 }
 
 /// Changes the signature of a start.

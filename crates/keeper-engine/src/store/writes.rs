@@ -215,6 +215,31 @@ impl Store {
             .collect()
     }
 
+    /// The phone must still be pinned at the instant the close takes effect.
+    pub(crate) fn request_end(
+        &mut self,
+        id: &str,
+        time: Timestamp,
+        ledger: &Ledger,
+        command: CommandId,
+        mandate: Option<Mandate>,
+    ) -> Result<Result<(), Refusal>> {
+        let ledger = to_json(ledger)?;
+        self.commit(time, true, |transaction| {
+            if let Some(phone) = mandate
+                && !phone.is_by_a_phone(transaction)?
+            {
+                return Ok(Err(Refusal::PhoneNotPinned));
+            }
+            transaction.execute(
+                "UPDATE ledgers SET ledger = ?2 WHERE deployment = ?1",
+                params![id, ledger],
+            )?;
+            accept(transaction, &command)?;
+            Ok(Ok(()))
+        })
+    }
+
     /// Stores a new version of a ledger. All of it, or nothing.
     pub(crate) fn advance(
         &mut self,
@@ -223,6 +248,7 @@ impl Store {
         ledger: &Ledger,
         step: &Progress,
     ) -> Result<()> {
+        let ending = ledger.ending.is_some();
         let ledger = to_json(ledger)?;
         self.commit(time, step.sync, |transaction| {
             transaction
@@ -243,7 +269,7 @@ impl Store {
                         write.state.as_str(),
                         write.rejection.as_ref().map(to_json).transpose()?,
                         // Nobody waits for the outcome of the engine's own.
-                        write.key.is_none(),
+                        write.key.is_none() || ending,
                     ])?;
             }
             if let Some(write) = &step.moved {

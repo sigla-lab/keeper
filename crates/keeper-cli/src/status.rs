@@ -72,6 +72,27 @@ fn describe(out: &mut String, deployment: &DeploymentStatus) -> fmt::Result {
         envelope.markets.join(", "),
         moment(deployment.state_changed_at_ms)
     )?;
+    if let Some(end) = &deployment.end {
+        if !end.error.is_empty() {
+            writeln!(out, "  close failed: {}", end.error)?;
+        }
+        if let Some(remaining) = &end.remaining {
+            writeln!(out, "  orders at settlement: {}", remaining.orders.len())?;
+            for order in &remaining.orders {
+                writeln!(
+                    out,
+                    "    {} {} {} {} stop at {}",
+                    hex::encode(&order.cloid),
+                    if order.buy { "buy" } else { "sell" },
+                    order.size,
+                    order.market,
+                    order.trigger_price
+                )?;
+            }
+        } else {
+            writeln!(out, "  ending, waiting for Hyperliquid")?;
+        }
+    }
     if let Some(reason) = &deployment.strategy_pause_reason {
         writeln!(out, "  Strategy: {reason:?}")?;
     }

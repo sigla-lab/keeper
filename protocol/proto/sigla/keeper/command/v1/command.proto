@@ -123,8 +123,22 @@ message ReleaseKillSwitch {
   bytes engagement_id = 6;
 }
 
+// "Stop this deployment and close its positions." Signed under
+// `sigla-keeper/v1/close-deployment`. The envelope is repeated exactly as on
+// resume, so that the phone can show which markets the command covers.
+message CloseDeployment {
+  uint32 protocol_version = 1;
+  bytes command_id = 2;
+  bytes keeper_identity_public_key = 3;
+  int64 issued_at_ms = 4;
+  int64 expires_at_ms = 5;
+  bytes engagement_id = 6;
+  bytes deployment_id = 7;
+  DeploymentEnvelope envelope = 8;
+}
+
 message SignedCommand {
-  // Serialized StartDeployment, ResumeDeployment or ReleaseKillSwitch.
+  // Serialized StartDeployment, ResumeDeployment, ReleaseKillSwitch or CloseDeployment.
   bytes payload = 1;
   // ECDSA P-256 with the command key, under the context of the payload's type.
   // r || s, 64 bytes.
@@ -154,6 +168,13 @@ message EngageKillSwitch {
   bytes command_id = 1;
 }
 
+// End for good, keeping the positions and their stop losses. Unlike a pause
+// this requires a known deployment and cancels reduce-only limits too.
+message EndDeployment {
+  bytes command_id = 1;
+  bytes deployment_id = 2;
+}
+
 // --- Request and response ---
 
 // Device to Keeper, the only message on a stream opened with the metadata
@@ -171,6 +192,9 @@ message CommandRequest {
     SignedCommand release_kill_switch = 4;
     PauseDeployment pause_deployment = 5;
     EngageKillSwitch engage_kill_switch = 6;
+    EndDeployment end_deployment = 7;
+    // Payload CloseDeployment.
+    SignedCommand close_deployment = 8;
   }
 }
 
@@ -190,6 +214,7 @@ message CommandAccepted {
   // command. False only for one that tightens, when Keeper could not write to its
   // disk: it is in force, and the device should send the same bytes again.
   bool durable = 1;
+  EndReceipt end = 2;
 }
 
 // The command changed nothing.
@@ -210,6 +235,38 @@ message EarlierResult {
   bool accepted = 1;
   // Set when it was not accepted.
   CommandRejectionReason reason = 2;
+  // For an accepted end or close, the latest result of that attempt.
+  EndReceipt end = 3;
+}
+
+// An accepted request can be waiting on the venue. A settled receipt is
+// immutable, even if a later attempt succeeds or a stop later fills.
+message EndReceipt {
+  // Empty if the strategy asked for this.
+  bytes command_id = 1;
+  bool close_position = 2;
+  // Absent while waiting. Present even if no orders remain.
+  RemainingOrders remaining = 3;
+  // Empty on success. Otherwise a stable code, such as "position-remains".
+  string error = 4;
+}
+
+message RemainingOrders {
+  repeated RemainingOrder orders = 1;
+}
+
+message RemainingOrder {
+  bytes cloid = 1;
+  string market = 2;
+  bool buy = 3;
+  // Decimal string. Zero for a position-level trigger.
+  string size = 4;
+  bool reduce_only = 5;
+  // Decimal strings. A market trigger has no limit price.
+  string trigger_price = 6;
+  string limit_price = 7;
+  bool stop_loss = 8;
+  bool position_level = 9;
 }
 
 enum CommandRejectionReason {

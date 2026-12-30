@@ -1071,6 +1071,49 @@ impl Machine {
 }
 
 #[test]
+fn a_phone_can_close_while_the_kill_switch_is_engaged() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 100).await;
+        assert!(program.engine().ledger("test").unwrap().fills > 0);
+        assert_eq!(tell(&mut program, &remote, engage(2)).await, STORED);
+        let close = machine.approved(
+            3,
+            &program,
+            Loosening::Close {
+                deployment: "test".into(),
+                envelope: dca().envelope,
+            },
+        );
+        let verdict = tell(&mut program, &remote, close.clone()).await;
+        assert!(matches!(
+            verdict,
+            Some(Verdict::End {
+                repeated: false,
+                ..
+            })
+        ));
+        machine.run(&mut program, 90).await;
+        assert!(program.engine().is_kill_switch_engaged());
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Ended
+        );
+        machine
+            .venue
+            .by_hand(|venue| assert_eq!(venue.position, Decimal::ZERO));
+        let repeated = tell(&mut program, &remote, close).await;
+        assert!(matches!(
+            repeated,
+            Some(Verdict::End { repeated: true, .. })
+        ));
+    });
+}
+
+#[test]
 fn a_phone_starts_a_deployment_that_trades() {
     on_a_made_up_clock(async {
         let machine = Machine::new(&DCA);

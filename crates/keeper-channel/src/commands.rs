@@ -46,8 +46,24 @@ async fn answer(request: &[u8], desk: &Desk, peer: &Peer) -> Answer {
         Err(rejected) => return Answer::Rejected(rejected),
     };
     match (desk.obey)(instruction).await {
+        Some(Verdict::End { receipt, repeated }) => {
+            let end = Some(crate::status::end_receipt(&receipt));
+            if repeated {
+                Answer::Rejected(CommandRejected {
+                    earlier_result: Some(EarlierResult {
+                        accepted: true,
+                        end,
+                        ..Default::default()
+                    }),
+                    ..rejected(Reason::DuplicateCommandId)
+                })
+            } else {
+                Answer::Accepted(CommandAccepted { durable: true, end })
+            }
+        }
         Some(Verdict::Accepted(durability)) => Answer::Accepted(CommandAccepted {
             durable: durability == Durability::Stored,
+            end: None,
         }),
         Some(Verdict::Refused(refusal)) => Answer::Rejected(rejected(reason(refusal))),
         Some(Verdict::NotReady(code)) => Answer::Rejected(CommandRejected {
@@ -57,6 +73,7 @@ async fn answer(request: &[u8], desk: &Desk, peer: &Peer) -> Answer {
         Some(Verdict::Repeated(earlier)) => Answer::Rejected(CommandRejected {
             earlier_result: Some(EarlierResult {
                 accepted: earlier.is_ok(),
+                end: None,
                 reason: earlier.map_or_else(reason, |()| Reason::Unspecified).into(),
             }),
             ..rejected(Reason::DuplicateCommandId)
@@ -89,6 +106,17 @@ fn instruction(
         }
         Requested::ReleaseKillSwitch(signed) => {
             return approve::release(&signed, phone.as_ref(), &keeper).map(Into::into);
+        }
+        Requested::CloseDeployment(signed) => {
+            return approve::close(&signed, phone.as_ref(), &keeper).map(Into::into);
+        }
+        Requested::EndDeployment(end) => {
+            id(&end.command_id)
+                .zip(id(&end.deployment_id))
+                .map(|(id, deployment)| Command {
+                    id,
+                    what: Tightening::End(hex::encode(deployment)),
+                })
         }
         Requested::PauseDeployment(pause) => id(&pause.command_id)
             .zip(id(&pause.deployment_id))

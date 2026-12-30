@@ -27,6 +27,9 @@
 //! not happen.
 
 mod approved;
+mod ending;
+pub(crate) use ending::Ending;
+pub use ending::{EndCheck, EndReceipt, RemainingOrder};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -94,6 +97,8 @@ impl From<Origin> for By<'_> {
 pub enum Tightening {
     /// The id of the deployment. If there is none yet, there never will be.
     Pause(String),
+    /// End the deployment, keeping its positions.
+    End(String),
     EngageKillSwitch,
 }
 
@@ -126,8 +131,10 @@ impl From<Approved> for Instruction {
 }
 
 /// What became of an [`Instruction`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
+    /// The latest receipt for a new or repeated request to end.
+    End { receipt: EndReceipt, repeated: bool },
     /// It is in force.
     Accepted(Durability),
     /// It changed nothing.
@@ -665,6 +672,17 @@ impl Engine {
                 let kill_switch = self.is_stopped();
                 let account = self.account(&id)?;
                 let mut ledger = account.ledger.clone();
+                if let Some(end) = &ledger.ending
+                    && record
+                        .key
+                        .as_ref()
+                        .is_some_and(|key| !end.own.contains(key))
+                {
+                    let rejection = gate::refuse(code::PAUSED, "the deployment is ending");
+                    self.settle(&id, now, record, Some(rejection))?;
+                    self.absorb(&id, now)?;
+                    continue 'again;
+                }
                 ledger.update_write(&mut write);
                 let is_time_right =
                     is_clock_trusted && account.deployment.last_time() <= now + MAX_CLOCK_LEAD_MS;
@@ -830,13 +848,26 @@ impl Engine {
         let id = &command.id;
         // If that cannot be read, stopping twice does less harm than not at all.
         if let Ok(Some(earlier)) = self.store.command(id) {
-            return Ok(Verdict::Repeated(earlier));
+            return Ok(match earlier {
+                Ok(()) => self.verdict(id, true),
+                Err(refusal) => Verdict::Repeated(Err(refusal)),
+            });
         }
         let deployment = match &command.what {
             Tightening::EngageKillSwitch => {
                 return Ok(Verdict::Accepted(self.engage(now, Some(id))));
             }
             Tightening::Pause(deployment) => deployment,
+            Tightening::End(deployment) => {
+                return match self.request_end(deployment, now, *id, None) {
+                    Ok(()) => Ok(self.verdict(id, false)),
+                    Err(Error::NotAllowed(refusal)) => {
+                        self.store.refuse_command(now, id, refusal)?;
+                        Ok(Verdict::Refused(refusal))
+                    }
+                    Err(error) => Err(error),
+                };
+            }
         };
         if !self.accounts.contains_key(deployment) {
             if matches!(self.store.ledger(deployment), Ok(Some(_))) {
@@ -868,7 +899,7 @@ impl Engine {
         match &command.what {
             // It gets into no log.
             Tightening::EngageKillSwitch => wall,
-            Tightening::Pause(id) => self
+            Tightening::Pause(id) | Tightening::End(id) => self
                 .deployment(id)
                 .map_or(wall, |deployment| deployment.last_time()),
         }
@@ -967,7 +998,7 @@ impl Engine {
         self.absorb(id, now)?;
         let kill_switch = self.is_stopped();
         let account = self.account(id)?;
-        if account.deployment.status() == Status::Ended {
+        if account.deployment.status() == Status::Ended || account.ledger.ending.is_some() {
             return Err(Refusal::WrongState.into());
         }
         Standing::of(&account.ledger, kill_switch).may_resume()?;
@@ -1259,6 +1290,9 @@ impl Engine {
                 continue;
             }
             self.withdraw_orders(id, now)?;
+            if self.account(id)?.ledger.ending.is_some() {
+                return self.advance_end(id, now);
+            }
 
             let settled = self.store.unreported(id)?;
             if settled.is_empty() {
@@ -1319,9 +1353,14 @@ impl Engine {
                 Outcome::Skipped => {}
                 Outcome::Evaluated(intents) | Outcome::Controlled { intents, .. } => {
                     if let Some(control) = outcome.control() {
-                        ledger.control(control, entry.event.time);
+                        if ledger.ending.is_none() {
+                            ledger.control(control, entry.event.time);
+                        }
                     }
                     for intent in intents {
+                        if ledger.ending.is_some() {
+                            break;
+                        }
                         let Some(key) = intent.key() else { continue };
                         let used = |record: &WriteRecord| record.key.as_ref() == Some(key);
                         if step.added.iter().any(used)
@@ -1350,6 +1389,11 @@ impl Engine {
             }
             if let EventPayload::IntentResult(result) = &entry.event.payload {
                 step.reported = Some(result.key.clone());
+            }
+            if matches!(entry.event.payload, EventPayload::Stop(StopCause::Ended)) {
+                ledger.ended_at = Some(entry.event.time);
+                ledger.pause = None;
+                step.sync = true;
             }
             self.advance(id, now, ledger, &step)?;
             self.account(id)?.done.push(Step {

@@ -13,8 +13,8 @@ use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use keeper_engine::{
-    Answer, Approved, Circumstances, Command, Durability, Engine, Error, Instruction, Ledger,
-    Loosening, Obstacle, OpenWrites, Origin, Outcome, PauseReason, Request, Step, StopId,
+    Answer, Approved, Circumstances, Command, Durability, EndCheck, Engine, Error, Instruction,
+    Ledger, Loosening, Obstacle, OpenWrites, Origin, Outcome, PauseReason, Request, Step, StopId,
     Tightening, Verdict, Write, clock as machine,
 };
 use keeper_events::{
@@ -165,6 +165,8 @@ struct Comparison {
     /// Not before this time, whatever happens.
     earliest: Instant,
     suspicions: BTreeMap<String, Suspicion>,
+    /// The attempts already waiting for a fresh read when it began.
+    endings: Vec<EndCheck>,
 }
 
 /// A deployment that may differ from what Hyperliquid has.
@@ -322,6 +324,7 @@ impl<X: Exchange> Live<X> {
                 next: now,
                 earliest: now,
                 suspicions: BTreeMap::new(),
+                endings: Vec::new(),
             },
             approved_fee: None,
             is_reading_fee: false,
@@ -509,7 +512,7 @@ impl<X: Exchange> Live<X> {
             return Ok(Some(verdict));
         }
         let (is_quiet, markets) = match &wish.command.what {
-            Loosening::ReleaseKillSwitch => {
+            Loosening::ReleaseKillSwitch | Loosening::Close { .. } => {
                 return self.loosen(now, &wish.command, Circumstances::default());
             }
             Loosening::Start { envelope, .. } => (true, &envelope.markets),
@@ -566,7 +569,9 @@ impl<X: Exchange> Live<X> {
         self.approved_fee = readings.approved_fee.or(self.approved_fee);
         let facts = &readings.facts;
         let found = match &command.what {
-            Loosening::ReleaseKillSwitch => return Ok(Circumstances::default()),
+            Loosening::ReleaseKillSwitch | Loosening::Close { .. } => {
+                return Ok(Circumstances::default());
+            }
             Loosening::Start { envelope, .. } => {
                 if let Err(reason) = facts.check_all_unused(&envelope.markets) {
                     self.log(&format!("{}: {reason}", describe_wish(command)));
@@ -643,9 +648,17 @@ impl<X: Exchange> Live<X> {
             self.engine.set_heard_until(now, now)?;
         }
         let (verdict, steps) = self.engine.loosen(now, command, circumstances)?;
-        if matches!(verdict, Verdict::Accepted(_)) {
+        if matches!(
+            verdict,
+            Verdict::Accepted(_)
+                | Verdict::End {
+                    repeated: false,
+                    ..
+                }
+        ) {
             match &command.what {
                 Loosening::ReleaseKillSwitch => {}
+                Loosening::Close { .. } => self.note_stops(),
                 Loosening::Start { deployment, .. } => {
                     self.report_steps(deployment, &steps);
                     // It is started, so what goes wrong here is tried again.
@@ -1331,13 +1344,20 @@ impl<X: Exchange> Live<X> {
             && self.events.is_empty()
             && self.unsorted.is_empty()
             && self.answers.is_empty();
-        if self.comparison.is_running
-            || Instant::now() < self.comparison.next
-            || !self.is_live
-            || !is_quiet
-        {
+        if self.comparison.is_running || !self.is_live || !is_quiet {
             return;
         }
+        let endings = match self.engine.end_checks() {
+            Ok(endings) => endings,
+            Err(error) => return self.trouble(&error.to_string()),
+        };
+        if !endings.is_empty() {
+            self.compare_now();
+        }
+        if Instant::now() < self.comparison.next {
+            return;
+        }
+        self.comparison.endings = endings;
         self.comparison.is_running = true;
         let mut markets: Vec<_> = self
             .engine
@@ -1365,6 +1385,14 @@ impl<X: Exchange> Live<X> {
             let Some(ledger) = self.engine.ledger(&id) else {
                 continue;
             };
+            if self
+                .engine
+                .deployment(&id)
+                .is_some_and(|deployment| deployment.status() == keeper_engine::Status::Ended)
+            {
+                self.comparison.suspicions.remove(&id);
+                continue;
+            }
             let found = differences(ledger, snapshot).join("; ");
             if found.is_empty() || is_known_to_differ(ledger) {
                 self.comparison.suspicions.remove(&id);
@@ -1392,6 +1420,7 @@ impl<X: Exchange> Live<X> {
                 self.trouble(&format!("cannot pause: {error}"));
             }
         }
+        self.confirm_endings(now, snapshot);
         if self.comparison.suspicions.is_empty() {
             self.comparison.next = Instant::now() + RECONCILE_EVERY;
             self.comparison.earliest = Instant::now() + RECONCILE_AT_MOST_EVERY;
@@ -1402,6 +1431,36 @@ impl<X: Exchange> Live<X> {
         } else {
             self.comparison.next = Instant::now() + RETRY;
             self.comparison.earliest = self.comparison.next;
+        }
+    }
+
+    fn confirm_endings(&mut self, now: Timestamp, snapshot: &Snapshot) {
+        if self.comparison.endings.is_empty() || !self.is_live {
+            return;
+        }
+        let positions = snapshot
+            .state
+            .positions
+            .iter()
+            .map(|position| (position.market.clone(), position.size))
+            .collect();
+        let orders = snapshot
+            .orders
+            .iter()
+            .filter_map(|order| Some((order.cloid?, order.remaining_size)))
+            .collect();
+        for check in std::mem::take(&mut self.comparison.endings) {
+            let id = &check.deployment;
+            if self.engine.ledger(id).is_some_and(|ledger| {
+                ledger
+                    .last_fill_at
+                    .is_some_and(|time| time > snapshot.state.time)
+            }) {
+                continue;
+            }
+            if let Err(error) = self.engine.confirm_end(now, &check, &positions, &orders) {
+                self.trouble(&error.to_string());
+            }
         }
     }
 
@@ -1485,6 +1544,7 @@ fn carry_out(
     let what = match &command.what {
         Tightening::EngageKillSwitch => "the kill switch".to_owned(),
         Tightening::Pause(id) => format!("a pause of {id}"),
+        Tightening::End(id) => format!("an end of {id}"),
     };
     let now = known.unwrap_or_else(|| engine.time_for(command, wall));
     let verdict = engine.obey(now, command);
@@ -1500,6 +1560,7 @@ fn carry_out(
 fn describe_wish(command: &Approved) -> String {
     match &command.what {
         Loosening::ReleaseKillSwitch => "the release of the kill switch".into(),
+        Loosening::Close { deployment, .. } => format!("closing {deployment}"),
         Loosening::Start { deployment, .. } => format!("the start of {deployment}"),
         Loosening::Resume { deployment, .. } => format!("the resumption of {deployment}"),
     }
@@ -1513,7 +1574,12 @@ fn describe_verdict(what: &str, verdict: &Verdict) -> String {
         }
         Verdict::Refused(refusal) => format!("{what} was refused: {refusal}"),
         Verdict::NotReady(code) => format!("{what} was refused: not ready [{code}]"),
-        Verdict::Repeated(_) => format!("{what} was asked for again; nothing was done"),
+        Verdict::Repeated(_) | Verdict::End { repeated: true, .. } => {
+            format!("{what} was asked for again; nothing was done")
+        }
+        Verdict::End {
+            repeated: false, ..
+        } => format!("{what} is in force"),
     }
 }
 

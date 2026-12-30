@@ -76,6 +76,7 @@ never over a message but over bytes:
 | `PairingClaims` | `sigla-keeper/v1/pairing-claims` | command | ECDSA P-256 |
 | `StartDeployment` | `sigla-keeper/v1/start-deployment` | command | ECDSA P-256 |
 | `ResumeDeployment` | `sigla-keeper/v1/resume-deployment` | command | ECDSA P-256 |
+| `CloseDeployment` | `sigla-keeper/v1/close-deployment` | command | ECDSA P-256 |
 | `ReleaseKillSwitch` | `sigla-keeper/v1/release-kill-switch` | command | ECDSA P-256 |
 
 - Ed25519 keys are 32 bytes and signatures 64. Verify strictly: reject keys of

@@ -122,6 +122,8 @@ fn the_kill_switch_works_while_nothing_runs() {
     );
     assert!(Engine::open(store).unwrap().is_kill_switch_engaged());
     let id = "27a9997721aa170df6f38add8c64ea8c";
+    let unknown = refused_with(data.path(), "end", &[id]);
+    assert!(unknown.contains("there is no deployment"), "{unknown}");
     let error = refused_with(data.path(), "pause", &[id]);
     assert!(error.contains("there is no deployment"), "{error}");
 }
@@ -172,6 +174,23 @@ fn a_kill_switch_engaged_while_nothing_runs_pauses_the_deployments() {
     assert!(!engine.may_open(ID));
     let pause = engine.ledger(ID).unwrap().pause().unwrap();
     assert_eq!(pause.causes[0].reason, PauseReason::KillSwitch);
+    drop(engine);
+    let output = keeperd(data.path(), "end", &[ID]);
+    assert!(output.status.success(), "{output:?}");
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        out.contains("No keeperd is running") && out.contains("requested"),
+        "{out}"
+    );
+    let store = Store::open(&data.path().join("keeper.db")).unwrap();
+    let receipt = store
+        .books()
+        .unwrap()
+        .remove(0)
+        .end_receipt()
+        .unwrap()
+        .clone();
+    assert!(!receipt.close && receipt.remaining.is_none());
 }
 
 /// Otherwise a Keeper could go on with keys that are about to be destroyed.

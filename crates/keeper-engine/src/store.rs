@@ -248,12 +248,6 @@ impl Outcome {
 
     pub(crate) fn status(&self) -> Option<Status> {
         match self {
-            Self::Controlled {
-                control: Control::End {
-                    close_position: false,
-                },
-                ..
-            } => Some(Status::Ended),
             Self::Controlled { .. } => Some(Status::Paused),
             _ => None,
         }

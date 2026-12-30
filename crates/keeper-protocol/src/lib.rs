@@ -50,6 +50,8 @@ pub mod context {
     pub const START_DEPLOYMENT: &str = "sigla-keeper/v1/start-deployment";
     /// Payload `ResumeDeployment`, signed with the command key.
     pub const RESUME_DEPLOYMENT: &str = "sigla-keeper/v1/resume-deployment";
+    /// Payload `CloseDeployment`, signed with the command key.
+    pub const CLOSE_DEPLOYMENT: &str = "sigla-keeper/v1/close-deployment";
     /// Payload `ReleaseKillSwitch`, signed with the command key.
     pub const RELEASE_KILL_SWITCH: &str = "sigla-keeper/v1/release-kill-switch";
 }

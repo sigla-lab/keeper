@@ -97,6 +97,7 @@ pub fn of_engine(engine: &Engine, now: Timestamp) -> Result<StatusSnapshot, Stat
             started_at_ms: time(ledger.deployed_at()),
             state_changed_at_ms: time(ledger.standing_since()),
             strategy_view: deployment.view().map(str::to_owned),
+            end: ledger.end_receipt().map(end_receipt),
             resume_after_position_change: Some(deployment.manifest().resume_after_position_change),
             strategy_pause_reason: causes
                 .iter()
@@ -112,6 +113,46 @@ pub fn of_engine(engine: &Engine, now: Timestamp) -> Result<StatusSnapshot, Stat
         snapshot.ledgers.push(summary);
     }
     Ok(snapshot)
+}
+
+pub(crate) fn end_receipt(end: &keeper_engine::EndReceipt) -> command::EndReceipt {
+    use keeper_events::{OrderKind, Side, TriggerDirection};
+    let remaining = end
+        .remaining
+        .as_ref()
+        .map(|orders| command::RemainingOrders {
+            orders: orders
+                .iter()
+                .map(|order| {
+                    let terms = &order.terms;
+                    let mut result = command::RemainingOrder {
+                        cloid: order.cloid.0.to_vec(),
+                        market: terms.market.clone(),
+                        buy: terms.side == Side::Buy,
+                        size: decimal::text(terms.size),
+                        reduce_only: terms.reduce_only,
+                        ..Default::default()
+                    };
+                    match &terms.kind {
+                        OrderKind::Limit(limit) => result.limit_price = decimal::text(limit.price),
+                        OrderKind::Trigger(trigger) => {
+                            result.trigger_price = decimal::text(trigger.trigger_price);
+                            result.limit_price =
+                                trigger.limit_price.map_or_else(String::new, decimal::text);
+                            result.stop_loss = trigger.direction == TriggerDirection::StopLoss;
+                            result.position_level = trigger.position_level;
+                        }
+                    }
+                    result
+                })
+                .collect(),
+        });
+    command::EndReceipt {
+        command_id: end.command.map_or_else(Vec::new, |id| id.to_vec()),
+        close_position: end.close,
+        remaining,
+        error: end.error.clone().unwrap_or_default(),
+    }
 }
 
 fn ledger_summary(id: [u8; 16], ledger: &Ledger) -> LedgerSummary {

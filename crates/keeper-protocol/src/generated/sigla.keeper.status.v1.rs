@@ -130,7 +130,7 @@ pub struct KillSwitchStatus {
     #[prost(int64, tag = "3")]
     pub changed_at_ms: i64,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeploymentStatus {
     /// 16 bytes.
     #[prost(bytes = "vec", tag = "1")]
@@ -168,6 +168,9 @@ pub struct DeploymentStatus {
     /// The strategy's explanation while STRATEGY_REQUESTED is among the causes.
     #[prost(string, optional, tag = "11")]
     pub strategy_pause_reason: ::core::option::Option<::prost::alloc::string::String>,
+    /// The latest request to end, including its settled receipt when available.
+    #[prost(message, optional, tag = "12")]
+    pub end: ::core::option::Option<super::super::command::v1::EndReceipt>,
 }
 /// What a deployment has done so far, from Keeper's own records.
 ///

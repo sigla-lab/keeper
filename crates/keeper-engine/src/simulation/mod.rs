@@ -159,6 +159,37 @@ impl Simulation {
                 steps.extend(self.engine.answered(self.now, request.id, answer)?);
             }
             if !found {
+                if !self.engine.deployments().any(|id| {
+                    self.engine.ledger(id).is_some_and(|ledger| {
+                        ledger
+                            .end_receipt()
+                            .is_some_and(|end| end.remaining.is_none())
+                    })
+                }) {
+                    return Ok(steps);
+                }
+                steps.extend(self.poll(self.now)?);
+                let checks = self.engine.end_checks()?;
+                if checks.is_empty() {
+                    return Ok(steps);
+                }
+                for check in checks {
+                    let ledger = self.engine.ledger(&check.deployment).unwrap();
+                    let positions = ledger
+                        .markets()
+                        .keys()
+                        .map(|market| (market.clone(), self.venue.position(market)))
+                        .collect();
+                    self.engine.confirm_end(
+                        self.now,
+                        &check,
+                        &positions,
+                        &self.venue.open_sizes(),
+                    )?;
+                }
+                if self.engine.end_checks()?.is_empty() {
+                    continue;
+                }
                 return Ok(steps);
             }
         }

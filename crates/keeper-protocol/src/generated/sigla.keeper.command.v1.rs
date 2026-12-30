@@ -142,9 +142,31 @@ pub struct ReleaseKillSwitch {
     #[prost(bytes = "vec", tag = "6")]
     pub engagement_id: ::prost::alloc::vec::Vec<u8>,
 }
+/// "Stop this deployment and close its positions." Signed under
+/// `sigla-keeper/v1/close-deployment`. The envelope is repeated exactly as on
+/// resume, so that the phone can show which markets the command covers.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CloseDeployment {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub command_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub keeper_identity_public_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(int64, tag = "4")]
+    pub issued_at_ms: i64,
+    #[prost(int64, tag = "5")]
+    pub expires_at_ms: i64,
+    #[prost(bytes = "vec", tag = "6")]
+    pub engagement_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub deployment_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "8")]
+    pub envelope: ::core::option::Option<DeploymentEnvelope>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SignedCommand {
-    /// Serialized StartDeployment, ResumeDeployment or ReleaseKillSwitch.
+    /// Serialized StartDeployment, ResumeDeployment, ReleaseKillSwitch or CloseDeployment.
     #[prost(bytes = "vec", tag = "1")]
     pub payload: ::prost::alloc::vec::Vec<u8>,
     /// ECDSA P-256 with the command key, under the context of the payload's type.
@@ -176,6 +198,15 @@ pub struct EngageKillSwitch {
     #[prost(bytes = "vec", tag = "1")]
     pub command_id: ::prost::alloc::vec::Vec<u8>,
 }
+/// End for good, keeping the positions and their stop losses. Unlike a pause
+/// this requires a known deployment and cancels reduce-only limits too.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EndDeployment {
+    #[prost(bytes = "vec", tag = "1")]
+    pub command_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub deployment_id: ::prost::alloc::vec::Vec<u8>,
+}
 /// Device to Keeper, the only message on a stream opened with the metadata
 /// `sigla.keeper.command.v1`. At most 65536 bytes.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -184,7 +215,7 @@ pub struct CommandRequest {
     pub protocol_version: u32,
     /// The field says what a signed payload is, and so which context its signature
     /// must have.
-    #[prost(oneof = "command_request::Command", tags = "2, 3, 4, 5, 6")]
+    #[prost(oneof = "command_request::Command", tags = "2, 3, 4, 5, 6, 7, 8")]
     pub command: ::core::option::Option<command_request::Command>,
 }
 /// Nested message and enum types in `CommandRequest`.
@@ -206,10 +237,15 @@ pub mod command_request {
         PauseDeployment(super::PauseDeployment),
         #[prost(message, tag = "6")]
         EngageKillSwitch(super::EngageKillSwitch),
+        #[prost(message, tag = "7")]
+        EndDeployment(super::EndDeployment),
+        /// Payload CloseDeployment.
+        #[prost(message, tag = "8")]
+        CloseDeployment(super::SignedCommand),
     }
 }
 /// Keeper to device, exactly one, on the same stream.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandResponse {
     #[prost(uint32, tag = "1")]
     pub protocol_version: u32,
@@ -218,7 +254,7 @@ pub struct CommandResponse {
 }
 /// Nested message and enum types in `CommandResponse`.
 pub mod command_response {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Result {
         #[prost(message, tag = "2")]
         Accepted(super::CommandAccepted),
@@ -228,16 +264,18 @@ pub mod command_response {
 }
 /// The command is in force. What follows from it, such as orders being placed or
 /// cancelled, shows in the status.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandAccepted {
     /// Whether it is stored and so survives a restart. Always true for a signed
     /// command. False only for one that tightens, when Keeper could not write to its
     /// disk: it is in force, and the device should send the same bytes again.
     #[prost(bool, tag = "1")]
     pub durable: bool,
+    #[prost(message, optional, tag = "2")]
+    pub end: ::core::option::Option<EndReceipt>,
 }
 /// The command changed nothing.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandRejected {
     #[prost(enumeration = "CommandRejectionReason", tag = "1")]
     pub reason: i32,
@@ -255,13 +293,60 @@ pub struct CommandRejected {
     pub detail: ::prost::alloc::string::String,
 }
 /// How it was then. It may have been undone since.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EarlierResult {
     #[prost(bool, tag = "1")]
     pub accepted: bool,
     /// Set when it was not accepted.
     #[prost(enumeration = "CommandRejectionReason", tag = "2")]
     pub reason: i32,
+    /// For an accepted end or close, the latest result of that attempt.
+    #[prost(message, optional, tag = "3")]
+    pub end: ::core::option::Option<EndReceipt>,
+}
+/// An accepted request can be waiting on the venue. A settled receipt is
+/// immutable, even if a later attempt succeeds or a stop later fills.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EndReceipt {
+    /// Empty if the strategy asked for this.
+    #[prost(bytes = "vec", tag = "1")]
+    pub command_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub close_position: bool,
+    /// Absent while waiting. Present even if no orders remain.
+    #[prost(message, optional, tag = "3")]
+    pub remaining: ::core::option::Option<RemainingOrders>,
+    /// Empty on success. Otherwise a stable code, such as "position-remains".
+    #[prost(string, tag = "4")]
+    pub error: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemainingOrders {
+    #[prost(message, repeated, tag = "1")]
+    pub orders: ::prost::alloc::vec::Vec<RemainingOrder>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RemainingOrder {
+    #[prost(bytes = "vec", tag = "1")]
+    pub cloid: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub market: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub buy: bool,
+    /// Decimal string. Zero for a position-level trigger.
+    #[prost(string, tag = "4")]
+    pub size: ::prost::alloc::string::String,
+    #[prost(bool, tag = "5")]
+    pub reduce_only: bool,
+    /// Decimal strings. A market trigger has no limit price.
+    #[prost(string, tag = "6")]
+    pub trigger_price: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub limit_price: ::prost::alloc::string::String,
+    #[prost(bool, tag = "8")]
+    pub stop_loss: bool,
+    #[prost(bool, tag = "9")]
+    pub position_level: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

@@ -73,6 +73,9 @@ shorts. Set `N = grids`, `A = investment`, `L = leverage`, `S = stop_loss` and
    the increase in r. Solve `x = (V − s × (B + d)) / (Q × (1 − s × r))`
    for the tier containing `Q × x`. `liquidation_price` is x, or null if
    there is no positive price. Require `s × (S − x) > 0` before rounding.
+   Check this at the stop itself. Equity `B + s × (Q × S − V)` must exceed
+   maintenance there. Scale both by a common denominator to preserve exact
+   ties even with repeating rates.
 5. `stop_loss_usdc` is `s × (V − Q × S) + V × maker + Q × S × taker`.
    It estimates a full position closing at the stop price. A market stop
    can slip. `max_drawdown_percent` is `min(100, 100 × stop_loss_usdc / A + 5)`.

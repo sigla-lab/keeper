@@ -238,10 +238,10 @@ impl Params {
         let margin = notional / leverage;
         let collateral = margin - notional * maker;
         let liquidation_price = liquidation(&tiers, notional, max_position, collateral, sign);
-        if liquidation_price.is_some_and(|price| (self.stop_loss - price) * sign <= Decimal::ZERO) {
+        let stop_value = self.stop_loss * max_position;
+        if !stop_is_safe(&tiers, leverage, notional, stop_value, maker, sign) {
             return Err("The stop must come before liquidation".into());
         }
-        let stop_value = self.stop_loss * max_position;
         let loss = (notional - stop_value) * sign + notional * maker + stop_value * taker;
         let drawdown = (loss / self.investment * Decimal::ONE_HUNDRED + Decimal::from(5))
             .min(Decimal::ONE_HUNDRED);
@@ -261,6 +261,33 @@ impl Params {
             max_open_orders: self.grids * 2 + 2,
         })
     }
+}
+
+/// Compare equity with maintenance at the stop itself. Scale both by a
+/// common denominator so even a repeating rate such as 1/6 preserves ties.
+fn stop_is_safe(
+    tiers: &[(Decimal, u32)],
+    leverage: Decimal,
+    entry: Decimal,
+    stop: Decimal,
+    maker: Decimal,
+    sign: Decimal,
+) -> bool {
+    let scale = tiers
+        .iter()
+        .fold(Decimal::TWO * leverage, |scale, (_, limit)| {
+            scale * Decimal::from(*limit)
+        });
+    let equity = entry * (scale / leverage) - entry * maker * scale + sign * (stop - entry) * scale;
+    let mut maintenance = Decimal::ZERO;
+    for (i, &(lower, limit)) in tiers.iter().enumerate() {
+        if stop <= lower {
+            break;
+        }
+        let upper = tiers.get(i + 1).map_or(stop, |(next, _)| stop.min(*next));
+        maintenance += (upper - lower) * (scale / Decimal::from(2 * limit));
+    }
+    equity > maintenance
 }
 
 /// Solve for the notional at which isolated equity equals maintenance.

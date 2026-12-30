@@ -252,18 +252,18 @@
       "case": "capped_drawdown",
       "input": {
         "market": "ETH",
-        "direction": "long",
+        "direction": "short",
         "lower": "100",
-        "upper": "110",
+        "upper": "102",
         "grids": 2,
-        "investment": "222",
-        "leverage": 1,
-        "stop_loss": "12",
+        "investment": "102",
+        "leverage": 2,
+        "stop_loss": "150",
         "entry_slippage": "0.5",
         "market_size_decimals": 2,
-        "market_max_leverage": 25,
-        "maker_rate": "0",
-        "taker_rate": "0.0002",
+        "market_max_leverage": 40,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
         "tier_2_notional": "0",
         "tier_2_max_leverage": 0,
         "tier_3_notional": "0",
@@ -272,32 +272,32 @@
       "output": {
         "lines": [
           "100",
-          "105",
-          "110"
+          "101",
+          "102"
         ],
         "size": "1",
         "max_position": "2",
-        "margin": "205",
-        "reserved_margin": "221.1",
+        "margin": "101.5",
+        "reserved_margin": "102",
         "net_per_grid": [
-          "4.9795",
-          "4.9785"
+          "0.94975",
+          "0.94925"
         ],
         "entry_taker_net_per_grid": [
-          "4.9595",
-          "4.9575"
+          "0.91945",
+          "0.91865"
         ],
         "exit_taker_net_per_grid": [
-          "4.9585",
-          "4.9565"
+          "0.91975",
+          "0.91895"
         ],
         "both_taker_net_per_grid": [
-          "4.9385",
-          "4.9355"
+          "0.88945",
+          "0.88835"
         ],
-        "liquidation_price": "0.010459183673",
-        "stop_loss_usdc": "181.0277",
-        "max_drawdown_percent": "86.544009009009",
+        "liquidation_price": "150.345308641975",
+        "stop_loss_usdc": "97.21575",
+        "max_drawdown_percent": "100",
         "max_open_orders": 6
       }
     },
@@ -551,6 +551,29 @@
         "entry_slippage": "0.5",
         "market_size_decimals": 2,
         "market_max_leverage": 25,
+        "maker_rate": "0.00015",
+        "taker_rate": "0.00045",
+        "tier_2_notional": "0",
+        "tier_2_max_leverage": 0,
+        "tier_3_notional": "0",
+        "tier_3_max_leverage": 0
+      },
+      "error": "The stop must come before liquidation"
+    },
+    {
+      "case": "liquidation_tie",
+      "input": {
+        "market": "ETH",
+        "direction": "long",
+        "lower": "190",
+        "upper": "230",
+        "grids": 2,
+        "investment": "23.115",
+        "leverage": 2,
+        "stop_loss": "120.06",
+        "entry_slippage": "0.5",
+        "market_size_decimals": 2,
+        "market_max_leverage": 3,
         "maker_rate": "0.00015",
         "taker_rate": "0.00045",
         "tier_2_notional": "0",

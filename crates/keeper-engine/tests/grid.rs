@@ -327,6 +327,12 @@ fn invalid_parameters_leave_no_deployment_or_writes() {
         (json!({"investment":"28.14"}), "lower"),
         (json!({"investment":"30.954"}), "stop"),
         (json!({"leverage": 10}), "liquidation"),
+        // At 120.06 the equity is 4.002 USDC, exactly 1/6 of the
+        // 24.012 notional. Dividing by the repeating rate can hide the tie.
+        (
+            json!({"lower":"190","upper":"230","grids":2,"investment":"23.115","market_max_leverage":3,"stop_loss":"120.06"}),
+            "liquidation",
+        ),
         // The four entries average 98. With zero maker fee and 2x leverage
         // a 2% maintenance rate puts liquidation exactly at 50.
         (

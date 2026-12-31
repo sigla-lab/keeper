@@ -40,6 +40,7 @@ pub struct Order {
     pub state: OrderState,
     pub side: Side,
     pub builder_fee: Option<u32>,
+    pub attached: Option<Cloid>,
 }
 
 pub struct Venue {
@@ -310,6 +311,9 @@ impl Venue {
                 let parent = self.place(&orders[0], fee);
                 if let Some(stop) = orders.get(1) {
                     let waiting = matches!(parent, Status::Resting { .. });
+                    if waiting {
+                        self.orders.last_mut().unwrap().attached = stop.cloid;
+                    }
                     self.place(stop, fee);
                     let child = if waiting {
                         Status::WaitingForFill
@@ -366,6 +370,7 @@ impl Venue {
             },
             side,
             builder_fee,
+            attached: None,
         });
         match status {
             OrderStatus::Filled => {
@@ -423,12 +428,16 @@ impl Venue {
                 "Order was never placed, already canceled, or filled. asset=0".into(),
             );
         };
+        let child = order.attached;
         let update = &mut order.state.update;
         update.status = Some(OrderStatus::Canceled);
         update.detail = "canceled".into();
         update.time = time;
         let update = update.clone();
         self.report(Event::OrderUpdate(update));
+        if let Some(child) = child {
+            self.cancel(child);
+        }
         Status::Success
     }
 }

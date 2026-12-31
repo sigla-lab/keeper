@@ -2,7 +2,7 @@
 
 use keeper_strategy_sdk::strategy::{
     AttachedStop, CancelOrder, Control, Event, EventPayload, Fill, Intent, IntentOutcome,
-    LimitOrder, MarketClass, OrderKind, OrderStatus, PlaceOrder, SetLeverage, Side, Start,
+    LimitOrder, MarketClass, MarketInfo, OrderKind, OrderStatus, PlaceOrder, SetLeverage, Side,
     StartCause, TimeInForce, TriggerDirection, TriggerOrder,
 };
 use keeper_strategy_sdk::{
@@ -44,15 +44,16 @@ mod component {
     impl recovery::Guest for Component {
         fn reconcile(
             state: Vec<u8>,
-            _time: u64,
-            _markets: Vec<strategy::MarketInfo>,
+            time: u64,
+            markets: Vec<strategy::MarketInfo>,
             armed: Vec<String>,
         ) -> Result<strategy::Output, String> {
             let params = PARAMS.get().ok_or("init was not called")?;
             let mut state: State =
                 serde_json::from_slice(&state).map_err(|error| error.to_string())?;
             let mut effects = Effects::default();
-            state.reconcile(params, &armed, &mut effects);
+            state.reconcile(params, time, &markets, &armed, &mut effects);
+            effects.view = Some(state.view());
             Ok(strategy::Output {
                 state: serde_json::to_vec(&state).map_err(|error| error.to_string())?,
                 intents: effects.intents,
@@ -86,12 +87,8 @@ impl Params {
         })
     }
 
-    fn start_mark(&self, start: &Start) -> Result<Decimal, String> {
-        if !matches!(start.cause, StartCause::Deployed) {
-            return Err("Only new grids are supported".into());
-        }
-        let market = start
-            .markets
+    fn mark(&self, markets: &[MarketInfo]) -> Result<Decimal, String> {
+        let market = markets
             .iter()
             .find(|m| m.market == self.market)
             .ok_or("Missing market")?;
@@ -116,9 +113,12 @@ impl Params {
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
-    leverage_attempt: u8,
+    leverage_attempt: u64,
+    leverage_pending: bool,
+    leverage_retries: u8,
     paused: bool,
     outside: bool,
+    mark_time: u64,
     flattened: bool,
     #[serde(with = "decimal_text")]
     position: Decimal,
@@ -160,6 +160,8 @@ struct Cell {
     stop_replaced: bool,
     replacement_key: Option<String>,
     rebuilding: bool,
+    repartitioning: bool,
+    withdraw_attempt: u8,
     opening_attempt: u64,
     inventory: Option<Inventory>,
     attempt: u8,
@@ -176,6 +178,41 @@ struct Inventory {
 }
 
 impl Cell {
+    fn needs_inventory(&self, params: &Params, mark: Decimal) -> bool {
+        match params.direction {
+            Direction::Long => self.lower > mark,
+            Direction::Short => self.upper < mark,
+        }
+    }
+
+    fn reopen(&mut self, params: &Params, mark: Decimal, time: u64) {
+        self.phase = Phase::Opening;
+        self.opening_attempt += 1;
+        self.withdraw_attempt = 0;
+        // A canceled resting parent takes its child with it. Keep the position
+        // stop, buy only the gap and install a full cell stop on completion.
+        // A partial IOC already has its full stop, so retain that key.
+        let partial = !self.filled.is_zero();
+        let stop_attempt = if partial {
+            self.rebuilding |= self.inventory.is_none() || self.stop_canceled;
+            self.inventory
+                .as_ref()
+                .map_or(self.opening_attempt, |i| i.stop_attempt)
+        } else {
+            self.rebuilding = false;
+            self.replacement_key = None;
+            self.opening_attempt
+        };
+        self.stop_canceled = false;
+        self.inventory = (partial || self.needs_inventory(params, mark)).then(|| Inventory {
+            limit: params.entry_limit(mark),
+            stop_attempt,
+            retries: 0,
+            ended: false,
+            placed_at: time,
+        });
+    }
+
     fn refused_inventory(&mut self, index: usize, key: &str, code: &str) -> bool {
         if self.phase != Phase::Opening
             || key != self.key(index, "open")
@@ -231,6 +268,17 @@ impl Cell {
     fn retry(&mut self, index: usize, key: &str, params: &Params, size: Decimal) -> Option<Intent> {
         match self.phase {
             Phase::Opening
+                if self.repartitioning
+                    && self.withdraw_attempt < MAX_ATTEMPTS
+                    && key
+                        == format!(
+                            "{index}-{}-withdraw-{}-{}",
+                            self.round, self.opening_attempt, self.withdraw_attempt
+                        ) =>
+            {
+                Some(self.withdraw(index))
+            }
+            Phase::Opening
                 if key == self.key(index, "open")
                     && self.opening_attempt < u64::from(MAX_ATTEMPTS) =>
             {
@@ -254,6 +302,17 @@ impl Cell {
             }
             _ => None,
         }
+    }
+
+    fn withdraw(&mut self, index: usize) -> Intent {
+        self.withdraw_attempt += 1;
+        Intent::CancelOrder(CancelOrder {
+            key: format!(
+                "{index}-{}-withdraw-{}-{}",
+                self.round, self.opening_attempt, self.withdraw_attempt
+            ),
+            order: self.key(index, "open"),
+        })
     }
 
     fn cancel(&self, index: usize) -> Intent {
@@ -300,12 +359,13 @@ impl Cell {
             Side::Sell => value,
         } - decimal(&fill.fee)?;
         self.filled += quantity;
-        if self.phase == Phase::Idle || self.filled != size {
+        if self.filled != size {
             return Ok(None);
         }
         self.filled = Decimal::ZERO;
-        if self.phase == Phase::Opening {
+        if self.phase == Phase::Opening || self.phase == Phase::Idle {
             self.phase = Phase::Closing;
+            self.repartitioning = false;
             if self.rebuilding {
                 self.rebuilding = false;
                 self.replace_stop(index, params, size, intents);
@@ -392,7 +452,64 @@ const MAX_ATTEMPTS: u8 = 3;
 const MAX_TOP_UPS: u8 = 5;
 
 impl State {
-    fn reconcile(&mut self, params: &Params, armed: &[String], effects: &mut Effects) {
+    fn reconcile(
+        &mut self,
+        params: &Params,
+        time: u64,
+        markets: &[MarketInfo],
+        armed: &[String],
+        effects: &mut Effects,
+    ) {
+        self.check_protection(params, armed, effects);
+        if self.paused || effects.control.is_some() {
+            return;
+        }
+        let mark = match params.mark(markets) {
+            Ok(mark) => mark,
+            Err(reason) => {
+                effects.intents.push(notify("Grid ending", reason));
+                effects.control = Some(Control::End(false));
+                return;
+            }
+        };
+        self.mark_time = time;
+        self.outside = mark < params.lower || mark > params.upper;
+        // If a resting entry must become an IOC, first retire it and its
+        // child. The host will compare again before a replacement is priced.
+        for (index, cell) in self.cells.iter_mut().enumerate() {
+            if cell.phase != Phase::Opening || cell.repartitioning || !cell.filled.is_zero() {
+                continue;
+            }
+            let immediate = cell.needs_inventory(params, mark);
+            if self.leverage_pending {
+                cell.opening_attempt -= 1;
+                cell.reopen(params, mark, time);
+            } else if cell.inventory.as_ref().is_some_and(|i| i.ended) {
+                if cell.filled.is_zero() && !immediate {
+                    cell.phase = Phase::Idle;
+                }
+            } else if cell.inventory.is_some() != immediate
+                || cell
+                    .inventory
+                    .as_ref()
+                    .is_some_and(|i| i.limit != params.entry_limit(mark))
+            {
+                cell.repartitioning = true;
+                effects.intents.push(cell.withdraw(index));
+            }
+        }
+        if self.cells.iter().any(|cell| cell.repartitioning) {
+            return;
+        }
+        for (index, cell) in self.cells.iter_mut().enumerate() {
+            if cell.phase == Phase::Idle {
+                cell.reopen(params, mark, time);
+                effects.intents.push(cell.open(index, params, self.size));
+            }
+        }
+    }
+
+    fn check_protection(&mut self, params: &Params, armed: &[String], effects: &mut Effects) {
         if self.position.is_zero()
             || self
                 .backstop
@@ -430,6 +547,17 @@ impl State {
         }
     }
 
+    fn view(&self) -> String {
+        serde_json::json!({
+            "grid_profit": decimal_to_text(self.grid_profit),
+            "completed_rounds": self.completed_rounds,
+            "cells": self.cells.iter().map(|cell| serde_json::json!({
+                "state": cell.phase, "round": cell.round,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
     fn is_stop(&self, key: &str) -> bool {
         self.backstop.as_deref() == Some(key)
             || self
@@ -451,6 +579,7 @@ impl State {
 
     fn request_leverage(&mut self, params: &Params) -> Intent {
         self.leverage_attempt += 1;
+        self.leverage_pending = true;
         Intent::SetLeverage(SetLeverage {
             key: format!("leverage-{}", self.leverage_attempt),
             market: params.market.clone(),
@@ -459,10 +588,11 @@ impl State {
     }
 
     fn retry(&mut self, params: &Params, key: &str) -> Option<Intent> {
-        if self.leverage_attempt > 0
+        if self.leverage_pending
             && key == format!("leverage-{}", self.leverage_attempt)
-            && self.leverage_attempt < MAX_ATTEMPTS
+            && self.leverage_retries < MAX_ATTEMPTS - 1
         {
+            self.leverage_retries += 1;
             return Some(self.request_leverage(params));
         }
         let index = key.split_once('-')?.0.parse::<usize>().ok()?;
@@ -510,7 +640,7 @@ impl Strategy for Grid {
     ) -> Result<(), String> {
         match &event.payload {
             EventPayload::Start(start) => {
-                let mark = match params.start_mark(start) {
+                let mark = match params.mark(&start.markets) {
                     Ok(mark) => mark,
                     Err(reason) => {
                         effects.intents.push(notify("Grid could not start", reason));
@@ -518,43 +648,59 @@ impl Strategy for Grid {
                         return Ok(());
                     }
                 };
-                let plan = params.plan()?;
-                state.size = plan.size;
+                state.paused = false;
+                state.mark_time = event.time;
                 state.outside = mark < params.lower || mark > params.upper;
-                state.cells = plan
-                    .lines
-                    .windows(2)
-                    .map(|line| Cell {
-                        lower: line[0],
-                        upper: line[1],
-                        round: 1,
-                        filled: Decimal::ZERO,
-                        net: Decimal::ZERO,
-                        stop_canceled: false,
-                        stop_replaced: false,
-                        replacement_key: None,
-                        rebuilding: false,
-                        opening_attempt: 1,
-                        attempt: 1,
-                        phase: Phase::Opening,
-                        inventory: (match params.direction {
-                            Direction::Long => line[0] > mark,
-                            Direction::Short => line[1] < mark,
+                state.leverage_retries = 0;
+                if matches!(start.cause, StartCause::Resumed) {
+                    for cell in &mut state.cells {
+                        if cell.phase == Phase::Idle
+                            || cell.inventory.as_ref().is_some_and(|i| i.ended)
+                        {
+                            cell.reopen(params, mark, event.time);
+                        }
+                    }
+                } else {
+                    let plan = params.plan()?;
+                    state.size = plan.size;
+                    state.cells = plan
+                        .lines
+                        .windows(2)
+                        .map(|line| {
+                            let mut cell = Cell {
+                                lower: line[0],
+                                upper: line[1],
+                                round: 1,
+                                filled: Decimal::ZERO,
+                                net: Decimal::ZERO,
+                                stop_canceled: false,
+                                stop_replaced: false,
+                                replacement_key: None,
+                                rebuilding: false,
+                                repartitioning: false,
+                                withdraw_attempt: 0,
+                                opening_attempt: 0,
+                                attempt: 1,
+                                phase: Phase::Idle,
+                                inventory: None,
+                            };
+                            cell.reopen(params, mark, event.time);
+                            cell
                         })
-                        .then(|| Inventory {
-                            limit: params.entry_limit(mark),
-                            stop_attempt: 1,
-                            retries: 0,
-                            ended: false,
-                            placed_at: event.time,
-                        }),
-                    })
-                    .collect();
+                        .collect();
+                }
                 effects.intents.push(state.request_leverage(params));
             }
             EventPayload::Stop(_) => {
                 state.paused = true;
-                state.leverage_attempt = 0;
+                if state.leverage_pending {
+                    state.leverage_pending = false;
+                    for cell in &mut state.cells {
+                        if cell.phase == Phase::Opening {
+                            cell.phase = Phase::Idle;
+                        }
+                    }
+                }
             }
             EventPayload::IntentResult(result)
                 if state.backstop.as_deref() == Some(&result.key) =>
@@ -576,8 +722,28 @@ impl Strategy for Grid {
                     state.backstop_retries = 0;
                 }
             }
-            EventPayload::IntentResult(result) if !state.paused => {
+            EventPayload::IntentResult(result) if state.paused => {
+                if matches!(result.outcome, IntentOutcome::Rejected(_)) {
+                    for (index, cell) in state.cells.iter_mut().enumerate() {
+                        if cell.phase == Phase::Opening && result.key == cell.key(index, "open") {
+                            cell.phase = Phase::Idle;
+                            cell.repartitioning = false;
+                        }
+                    }
+                }
+            }
+            EventPayload::IntentResult(result) => {
                 if let IntentOutcome::Rejected(rejection) = &result.outcome {
+                    if rejection.code == "withdrawn"
+                        && let Some((_, cell)) =
+                            state.cells.iter_mut().enumerate().find(|(index, cell)| {
+                                cell.repartitioning && result.key == cell.key(*index, "open")
+                            })
+                    {
+                        cell.phase = Phase::Idle;
+                        cell.repartitioning = false;
+                        return Ok(());
+                    }
                     // A stop may already have been canceled on flattening. Only
                     // the stop update permits a new entry, even after this reply.
                     if result.key.contains("-withdraw-")
@@ -600,15 +766,20 @@ impl Strategy for Grid {
                     {
                         effects.intents.push(retry);
                     } else {
-                        effects.control = Some(Control::Pause(format!(
-                            "{}: {}",
-                            result.key, rejection.code
-                        )));
+                        let message = format!("{}: {}", result.key, rejection.code);
+                        for (index, cell) in state.cells.iter_mut().enumerate() {
+                            if cell.phase == Phase::Opening && result.key == cell.key(index, "open")
+                            {
+                                cell.phase = Phase::Idle;
+                                effects.intents.push(notify("Grid paused", message.clone()));
+                            }
+                        }
+                        effects.control = Some(Control::Pause(message));
                     }
-                } else if state.leverage_attempt > 0
+                } else if state.leverage_pending
                     && result.key == format!("leverage-{}", state.leverage_attempt)
                 {
-                    state.leverage_attempt = 0;
+                    state.leverage_pending = false;
                     for (index, cell) in state.cells.iter().enumerate() {
                         if cell.phase == Phase::Opening {
                             effects.intents.push(cell.open(index, params, state.size));
@@ -616,7 +787,9 @@ impl Strategy for Grid {
                     }
                 }
             }
-            EventPayload::CandleClosed(candle) if !state.paused => {
+            EventPayload::CandleClosed(candle)
+                if !state.paused && candle.close_time > state.mark_time =>
+            {
                 let price = decimal(&candle.close)?;
                 let outside = price < params.lower || price > params.upper;
                 let before_stop = match params.direction {
@@ -713,11 +886,17 @@ impl Strategy for Grid {
                     }
                 }
                 for (index, cell) in state.cells.iter_mut().enumerate() {
+                    if cell.repartitioning && update.order == cell.key(index, "open") {
+                        cell.repartitioning = false;
+                        cell.phase = Phase::Idle;
+                        continue;
+                    }
                     if cell.refused_inventory(index, &update.order, &update.detail) {
                         continue;
                     }
                     if update.detail == "canceled"
                         && update.order == cell.key(index, "stop")
+                        && !cell.repartitioning
                         && !(state.paused && cell.phase == Phase::Opening)
                         && matches!(cell.phase, Phase::Closing | Phase::Opening)
                     {
@@ -755,10 +934,14 @@ impl Strategy for Grid {
                         continue;
                     }
                     if cell.canceled(index, &update.order, &update.detail) && !state.paused {
-                        effects.control = Some(Control::Pause(format!(
-                            "Order {} ended early",
-                            update.order
-                        )));
+                        let message =
+                            format!("Order {} ended early: {}", update.order, update.detail);
+                        if update.detail == "marginCanceled"
+                            || update.detail == "perpMarginRejected"
+                        {
+                            effects.intents.push(notify("Grid paused", message.clone()));
+                        }
+                        effects.control = Some(Control::Pause(message));
                     }
                 }
             }
@@ -772,6 +955,7 @@ impl Strategy for Grid {
                 cell.replacement_key = None;
                 cell.rebuilding = false;
                 cell.opening_attempt = 1;
+                cell.withdraw_attempt = 0;
                 cell.inventory = None;
                 cell.attempt = 1;
                 if state.paused {
@@ -782,16 +966,7 @@ impl Strategy for Grid {
                 }
             }
         }
-        effects.view = Some(
-            serde_json::json!({
-                "grid_profit": decimal_to_text(state.grid_profit),
-                "completed_rounds": state.completed_rounds,
-                "cells": state.cells.iter().map(|cell| serde_json::json!({
-                    "state": cell.phase, "round": cell.round,
-                })).collect::<Vec<_>>(),
-            })
-            .to_string(),
-        );
+        effects.view = Some(state.view());
         Ok(())
     }
 }

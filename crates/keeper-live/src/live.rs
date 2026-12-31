@@ -563,7 +563,7 @@ impl<X: Exchange> Live<X> {
     }
 
     fn is_quiet_about(&self, id: &str) -> Result<bool, Error> {
-        Ok(!self.engine.recovering(id)
+        Ok(self.engine.settled_for_resume(id)?
             && self.engine.open_writes(id)? == OpenWrites::default()
             && self
                 .engine
@@ -763,6 +763,10 @@ impl<X: Exchange> Live<X> {
             }
             Event::Down { reason } => {
                 self.is_live = false;
+                self.engine.reconnect();
+                self.comparison.recovering.clear();
+                self.comparison.earliest = Instant::now();
+                self.note_stops();
                 self.log(&format!("no connection to Hyperliquid: {reason}"));
             }
             Event::HistoryLost { what } => {
@@ -863,9 +867,12 @@ impl<X: Exchange> Live<X> {
             Event::CandleClosed(candle) => {
                 let key = (candle.market.clone(), candle.interval);
                 self.last_candles.insert(key, candle.open_time);
+                // A backfilled close cannot price an order ahead of a fresh
+                // recovery mark. Fills and order updates still go through.
                 let wanted: Vec<_> = self
                     .engine
                     .deployments()
+                    .filter(|id| !self.engine.recovering(id))
                     .filter(|id| {
                         self.engine.deployment(id).is_some_and(|deployment| {
                             deployment
@@ -1131,6 +1138,9 @@ impl<X: Exchange> Live<X> {
         let Some(now) = self.now() else {
             // Not at the very beginning.
             if self.clock.was_checked() {
+                self.engine.reconnect();
+                self.comparison.recovering.clear();
+                self.note_stops();
                 self.is_live = false;
                 self.is_feed_doubtful = true;
             }

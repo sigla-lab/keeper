@@ -293,6 +293,9 @@ struct Account {
     close_read: Option<(EndCheck, BTreeMap<String, Decimal>)>,
     /// A fresh comparison is required after every process restart.
     recovering: bool,
+    /// After the initial protection check, a cancellation can expose a new
+    /// partial entry. Send its protection while fresh comparison is pending.
+    protection_checked: bool,
     /// Steps that were not returned yet.
     done: Vec<Step>,
     /// There was an error, so the store may have more than `ledger`.
@@ -401,6 +404,7 @@ impl Engine {
         self.accounts.insert(
             id.to_owned(),
             Account {
+                protection_checked: false,
                 recovering: strategy.manifest().recovery && deployment.status() != Status::Ended,
                 deployment,
                 envelope,
@@ -492,6 +496,7 @@ impl Engine {
                 ledger,
                 close_read: None,
                 recovering: false,
+                protection_checked: false,
                 done: Vec::new(),
                 stale: false,
             },
@@ -729,7 +734,7 @@ impl Engine {
             for (id, mut write, mut record) in pending {
                 self.refresh(&id)?;
                 let kill_switch = self.is_stopped();
-                let account = self.account(&id)?;
+                let account = &self.accounts[&id];
                 let tag = account.tag;
                 let mut ledger = account.ledger.clone();
                 if let Some(end) = &ledger.ending
@@ -746,12 +751,26 @@ impl Engine {
                 if account.recovering
                     && ledger.ending.is_none()
                     && !matches!(write, Write::Cancel { .. })
+                    && (!account.protection_checked || !write.reduces_risk())
                 {
                     continue;
                 }
-                ledger.update_write(&mut write);
                 let is_time_right =
                     is_clock_trusted && account.deployment.last_time() <= now + MAX_CLOCK_LEAD_MS;
+                // A recovery cancellation of a local order must never send
+                // the very order it is trying to withdraw.
+                if account.recovering
+                    && let Write::Cancel { order, .. } = &write
+                    && let Some((owner, pending)) = self.store.write(*order)?
+                    && owner == id
+                    && pending.state == WriteState::Pending
+                {
+                    let rejection = gate::refuse("withdrawn", "canceled locally before submission");
+                    self.settle(&id, now, pending, Some(rejection))?;
+                    self.absorb(&id, now)?;
+                    continue 'again;
+                }
+                ledger.update_write(&mut write);
                 match gate::recheck(&account.envelope, kill_switch, &ledger, &write) {
                     None => {}
                     Some(Ok(())) if !is_time_right && !write.reduces_risk() => {
@@ -1184,31 +1203,40 @@ impl Engine {
         // Whatever is left from before the resumption belongs to the pause.
         self.absorb(id, now)?;
         let kill_switch = self.is_stopped();
-        let account = self.account(id)?;
-        if account.recovering
-            || account.deployment.status() == Status::Ended
-            || account.ledger.ending.is_some()
-        {
+        let account = &self.accounts[id];
+        if account.deployment.status() == Status::Ended || account.ledger.ending.is_some() {
             return Err(Refusal::WrongState.into());
         }
         Standing::of(&account.ledger, kill_switch).may_resume()?;
-        let mismatch = account.ledger.pause().is_some_and(|pause| {
+        let known_mismatch = account.ledger.pause().is_some_and(|pause| {
             pause
                 .causes
                 .iter()
                 .any(|cause| cause.reason == PauseReason::PositionMismatch)
-        }) || account.ledger.markets().iter().any(|(name, market)| {
-            let reported: Decimal = positions
-                .iter()
-                .filter(|position| position.market == *name)
-                .map(|position| position.size)
-                .sum();
-            market.holding.size != reported
         });
+        if known_mismatch && !account.deployment.manifest().resume_after_position_change {
+            return Err(Refusal::PositionMismatch.into());
+        }
+        if !self.settled_for_resume(id)? {
+            return Err(Refusal::WrongState.into());
+        }
+        let mismatch = known_mismatch
+            || account.ledger.markets().iter().any(|(name, market)| {
+                let reported: Decimal = positions
+                    .iter()
+                    .filter(|position| position.market == *name)
+                    .map(|position| position.size)
+                    .sum();
+                market.holding.size != reported
+            });
         if mismatch
             && (!accept_changed_positions
                 || !account.deployment.manifest().resume_after_position_change)
         {
+            if !known_mismatch && !account.deployment.manifest().resume_after_position_change {
+                let _ = self.pause(id, now, PauseReason::PositionMismatch,
+                    "The reported position differs from the ledger. This deployment can only end or close.")?;
+            }
             return Err(Refusal::PositionMismatch.into());
         }
         if let Some(obstacle) = obstacle {
@@ -1330,6 +1358,40 @@ impl Engine {
         self.kill_switch
     }
 
+    /// A strategy that reconciles its own legs must see all the terminal
+    /// reports before a pause can end. A cancellation answer alone is not enough.
+    pub fn settled_for_resume(&self, id: &str) -> Result<bool, Error> {
+        let account = self.accounts.get(id).ok_or(Refusal::UnknownDeployment)?;
+        if !account.deployment.manifest().recovery {
+            return Ok(true);
+        }
+        Ok(!account.recovering
+            && !account.ledger.orders.values().any(|order| {
+                !order.terms.reduce_only
+                    || !order.missing.is_zero()
+                    || order.awaiting_comparison
+                    || order.stage == crate::ledger::Stage::Triggered
+            })
+            && !self
+                .store
+                .open_writes()?
+                .iter()
+                .any(|(owner, _)| owner == id))
+    }
+
+    /// Reconnects have the same uncertainty as restarts. Bar new exposure
+    /// until the driver has caught up with reports and compared the book.
+    pub fn reconnect(&mut self) {
+        for account in self.accounts.values_mut() {
+            if account.deployment.manifest().recovery
+                && account.deployment.status() != Status::Ended
+            {
+                account.recovering = true;
+                account.protection_checked = false;
+            }
+        }
+    }
+
     /// Whether this deployment needs a fresh comparison before sending strategy orders.
     #[must_use]
     pub fn recovering(&self, id: &str) -> bool {
@@ -1357,7 +1419,8 @@ impl Engine {
         if ledger.cursor != account.deployment.end_of_log()
             || self.open_writes(id)? != OpenWrites::default()
             || ledger.orders.values().any(|order| {
-                !order.missing.is_zero()
+                order.recovery_cancel
+                    || !order.missing.is_zero()
                     || order.awaiting_comparison
                     || order.stage == crate::ledger::Stage::Triggered
                     || order.is_placed()
@@ -1413,7 +1476,11 @@ impl Engine {
         let steps = self.work(id, now, |store, deployment| {
             deployment.reconciled(store, now, payload).map(drop)
         })?;
-        self.account(id)?.recovering = false;
+        // A cancellation can race a fill. Only a new comparison, including
+        // the new mark, can authorize the next round of opening writes.
+        let account = self.account(id)?;
+        account.recovering = account.ledger.orders.values().any(|o| o.recovery_cancel);
+        account.protection_checked = account.recovering;
         Ok(steps)
     }
 
@@ -1619,6 +1686,7 @@ impl Engine {
             // Not evaluated yet, because of an error.
             let Some(outcome) = entry.outcome else { break };
             let account = self.account(id)?;
+            let recovering = account.recovering;
             let (tag, envelope) = (account.tag, account.envelope.clone());
             let mut ledger = account.ledger.clone();
             let mut step = Progress::default();
@@ -1699,7 +1767,12 @@ impl Engine {
                         let verdict =
                             gate::judge(&envelope, kill_switch, &mut ledger, cloid, child, intent);
                         let (state, write, rejection) = match verdict {
-                            Ok(write) => (WriteState::Pending, Some(write), None),
+                            Ok(write) => {
+                                if recovering && let Write::Cancel { key, .. } = &write {
+                                    ledger.orders.get_mut(key).unwrap().recovery_cancel = true;
+                                }
+                                (WriteState::Pending, Some(write), None)
+                            }
                             Err(rejection) => (WriteState::Settled, None, Some(rejection)),
                         };
                         step.added.push(WriteRecord {

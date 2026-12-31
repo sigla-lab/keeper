@@ -180,7 +180,33 @@ is present, the grid asks for a position stop and pauses instead. A pending
 stop is not evidence of protection. A partial IOC with an active child
 keeps its protection.
 
-Resuming a paused grid requires further work. This package is for replay only.
+## Pause and recovery
+
+A pause withdraws entries and their waiting stops. Exits and active stops
+remain on the book. The grid still accounts for fills and completed rounds.
+Releasing the kill switch leaves it paused. A signed resume waits for all
+entry cancellations and their fills, then confirms leverage and assigns the
+empty cells from the current mark. If a position changed outside the grid,
+the user can end and take over the remaining protection or ask the phone
+to close the position. The grid cannot resume after such a change.
+
+After a restart or a lost connection, Keeper catches up on reports and
+compares the account and the book before opening anything. It looks up
+unanswered writes and records a fresh mark for the grid. A correctly
+placed GTC keeps its key. If an empty cell needs a different entry, Keeper
+withdraws a pending local entry or cancels its resting parent. The grid
+waits for terminal reports, the remaining fills and a new comparison
+before assigning a replacement. A partially filled resting entry keeps
+its remaining order. If the parent was canceled, the grid buys or sells
+only the shortfall, keeping its position stop and placing a cell stop
+when complete. An existing active child stays in place.
+
+The same range rules apply at recovery and resume as at deployment. A
+loss-side mark ends the grid with a notice and hands over the position
+and active stops. A grid that was paused stays paused until the phone
+resumes it. A refusal such as insufficient margin pauses the deployment
+and reports the failed leg. A late candle from before the fresh mark
+cannot trigger a top-up.
 
 Hyperliquid references
 [Tick and lot size](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) ·

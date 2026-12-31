@@ -2455,6 +2455,26 @@ fn a_reconnected_grid_rechecks_the_book_before_repricing_a_single_entry() {
 }
 
 #[test]
+fn a_known_mismatch_does_not_hold_up_what_was_heard() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 10).await;
+        // The user trades by hand while the entries of the grid rest.
+        machine.venue.by_hand(|venue| venue.position = Decimal::ONE);
+        machine.run(&mut program, 700).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+        let ledger = program.engine().ledger("test").unwrap();
+        assert!(ledger.awaiting_comparison().next().is_some());
+        let before = program.engine().store().heard_until().unwrap();
+        machine.run(&mut program, 180).await;
+        let after = program.engine().store().heard_until().unwrap();
+        assert!(after > before, "{before:?} {after:?}");
+    });
+}
+
+#[test]
 fn grid_resume_cannot_admit_an_external_order_in_the_same_market() {
     on_a_made_up_clock(async {
         let machine = grid_machine();

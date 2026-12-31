@@ -1463,10 +1463,12 @@ impl<X: Exchange> Live<X> {
             && self.unbound.is_empty()
             && self.engine.deployments().all(|id| {
                 self.engine.ledger(id).is_none_or(|ledger| {
-                    // With a known mismatch, recovery stays open until the user
-                    // ends the deployment. That must not hold up the others.
-                    (!self.engine.recovering(id) || ledger.has_position_mismatch())
-                        && ledger.awaiting_comparison().next().is_none()
+                    // With a known mismatch, both stay open until the user ends
+                    // the deployment. That must not hold up the others: fills of
+                    // the remainders are read from the time of the order.
+                    is_known_to_differ(ledger)
+                        || !self.engine.recovering(id)
+                            && ledger.awaiting_comparison().next().is_none()
                 })
             });
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
@@ -1973,10 +1975,7 @@ fn is_ending(ledger: &Ledger) -> bool {
 
 /// Whether the deployment is paused because Hyperliquid has something else.
 fn is_known_to_differ(ledger: &Ledger) -> bool {
-    ledger.pause().is_some_and(|pause| {
-        let mut causes = pause.causes.iter();
-        causes.any(|cause| cause.reason == PauseReason::PositionMismatch)
-    })
+    ledger.has_position_mismatch()
 }
 
 fn describe(write: &Write) -> String {

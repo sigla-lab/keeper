@@ -378,11 +378,10 @@ impl Worker {
                     .for_each(|fill| self.emit(Event::Fill(fill)));
             }
             Message::OrderUpdates(updates) => {
-                for update in updates {
-                    if let Some(update) = self.orders.add(update) {
-                        self.emit(Event::OrderUpdate(update));
-                    }
-                }
+                let updates = self.orders.add_all(updates);
+                updates
+                    .into_iter()
+                    .for_each(|update| self.emit(Event::OrderUpdate(update)));
             }
             Message::Candle(WireCandle(candle)) => {
                 let track = self.candles.iter_mut().find(|track| {

@@ -1547,6 +1547,34 @@ fn cancel_external(run: &mut Simulation, key: &str) -> Vec<keeper_engine::Step> 
 }
 
 #[test]
+fn a_grid_that_paused_itself_opens_nothing_after_a_round() {
+    let (_dir, mut run) = on_disk(&params(), "140");
+    candle(&mut run, "129");
+    let entry = run
+        .engine
+        .ledger("grid")
+        .unwrap()
+        .open_orders()
+        .find(|order| order.terms.key.as_str().contains("-open-"))
+        .unwrap()
+        .terms
+        .key
+        .clone();
+    cancel_external(&mut run, entry.as_str());
+    let status = |run: &Simulation| run.engine.deployment("grid").unwrap().status();
+    assert_eq!(status(&run), keeper_engine::Status::Paused);
+    let steps = candle(&mut run, "141");
+    assert_eq!(run.venue.position("ETH"), Decimal::ZERO);
+    assert!(notices(&steps).is_empty(), "{:?}", notices(&steps));
+    let events = run.engine.store().log("grid", 0).unwrap();
+    let has_reopened = events.iter().any(|entry| {
+        matches!(&entry.event.payload, keeper_events::EventPayload::IntentResult(result)
+            if result.key.as_str().contains("-2-open-"))
+    });
+    assert!(!has_reopened, "a pause lets nothing open");
+}
+
+#[test]
 fn an_external_stop_cancellation_is_repaired_only_once_per_position_or_cell() {
     for position in [true, false] {
         let (dir, mut run) = on_disk(&params(), "140");

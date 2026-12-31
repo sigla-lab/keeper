@@ -53,6 +53,7 @@ mod component {
                 serde_json::from_slice(&state).map_err(|error| error.to_string())?;
             let mut effects = Effects::default();
             state.reconcile(params, time, &markets, &armed, &mut effects);
+            state.note_pause(&effects);
             effects.view = Some(state.view());
             Ok(strategy::Output {
                 state: serde_json::to_vec(&state).map_err(|error| error.to_string())?,
@@ -503,6 +504,11 @@ impl State {
         None
     }
 
+    /// Nobody tells the grid about a pause that it asks for itself.
+    fn note_pause(&mut self, effects: &Effects) {
+        self.paused |= matches!(effects.control, Some(Control::Pause(_)));
+    }
+
     fn reconcile(
         &mut self,
         params: &Params,
@@ -695,6 +701,20 @@ impl Strategy for Grid {
         event: &Event,
         effects: &mut Effects,
     ) -> Result<(), String> {
+        state.handle(params, event, effects)?;
+        state.note_pause(effects);
+        Ok(())
+    }
+}
+
+impl State {
+    fn handle(
+        &mut self,
+        params: &Params,
+        event: &Event,
+        effects: &mut Effects,
+    ) -> Result<(), String> {
+        let state = self;
         match &event.payload {
             EventPayload::Start(start) => {
                 if let Some(reason) = state.resume_obstacle() {

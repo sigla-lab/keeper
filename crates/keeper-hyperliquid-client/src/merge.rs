@@ -91,6 +91,17 @@ impl Orders {
                 .is_some_and(|oldest| oldest.time > self.since)
     }
 
+    /// Returns those that are news. When an order is canceled, Hyperliquid reports
+    /// the stop attached to it first, in the same millisecond. That would look as if
+    /// only the stop was gone, so the older order goes first.
+    pub fn add_all(&mut self, mut updates: Vec<OrderUpdate>) -> Vec<OrderUpdate> {
+        updates.sort_by_key(|update| (update.time, update.order_id));
+        updates
+            .into_iter()
+            .filter_map(|update| self.add(update))
+            .collect()
+    }
+
     /// Returns `update` if it is news. What is older than the last one delivered
     /// for the same order is not, and a finished order stays finished.
     pub fn add(&mut self, update: OrderUpdate) -> Option<OrderUpdate> {
@@ -317,6 +328,33 @@ mod tests {
             let expected = is_news.then(|| update.clone());
             assert_eq!(orders.add(update.clone()), expected, "{update:?}");
         }
+    }
+
+    #[test]
+    fn an_order_ends_before_the_stop_attached_to_it() {
+        use OrderStatus::{Canceled, Filled, Open};
+        let of = |order_id, update| OrderUpdate { order_id, ..update };
+        // As testnet sends it. Order 3 opens and fills at once, and 9 came earlier.
+        let updates = vec![
+            of(9, update(199, Open, 5)),
+            of(8, update(200, Canceled, 5)),
+            of(7, update(200, Canceled, 5)),
+            of(3, update(200, Open, 5)),
+            of(3, update(200, Filled, 0)),
+        ];
+        let told = Orders::new(100).add_all(updates);
+        let told: Vec<_> = told
+            .iter()
+            .map(|update| (update.order_id, update.status.unwrap()))
+            .collect();
+        let expected = [
+            (9, Open),
+            (3, Open),
+            (3, Filled),
+            (7, Canceled),
+            (8, Canceled),
+        ];
+        assert_eq!(told, expected);
     }
 
     #[test]

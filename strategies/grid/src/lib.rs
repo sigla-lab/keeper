@@ -53,6 +53,7 @@ mod component {
                 serde_json::from_slice(&state).map_err(|error| error.to_string())?;
             let mut effects = Effects::default();
             state.reconcile(params, time, &markets, &armed, &mut effects);
+            state.note_pause(&effects);
             effects.view = Some(state.view());
             Ok(strategy::Output {
                 state: serde_json::to_vec(&state).map_err(|error| error.to_string())?,
@@ -99,12 +100,24 @@ impl Params {
             return Err("Market class, size precision or leverage has changed".into());
         }
         let mark = decimal(market.mark_price.as_deref().ok_or("Missing start mark")?)?;
-        if mark <= Decimal::ZERO
-            || match self.direction {
-                Direction::Long => mark < self.lower,
-                Direction::Short => mark > self.upper,
-            }
-        {
+        if mark <= Decimal::ZERO {
+            return Err("The start mark is not a price".into());
+        }
+        Ok(mark)
+    }
+
+    /// Whether every cell would open at once, right next to the stop.
+    fn is_on_loss_side(&self, price: Decimal) -> bool {
+        match self.direction {
+            Direction::Long => price < self.lower,
+            Direction::Short => price > self.upper,
+        }
+    }
+
+    /// The mark for a start or a resume, which assign all cells.
+    fn start_mark(&self, markets: &[MarketInfo]) -> Result<Decimal, String> {
+        let mark = self.mark(markets)?;
+        if self.is_on_loss_side(mark) {
             return Err("The start mark is beyond the grid on the loss side".into());
         }
         Ok(mark)
@@ -503,6 +516,27 @@ impl State {
         None
     }
 
+    /// Says once that the price has left the range. The stop speaks for itself.
+    fn note_range(&mut self, params: &Params, price: Decimal, effects: &mut Effects) {
+        let outside = price < params.lower || price > params.upper;
+        let before_stop = match params.direction {
+            Direction::Long => price > params.stop_loss,
+            Direction::Short => price < params.stop_loss,
+        };
+        if outside && !self.outside && before_stop {
+            effects.intents.push(notify(
+                "Grid outside its range",
+                "The grid keeps its orders and position. Trading continues when the price returns.",
+            ));
+        }
+        self.outside = outside;
+    }
+
+    /// Nobody tells the grid about a pause that it asks for itself.
+    fn note_pause(&mut self, effects: &Effects) {
+        self.paused |= matches!(effects.control, Some(Control::Pause(_)));
+    }
+
     fn reconcile(
         &mut self,
         params: &Params,
@@ -515,7 +549,13 @@ impl State {
         if self.paused || effects.control.is_some() {
             return;
         }
-        let mark = match params.mark(markets) {
+        // Without its leverage the grid has not begun, or not begun again.
+        let mark = if self.leverage_pending {
+            params.start_mark(markets)
+        } else {
+            params.mark(markets)
+        };
+        let mark = match mark {
             Ok(mark) => mark,
             Err(reason) => {
                 effects.intents.push(notify("Grid ending", reason));
@@ -524,7 +564,21 @@ impl State {
             }
         };
         self.mark_time = time;
-        self.outside = mark < params.lower || mark > params.upper;
+        self.note_range(params, mark, effects);
+        if params.is_on_loss_side(mark) {
+            // What rests was approved at its price and stays. A top-up at the market
+            // would buy next to the stop, so its cell waits for the price to return.
+            for (index, cell) in self.cells.iter_mut().enumerate() {
+                if cell.phase == Phase::Opening
+                    && !cell.repartitioning
+                    && cell.inventory.as_ref().is_some_and(|i| !i.ended)
+                {
+                    cell.repartitioning = true;
+                    effects.intents.push(cell.withdraw(index));
+                }
+            }
+            return;
+        }
         // If a resting entry must become an IOC, first retire it and its
         // child. The host will compare again before a replacement is priced.
         for (index, cell) in self.cells.iter_mut().enumerate() {
@@ -695,6 +749,20 @@ impl Strategy for Grid {
         event: &Event,
         effects: &mut Effects,
     ) -> Result<(), String> {
+        state.handle(params, event, effects)?;
+        state.note_pause(effects);
+        Ok(())
+    }
+}
+
+impl State {
+    fn handle(
+        &mut self,
+        params: &Params,
+        event: &Event,
+        effects: &mut Effects,
+    ) -> Result<(), String> {
+        let state = self;
         match &event.payload {
             EventPayload::Start(start) => {
                 if let Some(reason) = state.resume_obstacle() {
@@ -702,7 +770,7 @@ impl Strategy for Grid {
                     effects.control = Some(Control::Pause(reason));
                     return Ok(());
                 }
-                let mark = match params.mark(&start.markets) {
+                let mark = match params.start_mark(&start.markets) {
                     Ok(mark) => mark,
                     Err(reason) => {
                         effects.intents.push(notify("Grid could not start", reason));
@@ -910,15 +978,10 @@ impl Strategy for Grid {
                     && candle.close_time > state.mark_time =>
             {
                 let price = decimal(&candle.close)?;
-                let outside = price < params.lower || price > params.upper;
-                let before_stop = match params.direction {
-                    Direction::Long => price > params.stop_loss,
-                    Direction::Short => price < params.stop_loss,
-                };
-                if outside && !state.outside && before_stop {
-                    effects.intents.push(notify("Grid outside its range", "The grid keeps its orders and position. Trading continues when the price returns."));
+                state.note_range(params, price, effects);
+                if params.is_on_loss_side(price) {
+                    return Ok(());
                 }
-                state.outside = outside;
                 for (index, cell) in state.cells.iter_mut().enumerate() {
                     if cell.phase == Phase::Opening
                         && let Some(inventory) = &mut cell.inventory
@@ -934,6 +997,10 @@ impl Strategy for Grid {
                         if cell.filled.is_zero() {
                             inventory.stop_attempt = cell.opening_attempt;
                         }
+                        effects.intents.push(cell.open(index, params, state.size));
+                    } else if cell.phase == Phase::Idle {
+                        // It was on the loss side at the last recovery.
+                        cell.reopen(params, price, candle.close_time);
                         effects.intents.push(cell.open(index, params, state.size));
                     }
                 }

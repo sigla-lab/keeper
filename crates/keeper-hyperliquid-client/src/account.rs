@@ -198,6 +198,29 @@ impl<'de> Deserialize<'de> for Role {
     }
 }
 
+/// How many actions Hyperliquid still takes from an account and its agents before
+/// it slows them down. It counts since the first one, and trading raises the limit:
+/// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits>.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct RequestLimit {
+    #[serde(rename = "nRequestsUsed")]
+    pub used: u64,
+    #[serde(rename = "nRequestsCap")]
+    pub cap: u64,
+    /// Reserved and not used yet.
+    #[serde(rename = "nRequestsSurplus", default)]
+    pub surplus: u64,
+}
+
+impl RequestLimit {
+    #[must_use]
+    pub const fn left(&self) -> u64 {
+        self.cap
+            .saturating_add(self.surplus)
+            .saturating_sub(self.used)
+    }
+}
+
 /// An agent that an account has approved under a name.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,6 +298,24 @@ mod tests {
             let role: Role = read(&format!(r#"{{"role":"{other}"}}"#));
             assert_eq!(role, Role::Other(other.into()));
         }
+    }
+
+    #[test]
+    fn requests_that_are_left_include_reserved_ones() {
+        // The example in Hyperliquid's documentation.
+        let limit: RequestLimit = read(
+            r#"{"cumVlm":"2854574.593578","nRequestsUsed":2890,"nRequestsCap":2864574,"nRequestsSurplus":0}"#,
+        );
+        assert_eq!(limit.left(), 2_861_684);
+        let limit: RequestLimit =
+            read(r#"{"cumVlm":"0.0","nRequestsUsed":10007,"nRequestsCap":10000}"#);
+        assert_eq!(limit.left(), 0);
+        let reserved = RequestLimit {
+            used: 0,
+            cap: 10_000,
+            surplus: 50,
+        };
+        assert_eq!(reserved.left(), 10_050);
     }
 
     #[test]

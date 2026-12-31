@@ -13,9 +13,9 @@ use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use keeper_engine::{
-    Answer, Approved, Circumstances, Command, Durability, EndCheck, Engine, Error, Instruction,
-    Ledger, Loosening, Obstacle, OpenWrites, Origin, Outcome, PauseReason, Request, Step, StopId,
-    Tightening, Verdict, Write, clock as machine,
+    Answer, Approved, Circumstances, Command, Durability, EndCheck, Engine, Envelope, Error,
+    Instruction, Ledger, Loosening, Obstacle, OpenWrites, Origin, Outcome, PauseReason, Request,
+    Step, StopId, Tightening, Verdict, Write, clock as machine,
 };
 use keeper_events::{
     CandleInterval, Decimal, EventPayload, Fill, Intent, IntentKey, IntentOutcome, OrderUpdate,
@@ -392,7 +392,7 @@ impl<X: Exchange> Live<X> {
             .meanwhile(Readings::read(&*exchange, &new.envelope.markets))
             .await??;
         self.check_approval(&readings.approval)??;
-        let markets = readings.facts.check(&new)?;
+        let markets = readings.facts.check(&new, &self.running())?;
         self.approved_fee = readings.approved_fee.or(self.approved_fee);
         let now = loop {
             match self.now() {
@@ -615,7 +615,7 @@ impl<X: Exchange> Live<X> {
                 }
                 self.check_account(readings)?.and_then(|()| {
                     let new = self.new_deployment(command);
-                    new.map_or(Ok(Vec::new()), |new| facts.check(&new))
+                    new.map_or(Ok(Vec::new()), |new| facts.check(&new, &self.running()))
                 })
             }
             Loosening::Resume { envelope, .. } => self
@@ -650,6 +650,19 @@ impl<X: Exchange> Live<X> {
                 Err(NotReady::ClockIsWrong(self.clock.ahead()))
             }
         }))
+    }
+
+    /// The limits of the deployments that have not ended.
+    fn running(&self) -> Vec<&Envelope> {
+        self.engine
+            .deployments()
+            .filter(|id| {
+                self.engine
+                    .deployment(id)
+                    .is_some_and(|it| it.status() != keeper_engine::Status::Ended)
+            })
+            .filter_map(|id| self.engine.envelope(id))
+            .collect()
     }
 
     /// `None` if it is no start, or not one of a strategy that is installed.

@@ -1045,7 +1045,7 @@ fn somebody_elses_order_in_the_market_pauses_the_deployment() {
 #[test]
 fn a_deployment_starts_only_if_everything_is_ready() {
     type Case = (fn(&mut venue::Venue), fn(&NotReady) -> bool);
-    let cases: [Case; 6] = [
+    let cases: [Case; 8] = [
         (
             |venue| venue.position = Decimal::ONE,
             |reason| matches!(reason, NotReady::MarketInUse { by, .. } if by.contains("position")),
@@ -1082,6 +1082,14 @@ fn a_deployment_starts_only_if_everything_is_ready() {
         (
             |venue| venue.mode = FundsMode::Other("portfolioMargin".into()),
             |reason| matches!(reason, NotReady::UnknownFundsMode(_)),
+        ),
+        (
+            |venue| venue.elsewhere = 999,
+            |reason| matches!(reason, NotReady::TooManyOrders { others: 999, .. }),
+        ),
+        (
+            |venue| venue.request_limit.used = 9_999,
+            |reason| matches!(reason, NotReady::TooFewRequests { left: 1, .. }),
         ),
     ];
     for (index, (change, expected)) in cases.into_iter().enumerate() {
@@ -1912,7 +1920,7 @@ fn a_repeat_waits_for_the_first_one() {
 #[test]
 fn a_phone_is_told_why_nothing_starts() {
     type Case = (fn(&mut venue::Venue), Verdict);
-    let cases: [Case; 5] = [
+    let cases: [Case; 7] = [
         (
             |venue| venue.agents[0].valid_until = Some(T0),
             Verdict::NotReady("agent-expired"),
@@ -1924,6 +1932,14 @@ fn a_phone_is_told_why_nothing_starts() {
         (
             |venue| venue.perp = Decimal::from(99),
             Verdict::NotReady("not-enough-funds"),
+        ),
+        (
+            |venue| venue.elsewhere = 999,
+            Verdict::NotReady("too-many-orders"),
+        ),
+        (
+            |venue| venue.request_limit.used = 9_999,
+            Verdict::NotReady("too-few-requests"),
         ),
         (
             |venue| venue.position = Decimal::ONE,
@@ -2350,6 +2366,18 @@ fn a_reset_leaves_the_kill_switch_as_the_user_had_it() {
 }
 
 fn grid_machine() -> Machine {
+    let params = json!({
+        "market":"BTC", "direction":"long", "lower":"48000", "upper":"52000",
+        "grids":2, "investment":"160", "leverage":2, "stop_loss":"44000",
+        "entry_slippage":"0.5", "market_size_decimals":5, "market_max_leverage":40,
+        "maker_rate":"0.00015", "taker_rate":"0.00045",
+        "tier_2_notional":"0", "tier_2_max_leverage":0, "tier_3_notional":"0", "tier_3_max_leverage":0
+    });
+    grid_machine_with(&params, "52000")
+}
+
+/// Starts a grid that may use everything it is given.
+fn grid_machine_with(params: &serde_json::Value, mark: &str) -> Machine {
     static GRID: LazyLock<Arc<Strategy>> = LazyLock::new(|| {
         compile(
             include_str!("../../../../strategies/grid/manifest.json"),
@@ -2358,17 +2386,13 @@ fn grid_machine() -> Machine {
     });
     let strategy = GRID.clone();
     let machine = Machine::new(&strategy);
-    let params = json!({
-            "market":"BTC", "direction":"long", "lower":"48000", "upper":"52000",
-            "grids":2, "investment":"160", "leverage":2, "stop_loss":"44000",
-            "entry_slippage":"0.5", "market_size_decimals":5, "market_max_leverage":40,
-            "maker_rate":"0.00015", "taker_rate":"0.00045",
-            "tier_2_notional":"0", "tier_2_max_leverage":0, "tier_3_notional":"0", "tier_3_max_leverage":0
-        }).to_string();
+    let grids = u32::try_from(params["grids"].as_u64().unwrap()).unwrap();
+    let investment = number(params["investment"].as_str().unwrap());
+    let params = params.to_string();
     let mut new = deployment(strategy.clone(), &params);
-    new.envelope.allocated_usdc = Decimal::from(160);
+    new.envelope.allocated_usdc = investment;
     new.envelope.max_leverage = 2;
-    new.envelope.max_open_orders = 6;
+    new.envelope.max_open_orders = 2 * grids + 2;
     let mut engine = machine.engine();
     engine
         .start(
@@ -2383,13 +2407,48 @@ fn grid_machine() -> Machine {
                 class: keeper_events::MarketClass::Perp,
                 size_decimals: 5,
                 max_leverage: Some(40),
-                mark_price: Some(number("52000")),
+                mark_price: Some(number(mark)),
             }],
             vec![],
         )
         .unwrap();
     drop(engine);
     machine
+}
+
+#[test]
+fn a_hundred_entries_go_out_one_by_one() {
+    on_a_made_up_clock(async {
+        let mut params = json!({
+            "market":"BTC", "direction":"long", "lower":"40000", "upper":"60000",
+            "grids":100, "investment":"5000", "leverage":2, "stop_loss":"35000",
+            "entry_slippage":"0.5", "market_size_decimals":5, "market_max_leverage":40,
+            "maker_rate":"0.00015", "taker_rate":"0.00045"
+        });
+        for tier in ["tier_2", "tier_3"] {
+            params[format!("{tier}_notional")] = json!("0");
+            params[format!("{tier}_max_leverage")] = json!(0);
+        }
+        let machine = grid_machine_with(&params, "61000");
+        machine
+            .venue
+            .by_hand(|venue| (venue.price, venue.perp) = (number("61000"), number("5000")));
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 60).await;
+        assert_eq!(pause_reasons(&program), []);
+        let venue = machine.venue.0.borrow();
+        assert_eq!(venue.open().count(), 200);
+        // Each has a weight of its own, which the client makes it wait for.
+        let sizes: Vec<_> = venue
+            .sent
+            .iter()
+            .filter_map(|(action, ..)| match action {
+                keeper_hyperliquid::Action::Order { orders, .. } => Some(orders.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, [2; 100], "an entry and its stop");
+    });
 }
 
 #[test]

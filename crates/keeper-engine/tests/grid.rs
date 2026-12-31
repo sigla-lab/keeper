@@ -1547,6 +1547,34 @@ fn cancel_external(run: &mut Simulation, key: &str) -> Vec<keeper_engine::Step> 
 }
 
 #[test]
+fn a_grid_that_paused_itself_opens_nothing_after_a_round() {
+    let (_dir, mut run) = on_disk(&params(), "140");
+    candle(&mut run, "129");
+    let entry = run
+        .engine
+        .ledger("grid")
+        .unwrap()
+        .open_orders()
+        .find(|order| order.terms.key.as_str().contains("-open-"))
+        .unwrap()
+        .terms
+        .key
+        .clone();
+    cancel_external(&mut run, entry.as_str());
+    let status = |run: &Simulation| run.engine.deployment("grid").unwrap().status();
+    assert_eq!(status(&run), keeper_engine::Status::Paused);
+    let steps = candle(&mut run, "141");
+    assert_eq!(run.venue.position("ETH"), Decimal::ZERO);
+    assert!(notices(&steps).is_empty(), "{:?}", notices(&steps));
+    let events = run.engine.store().log("grid", 0).unwrap();
+    let has_reopened = events.iter().any(|entry| {
+        matches!(&entry.event.payload, keeper_events::EventPayload::IntentResult(result)
+            if result.key.as_str().contains("-2-open-"))
+    });
+    assert!(!has_reopened, "a pause lets nothing open");
+}
+
+#[test]
 fn an_external_stop_cancellation_is_repaired_only_once_per_position_or_cell() {
     for position in [true, false] {
         let (dir, mut run) = on_disk(&params(), "140");
@@ -3298,64 +3326,140 @@ fn an_acknowledged_cancellation_cannot_release_a_grid_before_the_terminal_report
 }
 
 #[test]
-fn loss_side_recovery_hands_over_the_position_while_the_safe_side_rests() {
+fn a_loss_side_resume_hands_over_the_position_while_the_safe_side_rests() {
     use keeper_engine::Status;
     for (p, start_price, entry, danger, safe) in [
         (params(), "140", "129", "95", "145"),
         (short(), "100", "111", "145", "95"),
     ] {
-        for paused in [false, true] {
-            let (dir, mut run) = on_disk(&p, start_price);
-            candle(&mut run, entry);
-            if paused {
-                pause_grid(&mut run);
-            }
-            let before = run.venue.arrived().len();
-            run.venue.mark("ETH", number(danger), run.now() + 1);
-            let mut run = restart(run, &dir);
-            if paused {
-                assert_eq!(
-                    run.engine.deployment("grid").unwrap().status(),
-                    Status::Paused
-                );
-                resume_grid(&mut run, danger);
-            }
-            assert_eq!(
-                run.engine.deployment("grid").unwrap().status(),
-                Status::Ended
-            );
-            assert_eq!(run.venue.position("ETH").abs(), Decimal::ONE);
-            assert_eq!(run.venue.arrived().len(), before);
-            assert_eq!(run.venue.open_orders().count(), 2);
-            assert!(
-                run.venue
-                    .open_orders()
-                    .all(|o| matches!(o.kind, OrderKind::Trigger(_)))
-            );
-            assert_eq!(
-                run.engine
-                    .ledger("grid")
-                    .unwrap()
-                    .end_receipt()
-                    .unwrap()
-                    .remaining
-                    .as_ref()
-                    .unwrap()
-                    .len(),
-                2
-            );
-        }
+        let (dir, mut run) = on_disk(&p, start_price);
+        candle(&mut run, entry);
+        pause_grid(&mut run);
+        let before = run.venue.arrived().len();
+        run.venue.mark("ETH", number(danger), run.now() + 1);
+        let mut run = restart(run, &dir);
+        let status = |run: &Simulation| run.engine.deployment("grid").unwrap().status();
+        assert_eq!(status(&run), Status::Paused);
+        resume_grid(&mut run, danger);
+        assert_eq!(status(&run), Status::Ended);
+        assert_eq!(run.venue.position("ETH").abs(), Decimal::ONE);
+        assert_eq!(run.venue.arrived().len(), before);
+        assert_eq!(run.venue.open_orders().count(), 2);
+        assert!(
+            run.venue
+                .open_orders()
+                .all(|o| matches!(o.kind, OrderKind::Trigger(_)))
+        );
+        let ledger = run.engine.ledger("grid").unwrap();
+        let receipt = ledger.end_receipt().unwrap();
+        assert_eq!(receipt.remaining.as_ref().unwrap().len(), 2);
+
         let mut run = start_with(&p, start_price);
         pause_grid(&mut run);
         candle(&mut run, safe);
         resume_grid(&mut run, safe);
+        assert_eq!(status(&run), Status::Running);
+        assert_eq!(run.venue.position("ETH"), Decimal::ZERO);
+        assert_eq!(run.venue.open_orders().count(), 8);
+    }
+}
+
+#[test]
+fn a_restart_on_the_loss_side_keeps_the_orders_and_the_grid() {
+    use keeper_engine::Status;
+    for (p, start_price, entry, danger, exit) in [
+        (params(), "140", "129", "95", "141"),
+        (short(), "100", "111", "145", "99"),
+    ] {
+        let (dir, mut run) = on_disk(&p, start_price);
+        candle(&mut run, entry);
+        let book = |run: &Simulation| {
+            let orders = run.venue.open_orders();
+            let mut keys: Vec<_> = orders.map(|order| order.key.clone()).collect();
+            keys.sort();
+            keys
+        };
+        let (before, sent) = (book(&run), run.venue.arrived().len());
+        run.venue.mark("ETH", number(danger), run.now() + 1);
+        // Once is enough to say it, however often the connection drops.
+        let mut run = restart(restart(run, &dir), &dir);
         assert_eq!(
             run.engine.deployment("grid").unwrap().status(),
             Status::Running
         );
+        assert_eq!(book(&run), before);
+        assert_eq!(run.venue.arrived().len(), sent);
+        assert_eq!(told(&run, "Grid outside its range"), 1);
+        // The price comes back, and the round goes on where it was.
+        candle(&mut run, entry);
+        candle(&mut run, exit);
         assert_eq!(run.venue.position("ETH"), Decimal::ZERO);
-        assert_eq!(run.venue.open_orders().count(), 8);
+        assert_eq!(book(&run).len(), 8);
+        assert!(
+            run.engine
+                .deployment("grid")
+                .unwrap()
+                .view()
+                .unwrap()
+                .contains(r#""completed_rounds":1"#)
+        );
     }
+}
+
+#[test]
+fn a_cell_without_an_entry_waits_on_the_loss_side_for_the_price_to_return() {
+    use keeper_engine::Status;
+    use keeper_events::EventPayload;
+    for (p, start, old, danger, back) in [
+        (params(), "125", "126", "95", "115"),
+        (short(), "115", "114", "145", "125"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(Store::open(&dir.path().join("keeper.db")).unwrap()).unwrap();
+        deploy(&mut engine, &p, market(start)).unwrap();
+        let mut venue = venue(start);
+        venue.limit_next_fill_to(number("0.4"));
+        let mut run = Simulation::new(engine, venue, START);
+        run.exchange().unwrap();
+        // The next top-up is still on its way out when the machine stops.
+        let next = flat(START, old);
+        let now = next.close_time;
+        run.engine
+            .handle("grid", now, EventPayload::CandleClosed(next))
+            .unwrap();
+        run.venue.mark("ETH", number(danger), now);
+        let sent = run.venue.arrived().len();
+        let held = run.venue.position("ETH");
+        let mut run = restart(Simulation::new(run.engine, run.venue, now), &dir);
+        assert_eq!(
+            run.engine.deployment("grid").unwrap().status(),
+            Status::Running
+        );
+        let opened = |run: &Simulation| {
+            let sent = &run.venue.arrived()[sent..];
+            sent.iter().filter(|(_, order)| !order.reduce_only).count()
+        };
+        assert_eq!(opened(&run), 0);
+        assert_eq!(run.venue.position("ETH"), held);
+        candle(&mut run, back);
+        assert!(opened(&run) >= 1);
+        assert!(run.venue.position("ETH").abs() > held.abs());
+        run.engine
+            .deployment("grid")
+            .unwrap()
+            .verify(run.engine.store())
+            .unwrap();
+    }
+}
+
+/// How often the user was told `title`.
+fn told(run: &Simulation, title: &str) -> usize {
+    let entries = run.engine.store().log("grid", 0).unwrap();
+    entries
+        .iter()
+        .filter_map(|entry| entry.outcome.as_ref())
+        .filter(|outcome| format!("{outcome:?}").contains(title))
+        .count()
 }
 
 #[test]

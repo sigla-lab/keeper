@@ -13,7 +13,7 @@ use keeper_hyperliquid::{
 };
 use keeper_hyperliquid_client::{
     AccountState, Event, FeedConfig, Fill, FundsMode, Leverage, Market, NamedAgent, OpenOrder,
-    OrderState, OrderUpdate, Position, ReadError, Role, SendError, ServerTime,
+    OrderState, OrderUpdate, Position, ReadError, RequestLimit, Role, SendError, ServerTime,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep};
@@ -53,6 +53,9 @@ pub struct Venue {
     pub leverage: Leverage,
     pub perp: Decimal,
     pub spot: Decimal,
+    /// How many orders the user has in another market.
+    pub elsewhere: u64,
+    pub request_limit: RequestLimit,
     pub mode: FundsMode,
     pub role: Role,
     pub agents: Vec<NamedAgent>,
@@ -102,6 +105,12 @@ impl Fake {
             },
             perp: Decimal::from(1_000),
             spot: Decimal::ZERO,
+            elsewhere: 0,
+            request_limit: RequestLimit {
+                used: 0,
+                cap: 10_000,
+                surplus: 0,
+            },
             mode: FundsMode::Separate,
             role: Role::Agent { user: ACCOUNT },
             agents: vec![NamedAgent {
@@ -536,6 +545,14 @@ impl Exchange for Fake {
                     remaining_size: order.state.update.remaining_size,
                     limit_price: order.state.limit_price,
                 })
+                .chain((0..venue.elsewhere).map(|index| OpenOrder {
+                    order_id: 1_000_000 + index,
+                    cloid: None,
+                    market: "ETH".into(),
+                    side: Side::Buy,
+                    remaining_size: Decimal::ONE,
+                    limit_price: Decimal::ONE,
+                }))
                 .collect()
         })
     }
@@ -571,6 +588,10 @@ impl Exchange for Fake {
 
     async fn spot_usdc(&self) -> Result<Decimal, ReadError> {
         self.read(|venue| venue.spot)
+    }
+
+    async fn request_limit(&self) -> Result<RequestLimit, ReadError> {
+        self.read(|venue| venue.request_limit)
     }
 
     async fn funds_mode(&self) -> Result<FundsMode, ReadError> {

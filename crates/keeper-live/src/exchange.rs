@@ -6,7 +6,7 @@ use keeper_events::{Decimal, Timestamp};
 use keeper_hyperliquid::{Action, Address, Cloid, L1Request, Network, OidOrCloid, Status};
 use keeper_hyperliquid_client::{
     AccountState, Client, Event, Feed, FeedConfig, Fill, FundsMode, Leverage, Market, NamedAgent,
-    OpenOrder, OrderState, ReadError, Role, SendError, ServerTime,
+    OpenOrder, OrderState, ReadError, RequestLimit, Role, SendError, ServerTime,
 };
 
 /// Why an action is not sent that nobody wants any more.
@@ -42,6 +42,7 @@ pub trait Exchange: 'static {
     async fn fills_since(&self, since: Timestamp) -> Read<Vec<Fill>>;
     async fn state(&self) -> Read<AccountState>;
     async fn spot_usdc(&self) -> Read<Decimal>;
+    async fn request_limit(&self) -> Read<RequestLimit>;
     async fn funds_mode(&self) -> Read<FundsMode>;
     async fn mark_price(&self, market: &str) -> Read<Decimal>;
     async fn leverage(&self, market: &str) -> Read<Leverage>;
@@ -150,6 +151,10 @@ impl Exchange for Hyperliquid {
 
     async fn spot_usdc(&self) -> Read<Decimal> {
         self.client.spot_usdc(self.account).await
+    }
+
+    async fn request_limit(&self) -> Read<RequestLimit> {
+        self.client.request_limit(self.account).await
     }
 
     async fn funds_mode(&self) -> Read<FundsMode> {

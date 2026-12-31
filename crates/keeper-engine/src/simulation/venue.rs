@@ -512,6 +512,20 @@ impl SimulatedVenue {
         }
     }
 
+    /// What happens to a resting entry that would fill without enough margin.
+    /// Hyperliquid cancels it alone. Its stop stays on the book, unlike after
+    /// any other cancellation, and no report says so.
+    pub fn cancel_for_margin(&mut self, id: Cloid, now: Timestamp) {
+        for order in &mut self.book {
+            if order.waiting_for == Some(id) {
+                order.waiting_for = None;
+            }
+        }
+        if let Some(index) = self.find(id) {
+            self.cancel(index, "marginCanceled", now);
+        }
+    }
+
     /// A mark moves stops, independently of the trade prices that move limits.
     pub fn mark(&mut self, market: &str, price: Decimal, now: Timestamp) {
         let Some(state) = self.markets.get_mut(market) else {

@@ -1547,6 +1547,41 @@ fn cancel_external(run: &mut Simulation, key: &str) -> Vec<keeper_engine::Step> 
 }
 
 #[test]
+fn an_entry_without_margin_does_not_leave_its_stop_behind() {
+    // Hyperliquid may cancel the entry whole or after a part of it filled.
+    for part in ["0", "0.4"] {
+        let mut run = start("140");
+        if part != "0" {
+            run.venue.limit_next_fill_to(number(part));
+            candle(&mut run, "129");
+        }
+        let filled = run.venue.position("ETH");
+        let entry = order_id(&run, "3-1-open-1");
+        let stop = order_id(&run, "3-1-stop-1");
+        run.venue.cancel_for_margin(entry, run.now() + 1);
+        let steps = run.exchange().unwrap();
+        assert_eq!(status(&run), keeper_engine::Status::Paused);
+        assert!(notices(&steps)[0].contains("marginCanceled"));
+        let ledger = run.engine.ledger("grid").unwrap();
+        assert!(ledger.open_orders().all(|order| order.cloid != stop));
+        assert_eq!(run.venue.open_orders().count(), backstops(&run).len());
+        assert_eq!(run.venue.position("ETH"), filled);
+        // What is held keeps its position stop.
+        assert_eq!(backstops(&run).is_empty(), filled.is_zero());
+
+        resume_grid(&mut run, "140");
+        assert_eq!(status(&run), keeper_engine::Status::Running);
+        let stops = run.venue.open_orders();
+        let stops = stops.filter(|order| matches!(order.kind, OrderKind::Trigger(_)));
+        assert_eq!(
+            stops.count(),
+            4 + backstops(&run).len(),
+            "one for each cell"
+        );
+    }
+}
+
+#[test]
 fn a_grid_that_paused_itself_opens_nothing_after_a_round() {
     let (_dir, mut run) = on_disk(&params(), "140");
     candle(&mut run, "129");

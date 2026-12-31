@@ -175,6 +175,12 @@ Canceling that replacement pauses the grid and gives a warning.
 A replacement that never reached the venue is sent again, up to three
 attempts in all. If it is refused or lost for good, the grid pauses.
 
+A resting entry that would fill without enough margin is canceled by the
+venue with the status `marginCanceled`. Unlike after any other cancellation,
+its waiting stop stays on the book and no report mentions it. The grid
+cancels that stop itself, pauses and says why. A position stop still covers
+a part that filled before.
+
 After a restart, a partial entry following a flat position can be left
 without protection. If comparison confirms that the whole position is such
 a remainder, the grid asks Keeper to close it and end. If other inventory

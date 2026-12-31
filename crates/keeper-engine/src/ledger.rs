@@ -833,7 +833,8 @@ impl Ledger {
         self.deferred_terminals.contains_key(key)
     }
 
-    pub(crate) fn awaiting_entry_cancellation(&self, key: &IntentKey) -> bool {
+    pub(crate) fn awaiting_entry_cancellation(&self, update: &OrderUpdate) -> bool {
+        let key = &update.order;
         if self
             .orders
             .get(key)
@@ -845,7 +846,9 @@ impl Ledger {
         self.orders.get(key).is_some_and(|order| {
             !order.is_over()
                 && !order.terms.reduce_only
-                && (self.order_ids.contains_key(key) || !order.missing.is_zero())
+                && (self.order_ids.contains_key(key)
+                    || !order.missing.is_zero()
+                    || update.remaining_size < order.terms.size)
         })
     }
 

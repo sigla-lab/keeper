@@ -584,7 +584,7 @@ impl Engine {
                     // the parent has no missing fills or unconfirmed remainder.
                     let canceled_entry = account.deployment.manifest().recovery
                         && update.status == OrderStatus::Canceled
-                        && account.ledger.awaiting_entry_cancellation(&update.order);
+                        && account.ledger.awaiting_entry_cancellation(update);
                     if opening_ioc || canceled_entry {
                         let mut ledger = account.ledger.clone();
                         ledger.defer_terminal(update);

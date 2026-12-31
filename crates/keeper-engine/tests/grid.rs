@@ -1922,11 +1922,9 @@ fn replayed_fills_do_not_reprice_a_later_candle() {
     assert_eq!(backstops(&run).len(), 1);
 }
 
-#[test]
-fn a_canceled_child_never_causes_a_second_entry_before_the_parent_is_accounted_for() {
+fn grid_with_spare_margin(mut engine: Engine) -> Simulation {
     // Extra allocation means the margin gate alone cannot catch a duplicate.
     let info = market("140");
-    let mut engine = Engine::open(Store::in_memory().unwrap()).unwrap();
     let params = params().to_string();
     let envelope = Envelope {
         strategy: StrategyVersion::of(&GRID),
@@ -1949,11 +1947,74 @@ fn a_canceled_child_never_causes_a_second_entry_before_the_parent_is_accounted_f
             vec![],
         )
         .unwrap();
-    let mut run = Simulation::new(
+    Simulation::new(
         engine,
         SimulatedVenue::new(vec![info], Fees::default()),
         START,
+    )
+}
+
+#[test]
+fn cancellation_before_the_partial_fill_survives_a_restart_without_an_order_id() {
+    use keeper_events::{EventPayload, OrderStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("keeper.db");
+    let engine = Engine::open(Store::open(&db).unwrap()).unwrap();
+    let mut run = grid_with_spare_margin(engine);
+    // Deliver the placement answers but withhold all opening reports.
+    while let Some(request) = run.engine.next_request(START).unwrap() {
+        let answer = run.venue.send(&request, START);
+        run.engine.answered(START, request.id, answer).unwrap();
+    }
+    while let Some(report) = run.venue.next_report() {
+        assert!(matches!(report.payload, EventPayload::OrderUpdate(update)
+            if update.status == OrderStatus::Open));
+    }
+    let entry = run.venue.arrived()[3].1.clone();
+    assert_eq!(entry.size, Decimal::ONE);
+    let child = entry.attached_stop.unwrap().key;
+    let bar = flat(run.now(), "129");
+    let now = bar.close_time;
+    run.run_until(now).unwrap();
+    run.venue.limit_next_fill_to(number("0.05"));
+    run.venue.candle(&bar);
+    // Hold both reports back. The first evidence of the trade is the
+    // parent's cancellation with 0.95 left after the child is canceled.
+    let open = run.venue.next_report().unwrap().payload;
+    let late = run.venue.next_report().unwrap().payload;
+    cancel_external(&mut run, child.as_str());
+    assert_eq!(run.venue.arrived().len(), 4);
+    assert_eq!(run.venue.position("ETH"), number("0.05"));
+
+    drop(run.engine);
+    let mut engine = Engine::open(Store::open(&db).unwrap()).unwrap();
+    engine.load("grid", GRID.clone()).unwrap();
+    engine.handle("grid", now, open).unwrap();
+    assert!(engine.next_request(now).unwrap().is_none());
+    engine.handle("grid", now, late).unwrap();
+    let mut run = Simulation::new(engine, run.venue, now);
+    run.exchange().unwrap();
+    assert_eq!(run.venue.arrived().len(), 5);
+    assert_eq!(run.venue.position("ETH"), number("0.05"));
+    assert_eq!(view(&run)["cells"][3]["state"], "idle");
+    assert_eq!(
+        run.engine.ledger("grid").unwrap().markets()["ETH"]
+            .holding
+            .size,
+        number("0.05")
     );
+    assert_eq!(backstops(&run).len(), 1);
+    assert_eq!(
+        run.engine.deployment("grid").unwrap().status(),
+        keeper_engine::Status::Paused
+    );
+}
+
+#[test]
+fn a_canceled_child_never_causes_a_second_entry_before_the_parent_is_accounted_for() {
+    let engine = Engine::open(Store::in_memory().unwrap()).unwrap();
+    let mut run = grid_with_spare_margin(engine);
     run.exchange().unwrap();
     let (id, entry) = run.venue.arrived()[3].clone();
     run.engine.bind_order(START, id, 101).unwrap();

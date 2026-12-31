@@ -1,7 +1,7 @@
 use crate::{
     account::{
-        AccountState, FundsMode, Leverage, Market, NamedAgent, OpenOrder, OrderState, Role,
-        SpotState,
+        AccountState, FundsMode, Leverage, Market, NamedAgent, OpenOrder, OrderState, RequestLimit,
+        Role, SpotState,
     },
     event::{Fill, OrderUpdate, TwapFill, WireCandle, decimal},
     limiter::{Limiter, Priority, Reservation},
@@ -234,6 +234,13 @@ impl Client {
         self.0.ask(HEAVY, &InfoRequest::OpenOrders { user }).await
     }
 
+    /// How many actions the account has left.
+    pub async fn request_limit(&self, user: Address) -> Result<RequestLimit, ReadError> {
+        self.0
+            .ask(HEAVY, &InfoRequest::UserRateLimit { user })
+            .await
+    }
+
     /// Leverage and margin mode that the next position in `coin` gets.
     pub async fn leverage(&self, user: Address, coin: &str) -> Result<Leverage, ReadError> {
         #[derive(Deserialize)]
@@ -352,6 +359,9 @@ enum InfoRequest<'a> {
         user: Address,
     },
     OpenOrders {
+        user: Address,
+    },
+    UserRateLimit {
         user: Address,
     },
     ActiveAssetData {

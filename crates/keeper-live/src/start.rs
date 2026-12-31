@@ -8,7 +8,9 @@ use keeper_engine::manifest::Channel;
 use keeper_engine::{Envelope, Strategy};
 use keeper_events::{Decimal, IntentKind, MarketClass, MarketInfo, Position, Timestamp};
 use keeper_hyperliquid::Address;
-use keeper_hyperliquid_client::{FundsMode, Market, NamedAgent, ReadError, Role};
+use keeper_hyperliquid_client::{
+    FundsMode, Market, NamedAgent, OpenOrder, ReadError, RequestLimit, Role,
+};
 
 use crate::builder;
 use crate::exchange::Exchange;
@@ -62,6 +64,19 @@ pub enum NotReady {
     },
     /// Hyperliquid's name for how the account keeps its money.
     UnknownFundsMode(String),
+    /// Hyperliquid would refuse the stops of the deployment once the account has
+    /// so many orders.
+    TooManyOrders {
+        /// What the account may have by then, without the deployment.
+        others: usize,
+        /// What the deployment may add.
+        added: usize,
+    },
+    /// Hyperliquid would slow the account down before all orders are placed.
+    TooFewRequests {
+        needed: u64,
+        left: u64,
+    },
     /// The strategy needs something that this version cannot do.
     NotSupported(&'static str),
 }
@@ -80,6 +95,8 @@ impl NotReady {
             Self::FundsOnSpotSide { .. } => "funds-on-spot-side",
             Self::NotEnoughFunds { .. } => "not-enough-funds",
             Self::UnknownFundsMode(_) => "unknown-funds-mode",
+            Self::TooManyOrders { .. } => "too-many-orders",
+            Self::TooFewRequests { .. } => "too-few-requests",
             Self::NotSupported(_) => "not-supported",
         }
     }
@@ -132,6 +149,17 @@ impl fmt::Display for NotReady {
             Self::UnknownFundsMode(mode) => write!(
                 f,
                 "the account is in the mode {mode:?}, which Keeper does not support"
+            ),
+            Self::TooManyOrders { others, added } => write!(
+                f,
+                "the account may have {others} open orders without this deployment, which \
+                 may add {added}. Hyperliquid refuses stops from {MAX_ORDERS} on: cancel some \
+                 orders or end another deployment first"
+            ),
+            Self::TooFewRequests { needed, left } => write!(
+                f,
+                "the start takes about {needed} requests, and Hyperliquid takes only {left} \
+                 more from this account. Trading 1 USDC adds one"
             ),
             Self::NotSupported(what) => {
                 write!(f, "the strategy needs {what}, which this version cannot do")
@@ -222,7 +250,13 @@ pub struct Facts {
     marks: BTreeMap<String, Decimal>,
     mode: FundsMode,
     spot_usdc: Decimal,
+    request_limit: RequestLimit,
 }
+
+/// From so many open orders on, Hyperliquid refuses orders that only reduce and those
+/// that wait for a trigger. Trading a lot raises how many orders there may be, but
+/// not this.
+const MAX_ORDERS: usize = 1000;
 
 impl Facts {
     pub async fn read(exchange: &impl Exchange, names: &[String]) -> Result<Self, ReadError> {
@@ -245,17 +279,25 @@ impl Facts {
             marks,
             mode: exchange.funds_mode().await?,
             spot_usdc: exchange.spot_usdc().await?,
+            request_limit: exchange.request_limit().await?,
             // Last, because it is what changes most.
             snapshot: Snapshot::take(exchange, []).await?,
         })
     }
 
-    /// Whether `new` can start, and the markets it gets.
-    pub fn check(&self, new: &NewDeployment) -> Result<Vec<MarketInfo>, NotReady> {
+    /// Whether `new` can start next to the deployments in `running`, and the
+    /// markets it gets.
+    pub fn check(
+        &self,
+        new: &NewDeployment,
+        running: &[&Envelope],
+    ) -> Result<Vec<MarketInfo>, NotReady> {
         supported(new)?;
         let infos = self.infos(&new.envelope.markets)?;
         self.check_all_unused(&new.envelope.markets)?;
         self.check_funds(new.envelope.allocated_usdc)?;
+        check_room(&self.snapshot.orders, running, &new.envelope)?;
+        self.check_requests(&new.envelope)?;
         Ok(infos)
     }
 
@@ -336,6 +378,18 @@ impl Facts {
         }
     }
 
+    /// Every order it may have takes a request, an attached stop too, and so does
+    /// the leverage of each market.
+    fn check_requests(&self, envelope: &Envelope) -> Result<(), NotReady> {
+        let markets = u64::try_from(envelope.markets.len()).unwrap_or(u64::MAX);
+        let needed = markets.saturating_add(envelope.max_open_orders.into());
+        let left = self.request_limit.left();
+        if left < needed {
+            return Err(NotReady::TooFewRequests { needed, left });
+        }
+        Ok(())
+    }
+
     fn check_funds(&self, needed: Decimal) -> Result<(), NotReady> {
         let (perp, spot) = (self.snapshot.state.withdrawable, self.spot_usdc);
         let available = match &self.mode {
@@ -355,6 +409,26 @@ impl Facts {
     }
 }
 
+/// Whether the account stays below the limit even if every deployment has as many
+/// orders as it may: one that is paused will want its own back.
+fn check_room(orders: &[OpenOrder], running: &[&Envelope], new: &Envelope) -> Result<(), NotReady> {
+    let count =
+        |envelope: &Envelope| usize::try_from(envelope.max_open_orders).unwrap_or(MAX_ORDERS);
+    let is_ours = |order: &&OpenOrder| {
+        let mut envelopes = running.iter();
+        envelopes.any(|envelope| envelope.markets.contains(&order.market))
+    };
+    let by_hand = orders.iter().filter(|order| !is_ours(order)).count();
+    let others = running
+        .iter()
+        .fold(by_hand, |sum, envelope| sum.saturating_add(count(envelope)));
+    let added = count(new);
+    if others.saturating_add(added) >= MAX_ORDERS {
+        return Err(NotReady::TooManyOrders { others, added });
+    }
+    Ok(())
+}
+
 fn supported(new: &NewDeployment) -> Result<(), NotReady> {
     let manifest = &new.strategy.manifest();
     // The engine reads the same parameters again and refuses those that are wrong.
@@ -369,4 +443,60 @@ fn supported(new: &NewDeployment) -> Result<(), NotReady> {
         return Err(NotReady::NotSupported("quotes"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use keeper_engine::{Hash, StrategyVersion};
+    use keeper_events::Side;
+
+    use super::*;
+
+    fn envelope(market: &str, max_open_orders: u32) -> Envelope {
+        Envelope {
+            strategy: StrategyVersion {
+                id: "grid".into(),
+                version: "0.1.0".into(),
+                publisher: "test".into(),
+                component_hash: Hash::of(b""),
+                manifest_hash: Hash::of(b""),
+            },
+            markets: vec![market.into()],
+            allocated_usdc: Decimal::ONE,
+            max_leverage: 1,
+            max_open_orders,
+            max_drawdown_percent: Decimal::ONE,
+            params_hash: Hash::of(b""),
+        }
+    }
+
+    fn orders(market: &str, count: u64) -> Vec<OpenOrder> {
+        let order = |order_id| OpenOrder {
+            order_id,
+            cloid: None,
+            market: market.into(),
+            side: Side::Buy,
+            remaining_size: Decimal::ONE,
+            limit_price: Decimal::ONE,
+        };
+        (0..count).map(order).collect()
+    }
+
+    #[test]
+    fn what_another_deployment_may_have_counts_and_not_what_it_has() {
+        let (running, new) = (envelope("ETH", 202), envelope("BTC", 202));
+        let check = |by_hand, own| {
+            let mut all = orders("SOL", by_hand);
+            all.extend(orders("ETH", own));
+            check_room(&all, &[&running], &new)
+        };
+        for own in [0, 202] {
+            assert_eq!(check(595, own), Ok(()));
+            let expected = NotReady::TooManyOrders {
+                others: 798,
+                added: 202,
+            };
+            assert_eq!(check(596, own), Err(expected));
+        }
+    }
 }

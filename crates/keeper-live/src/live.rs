@@ -138,6 +138,9 @@ struct Wish {
     readings: Option<Readings>,
     /// The fills of the deployment when reading began.
     fills: Option<u64>,
+    /// A fresh account read disagreed with the book. Wait for the regular
+    /// reconciliation to catch up before reading for this command again.
+    awaiting_comparison: bool,
 }
 
 /// Something for the engine.
@@ -477,6 +480,7 @@ impl<X: Exchange> Live<X> {
                     is_reading: false,
                     readings: None,
                     fills: None,
+                    awaiting_comparison: false,
                 });
             }
         }
@@ -532,7 +536,7 @@ impl<X: Exchange> Live<X> {
                 ..
             } => (self.is_quiet_about(deployment)?, &envelope.markets),
         };
-        if !is_quiet || !self.comparison.is_done_once {
+        if !is_quiet || !self.comparison.is_done_once || wish.awaiting_comparison {
             // Whatever was read is too old by then.
             wish.readings = None;
             return Ok(None);
@@ -546,6 +550,20 @@ impl<X: Exchange> Live<X> {
         // Positions from before a fill would be taken for a change by the user.
         let readings = wish.readings.take().filter(|_| wish.fills == fills);
         if let Some(readings) = readings {
+            if let Loosening::Resume { deployment, .. } = &wish.command.what
+                && self
+                    .engine
+                    .deployment(deployment)
+                    .is_some_and(|d| d.manifest().recovery)
+                && self.engine.ledger(deployment).is_some_and(|ledger| {
+                    !readings.facts.matches_ledger(ledger)
+                        || self.comparison.suspicions.contains_key(deployment)
+                })
+            {
+                wish.awaiting_comparison = true;
+                self.compare_now();
+                return Ok(None);
+            }
             let circumstances = self.circumstances(&wish.command, &readings)?;
             return self.loosen(now, &wish.command, circumstances);
         }
@@ -1744,6 +1762,9 @@ impl<X: Exchange> Live<X> {
         {
             self.comparison.next = Instant::now() + RECONCILE_EVERY;
             self.comparison.earliest = Instant::now() + RECONCILE_AT_MOST_EVERY;
+            if let Some(wish) = self.wishes.front_mut() {
+                wish.awaiting_comparison = false;
+            }
             if !self.comparison.is_done_once {
                 self.comparison.is_done_once = true;
                 self.log("compared positions, orders and leverage with Hyperliquid");

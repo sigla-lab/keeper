@@ -172,6 +172,8 @@ Keeper cancels the other legs, checks the book and position and tries at
 most one reduce-only IOC. A remaining position keeps the deployment paused.
 A canceled stop gets one replacement per cell round or position cycle.
 Canceling that replacement pauses the grid and gives a warning.
+A replacement that never reached the venue is sent again, up to three
+attempts in all. If it is refused or lost for good, the grid pauses.
 
 After a restart, a partial entry following a flat position can be left
 without protection. If comparison confirms that the whole position is such
@@ -188,7 +190,10 @@ Releasing the kill switch leaves it paused. A signed resume waits for all
 entry cancellations and their fills, then confirms leverage and assigns the
 empty cells from the current mark. If a position changed outside the grid,
 the user can end and take over the remaining protection or ask the phone
-to close the position. The grid cannot resume after such a change.
+to close the position. The grid cannot resume after such a change. Nor can
+it resume while an exit or a stop that it already replaced is missing. An
+exit that never reached the venue is sent again during the pause. A position
+stop that the venue removed is placed again on resume.
 
 After a restart or a lost connection, Keeper catches up on reports and
 compares the account and the book before opening anything. It looks up

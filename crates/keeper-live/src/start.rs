@@ -297,6 +297,22 @@ impl Facts {
             .collect()
     }
 
+    /// A resume needs the same book as recovery, including the quantities
+    /// still open. A fill or cancellation may be ahead of its report.
+    pub(crate) fn matches_ledger(&self, ledger: &keeper_engine::Ledger) -> bool {
+        let snapshot = &self.snapshot;
+        ledger
+            .last_fill_at
+            .is_none_or(|time| time <= snapshot.state.time)
+            && crate::reconcile::differences(ledger, snapshot).is_empty()
+            && ledger.open_orders().all(|own| {
+                snapshot.orders.iter().any(|order| {
+                    crate::reconcile::matches(ledger, own, order)
+                        && order.remaining_size == own.terms.size
+                })
+            })
+    }
+
     pub fn check_all_unused(&self, markets: &[String]) -> Result<(), NotReady> {
         let mut markets = markets.iter();
         markets.try_for_each(|market| self.check_unused(market))

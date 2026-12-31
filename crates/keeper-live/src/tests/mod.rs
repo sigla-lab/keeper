@@ -2350,10 +2350,13 @@ fn a_reset_leaves_the_kill_switch_as_the_user_had_it() {
 }
 
 fn grid_machine() -> Machine {
-    let strategy = compile(
-        include_str!("../../../../strategies/grid/manifest.json"),
-        component(Source::Package("keeper-strategy-grid")).unwrap(),
-    );
+    static GRID: LazyLock<Arc<Strategy>> = LazyLock::new(|| {
+        compile(
+            include_str!("../../../../strategies/grid/manifest.json"),
+            component(Source::Package("keeper-strategy-grid")).unwrap(),
+        )
+    });
+    let strategy = GRID.clone();
     let machine = Machine::new(&strategy);
     let params = json!({
             "market":"BTC", "direction":"long", "lower":"48000", "upper":"52000",
@@ -2452,6 +2455,102 @@ fn a_reconnected_grid_rechecks_the_book_before_repricing_a_single_entry() {
 }
 
 #[test]
+fn grid_resume_cannot_admit_an_external_order_in_the_same_market() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let (mut program, remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 10).await;
+        assert_eq!(tell(&mut program, &remote, pause(1)).await, STORED);
+        machine.run(&mut program, 15).await;
+        machine.venue.by_hand(|venue| {
+            venue.rest(&keeper_hyperliquid::Order {
+                asset: 0,
+                is_buy: true,
+                price: "39000".parse().unwrap(),
+                size: "0.001".parse().unwrap(),
+                reduce_only: false,
+                order_type: keeper_hyperliquid::OrderType::Limit {
+                    tif: keeper_hyperliquid::Tif::Gtc,
+                },
+                cloid: None,
+            });
+        });
+        let before = machine.venue.0.borrow().sent.len();
+        let resume = grid_resume(&machine, &program);
+        let verdict = tell(&mut program, &remote, resume).await;
+        assert_ne!(verdict, STORED);
+        machine.run(&mut program, 10).await;
+        assert_eq!(machine.venue.0.borrow().sent.len(), before);
+        assert_eq!(machine.venue.0.borrow().open().count(), 1);
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Paused
+        );
+    });
+}
+
+#[test]
+fn grid_resume_waits_for_an_unreported_exit_or_stop_cancellation() {
+    for leg in ["1-1-close-1", "1-1-stop-1"] {
+        on_a_made_up_clock(async move {
+            let machine = grid_machine();
+            machine.venue.by_hand(|venue| venue.price = number("49000"));
+            let (mut program, remote) = machine.boot_for_phone().await;
+            machine.run(&mut program, 10).await;
+            assert_eq!(tell(&mut program, &remote, pause(1)).await, STORED);
+            machine.run(&mut program, 15).await;
+            let id = program
+                .engine()
+                .ledger("test")
+                .unwrap()
+                .open_orders()
+                .find(|order| order.terms.key.as_str() == leg)
+                .unwrap()
+                .cloid;
+            machine.venue.by_hand(|venue| {
+                venue.silent = true;
+                venue.cancel(id);
+                venue.silent = false;
+            });
+            let before = machine.venue.0.borrow().sent.len();
+            let resume = grid_resume(&machine, &program);
+            let verdict = tell(&mut program, &remote, resume).await;
+            machine.run(&mut program, 10).await;
+            let ledger = program.engine().ledger("test").unwrap();
+            assert!(!ledger.open_orders().any(|o| o.cloid == id));
+            if leg.contains("stop") {
+                assert!(
+                    ledger
+                        .open_orders()
+                        .any(|o| o.terms.key.as_str() == "1-1-stop-replacement")
+                );
+            } else {
+                assert_eq!(machine.venue.0.borrow().sent.len(), before);
+                assert_eq!(
+                    program.engine().deployment("test").unwrap().status(),
+                    keeper_engine::Status::Paused
+                );
+            }
+            assert!(verdict.is_some());
+        });
+    }
+}
+
+fn grid_resume(machine: &Machine, program: &Program) -> Approved {
+    machine.approved(
+        2,
+        program,
+        Loosening::Resume {
+            deployment: "test".into(),
+            envelope: program.engine().envelope("test").unwrap().clone(),
+            pause: program.engine().ledger("test").unwrap().pause().unwrap().id,
+            accept_changed_positions: false,
+        },
+    )
+}
+
+#[test]
 fn only_a_new_phone_approval_resumes_a_paused_grid_at_the_current_mark() {
     on_a_made_up_clock(async {
         let machine = grid_machine();
@@ -2467,16 +2566,7 @@ fn only_a_new_phone_approval_resumes_a_paused_grid_at_the_current_mark() {
         machine.run(&mut program, 10).await;
         assert_eq!(pause_reasons(&program), [PauseReason::Requested]);
         assert_eq!(machine.venue.0.borrow().open().count(), 0);
-        let resume = machine.approved(
-            2,
-            &program,
-            Loosening::Resume {
-                deployment: "test".into(),
-                envelope: program.engine().envelope("test").unwrap().clone(),
-                pause: program.engine().ledger("test").unwrap().pause().unwrap().id,
-                accept_changed_positions: false,
-            },
-        );
+        let resume = grid_resume(&machine, &program);
         assert_eq!(tell(&mut program, &remote, resume.clone()).await, STORED);
         assert_eq!(
             tell(&mut program, &remote, resume).await,

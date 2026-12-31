@@ -157,8 +157,13 @@ struct Cell {
     net: Decimal,
     phase: Phase,
     stop_canceled: bool,
+    #[serde(default)]
+    exit_missing: bool,
     stop_replaced: bool,
     replacement_key: Option<String>,
+    /// How often the replacement was sent again because it never arrived.
+    #[serde(default)]
+    replacement_retries: u8,
     rebuilding: bool,
     repartitioning: bool,
     withdraw_attempt: u8,
@@ -193,6 +198,13 @@ impl Cell {
         // stop, buy only the gap and install a full cell stop on completion.
         // A partial IOC already has its full stop, so retain that key.
         let partial = !self.filled.is_zero();
+        // Repricing a pending top-up replaces the same attempt. A confirmed
+        // shortfall waits for a new candle or an explicit resume.
+        let retries = self
+            .inventory
+            .as_ref()
+            .filter(|i| partial && !i.ended)
+            .map_or(0, |i| i.retries);
         let stop_attempt = if partial {
             self.rebuilding |= self.inventory.is_none() || self.stop_canceled;
             self.inventory
@@ -201,13 +213,14 @@ impl Cell {
         } else {
             self.rebuilding = false;
             self.replacement_key = None;
+            self.replacement_retries = 0;
             self.opening_attempt
         };
         self.stop_canceled = false;
         self.inventory = (partial || self.needs_inventory(params, mark)).then(|| Inventory {
             limit: params.entry_limit(mark),
             stop_attempt,
-            retries: 0,
+            retries,
             ended: false,
             placed_at: time,
         });
@@ -333,7 +346,11 @@ impl Cell {
             self.phase = Phase::Idle;
             return true;
         }
-        self.phase == Phase::Closing && order == self.key(index, "close")
+        if self.phase == Phase::Closing && order == self.key(index, "close") {
+            self.exit_missing = true;
+            return true;
+        }
+        false
     }
 
     fn fill(
@@ -388,7 +405,10 @@ impl Cell {
         size: Decimal,
         intents: &mut Vec<Intent>,
     ) {
-        let key = format!("{index}-{}-stop-replacement", self.round);
+        let mut key = format!("{index}-{}-stop-replacement", self.round);
+        if self.replacement_retries > 0 {
+            key = format!("{key}-{}", self.replacement_retries);
+        }
         self.replacement_key = Some(key.clone());
         self.stop_canceled = false;
         intents.push(params.stop(key, size));
@@ -452,6 +472,30 @@ const MAX_ATTEMPTS: u8 = 3;
 const MAX_TOP_UPS: u8 = 5;
 
 impl State {
+    fn resume_obstacle(&self) -> Option<String> {
+        if self.backstop_disabled && !self.position.is_zero() {
+            return Some(
+                "The position stop is missing. End the grid or close the position.".into(),
+            );
+        }
+        for (index, cell) in self.cells.iter().enumerate() {
+            if cell.exit_missing {
+                return Some(format!(
+                    "Grid cell {index} lost its exit. End the grid or close the position."
+                ));
+            }
+            if cell.stop_canceled
+                && cell.stop_replaced
+                && (cell.phase == Phase::Closing || !cell.filled.is_zero())
+            {
+                return Some(format!(
+                    "Grid cell {index} lost its replacement stop. End the grid or close the position."
+                ));
+            }
+        }
+        None
+    }
+
     fn reconcile(
         &mut self,
         params: &Params,
@@ -477,15 +521,21 @@ impl State {
         // If a resting entry must become an IOC, first retire it and its
         // child. The host will compare again before a replacement is priced.
         for (index, cell) in self.cells.iter_mut().enumerate() {
-            if cell.phase != Phase::Opening || cell.repartitioning || !cell.filled.is_zero() {
+            if cell.phase != Phase::Opening || cell.repartitioning {
                 continue;
             }
-            let immediate = cell.needs_inventory(params, mark);
+            // A partially filled resting parent keeps its place in the book.
+            // A pending IOC for a gap still needs the fresh limit.
+            let partial = !cell.filled.is_zero();
+            if partial && cell.inventory.is_none() {
+                continue;
+            }
+            let immediate = partial || cell.needs_inventory(params, mark);
             if self.leverage_pending {
                 cell.opening_attempt -= 1;
                 cell.reopen(params, mark, time);
             } else if cell.inventory.as_ref().is_some_and(|i| i.ended) {
-                if cell.filled.is_zero() && !immediate {
+                if !immediate {
                     cell.phase = Phase::Idle;
                 }
             } else if cell.inventory.is_some() != immediate
@@ -640,6 +690,11 @@ impl Strategy for Grid {
     ) -> Result<(), String> {
         match &event.payload {
             EventPayload::Start(start) => {
+                if let Some(reason) = state.resume_obstacle() {
+                    effects.intents.push(notify("Grid paused", reason.clone()));
+                    effects.control = Some(Control::Pause(reason));
+                    return Ok(());
+                }
                 let mark = match params.mark(&start.markets) {
                     Ok(mark) => mark,
                     Err(reason) => {
@@ -653,9 +708,12 @@ impl Strategy for Grid {
                 state.outside = mark < params.lower || mark > params.upper;
                 state.leverage_retries = 0;
                 if matches!(start.cause, StartCause::Resumed) {
+                    // The exchange may have removed the position stop.
+                    state.protect(params, effects);
                     for cell in &mut state.cells {
                         if cell.phase == Phase::Idle
-                            || cell.inventory.as_ref().is_some_and(|i| i.ended)
+                            || cell.phase == Phase::Opening
+                                && cell.inventory.as_ref().is_some_and(|i| i.ended)
                         {
                             cell.reopen(params, mark, event.time);
                         }
@@ -674,8 +732,10 @@ impl Strategy for Grid {
                                 filled: Decimal::ZERO,
                                 net: Decimal::ZERO,
                                 stop_canceled: false,
+                                exit_missing: false,
                                 stop_replaced: false,
                                 replacement_key: None,
+                                replacement_retries: 0,
                                 rebuilding: false,
                                 repartitioning: false,
                                 withdraw_attempt: 0,
@@ -713,6 +773,8 @@ impl Strategy for Grid {
                         state.backstop = None;
                         state.protect(params, effects);
                     } else {
+                        state.backstop = None;
+                        state.backstop_disabled = !state.position.is_zero();
                         effects.control = Some(Control::Pause(format!(
                             "Position stop failed: {}",
                             rejection.code
@@ -722,9 +784,45 @@ impl Strategy for Grid {
                     state.backstop_retries = 0;
                 }
             }
+            EventPayload::IntentResult(result)
+                if let IntentOutcome::Rejected(rejection) = &result.outcome
+                    && let Some((index, cell)) =
+                        state.cells.iter_mut().enumerate().find(|(_, cell)| {
+                            cell.replacement_key.as_deref() == Some(&result.key)
+                        }) =>
+            {
+                if rejection.code == "never-arrived"
+                    && cell.replacement_retries < MAX_ATTEMPTS - 1
+                    && (cell.phase == Phase::Closing || !cell.filled.is_zero())
+                {
+                    cell.replacement_retries += 1;
+                    cell.replace_stop(index, params, state.size, &mut effects.intents);
+                    return Ok(());
+                }
+                cell.stop_canceled = true;
+                cell.stop_replaced = true;
+                let message = format!(
+                    "{} was refused. End the grid or close the position.",
+                    result.key
+                );
+                effects.intents.push(notify("Grid paused", message.clone()));
+                effects.control = Some(Control::Pause(message));
+            }
             EventPayload::IntentResult(result) if state.paused => {
-                if matches!(result.outcome, IntentOutcome::Rejected(_)) {
+                if let IntentOutcome::Rejected(rejection) = &result.outcome {
+                    // A pause keeps the exits, so a lost one is sent again. Entries
+                    // wait for the resume.
+                    if rejection.code == "never-arrived"
+                        && (result.key.contains("-close-") || result.key.contains("-cancel-"))
+                        && let Some(retry) = state.retry(params, &result.key)
+                    {
+                        effects.intents.push(retry);
+                        return Ok(());
+                    }
                     for (index, cell) in state.cells.iter_mut().enumerate() {
+                        if cell.phase == Phase::Closing && result.key == cell.key(index, "close") {
+                            cell.exit_missing = true;
+                        }
                         if cell.phase == Phase::Opening && result.key == cell.key(index, "open") {
                             cell.phase = Phase::Idle;
                             cell.repartitioning = false;
@@ -768,6 +866,11 @@ impl Strategy for Grid {
                     } else {
                         let message = format!("{}: {}", result.key, rejection.code);
                         for (index, cell) in state.cells.iter_mut().enumerate() {
+                            if cell.phase == Phase::Closing
+                                && result.key == cell.key(index, "close")
+                            {
+                                cell.exit_missing = true;
+                            }
                             if cell.phase == Phase::Opening && result.key == cell.key(index, "open")
                             {
                                 cell.phase = Phase::Idle;
@@ -788,7 +891,9 @@ impl Strategy for Grid {
                 }
             }
             EventPayload::CandleClosed(candle)
-                if !state.paused && candle.close_time > state.mark_time =>
+                if !state.paused
+                    && !state.leverage_pending
+                    && candle.close_time > state.mark_time =>
             {
                 let price = decimal(&candle.close)?;
                 let outside = price < params.lower || price > params.upper;
@@ -894,18 +999,23 @@ impl Strategy for Grid {
                     if cell.refused_inventory(index, &update.order, &update.detail) {
                         continue;
                     }
+                    // A partial IOC arms its child immediately. A resting
+                    // parent canceled on pause takes its dormant child with it.
+                    let active_ioc = cell.inventory.is_some()
+                        && !cell.filled.is_zero()
+                        && !cell.rebuilding
+                        && matches!(cell.phase, Phase::Opening | Phase::Idle);
                     if update.detail == "canceled"
                         && update.order == cell.key(index, "stop")
-                        && !cell.repartitioning
-                        && !(state.paused && cell.phase == Phase::Opening)
-                        && matches!(cell.phase, Phase::Closing | Phase::Opening)
+                        && (active_ioc
+                            || cell.phase == Phase::Closing
+                            || (cell.phase == Phase::Opening
+                                && !state.paused
+                                && !cell.repartitioning))
                     {
                         cell.stop_canceled = true;
                         let replace = repair(&mut cell.stop_replaced, effects);
-                        if replace
-                            && (cell.phase == Phase::Closing
-                                || cell.inventory.is_some() && !cell.filled.is_zero())
-                        {
+                        if replace && (cell.phase == Phase::Closing || active_ioc) {
                             cell.replace_stop(index, params, state.size, &mut effects.intents);
                         } else if replace && !state.paused {
                             cell.rebuilding = true;
@@ -951,8 +1061,10 @@ impl Strategy for Grid {
             if cell.phase == Phase::CancelingStop && cell.stop_canceled {
                 cell.round += 1;
                 cell.stop_canceled = false;
+                cell.exit_missing = false;
                 cell.stop_replaced = false;
                 cell.replacement_key = None;
+                cell.replacement_retries = 0;
                 cell.rebuilding = false;
                 cell.opening_attempt = 1;
                 cell.withdraw_attempt = 0;
@@ -962,7 +1074,9 @@ impl Strategy for Grid {
                     cell.phase = Phase::Idle;
                 } else {
                     cell.phase = Phase::Opening;
-                    effects.intents.push(cell.open(index, params, state.size));
+                    if !state.leverage_pending {
+                        effects.intents.push(cell.open(index, params, state.size));
+                    }
                 }
             }
         }

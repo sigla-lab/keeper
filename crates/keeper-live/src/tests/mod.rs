@@ -1024,6 +1024,7 @@ fn somebody_elses_order_in_the_market_pauses_the_deployment() {
             state.update.cloid = None;
             state.update.order_id = 7;
             venue.orders.push(venue::Order {
+                attached: None,
                 state,
                 side: own.side,
                 builder_fee: None,
@@ -2348,45 +2349,53 @@ fn a_reset_leaves_the_kill_switch_as_the_user_had_it() {
     }
 }
 
-#[test]
-fn a_restarted_grid_reads_a_fresh_mark_before_sending_waiting_entries() {
-    on_a_made_up_clock(async {
-        let strategy = compile(
+fn grid_machine() -> Machine {
+    static GRID: LazyLock<Arc<Strategy>> = LazyLock::new(|| {
+        compile(
             include_str!("../../../../strategies/grid/manifest.json"),
             component(Source::Package("keeper-strategy-grid")).unwrap(),
-        );
-        let machine = Machine::new(&strategy);
-        let params = json!({
+        )
+    });
+    let strategy = GRID.clone();
+    let machine = Machine::new(&strategy);
+    let params = json!({
             "market":"BTC", "direction":"long", "lower":"48000", "upper":"52000",
             "grids":2, "investment":"160", "leverage":2, "stop_loss":"44000",
             "entry_slippage":"0.5", "market_size_decimals":5, "market_max_leverage":40,
             "maker_rate":"0.00015", "taker_rate":"0.00045",
             "tier_2_notional":"0", "tier_2_max_leverage":0, "tier_3_notional":"0", "tier_3_max_leverage":0
         }).to_string();
-        let mut new = deployment(strategy.clone(), &params);
-        new.envelope.allocated_usdc = Decimal::from(160);
-        new.envelope.max_leverage = 2;
-        new.envelope.max_open_orders = 6;
-        let mut engine = machine.engine();
-        engine
-            .start(
-                Origin::Phone,
-                "test",
-                T0,
-                strategy,
-                new.envelope,
-                &params,
-                vec![keeper_events::MarketInfo {
-                    market: "BTC".into(),
-                    class: keeper_events::MarketClass::Perp,
-                    size_decimals: 5,
-                    max_leverage: Some(40),
-                    mark_price: Some(number("52000")),
-                }],
-                vec![],
-            )
-            .unwrap();
-        drop(engine);
+    let mut new = deployment(strategy.clone(), &params);
+    new.envelope.allocated_usdc = Decimal::from(160);
+    new.envelope.max_leverage = 2;
+    new.envelope.max_open_orders = 6;
+    let mut engine = machine.engine();
+    engine
+        .start(
+            Origin::Phone,
+            "test",
+            T0,
+            strategy,
+            new.envelope,
+            &params,
+            vec![keeper_events::MarketInfo {
+                market: "BTC".into(),
+                class: keeper_events::MarketClass::Perp,
+                size_decimals: 5,
+                max_leverage: Some(40),
+                mark_price: Some(number("52000")),
+            }],
+            vec![],
+        )
+        .unwrap();
+    drop(engine);
+    machine
+}
+
+#[test]
+fn a_restarted_grid_reads_a_fresh_mark_before_sending_waiting_entries() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
         machine.venue.by_hand(|venue| venue.price = number("53000"));
         let mut program = machine.boot().await;
         machine.run(&mut program, 10).await;
@@ -2396,5 +2405,233 @@ fn a_restarted_grid_reads_a_fresh_mark_before_sending_waiting_entries() {
             matches!(&events[1].event.payload, keeper_events::EventPayload::Reconciled{markets,armed} if armed.is_empty() && markets[0].mark_price==Some(number("53000")))
         );
         assert_eq!(machine.venue.0.borrow().orders.len(), 4);
+    });
+}
+
+#[test]
+fn a_reconnected_grid_rechecks_the_book_before_repricing_a_single_entry() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 10).await;
+        assert_eq!(machine.venue.0.borrow().open().count(), 4);
+        machine.venue.by_hand(|venue| {
+            venue.report(keeper_hyperliquid_client::Event::Down {
+                reason: "offline".into(),
+            });
+            venue.price = number("49000");
+            venue.report(keeper_hyperliquid_client::Event::Live);
+        });
+        machine.run(&mut program, 15).await;
+        assert!(!program.engine().recovering("test"));
+        assert_eq!(pause_reasons(&program), []);
+        let ledger = program.engine().ledger("test").unwrap();
+        assert_eq!(ledger.fills, 1);
+        assert!(
+            ledger
+                .open_orders()
+                .any(|o| o.terms.key.as_str() == "0-1-open-1")
+        );
+        assert!(
+            ledger
+                .open_orders()
+                .any(|o| o.terms.key.as_str() == "1-1-close-1")
+        );
+        assert!(
+            !ledger
+                .open_orders()
+                .any(|o| o.terms.key.as_str() == "1-1-open-1")
+        );
+        let events = program.engine().store().log("test", 0).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.event.payload, keeper_events::EventPayload::Start(_)))
+                .count(),
+            1
+        );
+    });
+}
+
+#[test]
+fn a_known_mismatch_does_not_hold_up_what_was_heard() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 10).await;
+        // The user trades by hand while the entries of the grid rest.
+        machine.venue.by_hand(|venue| venue.position = Decimal::ONE);
+        machine.run(&mut program, 700).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::PositionMismatch]);
+        let ledger = program.engine().ledger("test").unwrap();
+        assert!(ledger.awaiting_comparison().next().is_some());
+        let before = program.engine().store().heard_until().unwrap();
+        machine.run(&mut program, 180).await;
+        let after = program.engine().store().heard_until().unwrap();
+        assert!(after > before, "{before:?} {after:?}");
+    });
+}
+
+#[test]
+fn grid_resume_cannot_admit_an_external_order_in_the_same_market() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let (mut program, remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 10).await;
+        assert_eq!(tell(&mut program, &remote, pause(1)).await, STORED);
+        machine.run(&mut program, 15).await;
+        machine.venue.by_hand(|venue| {
+            venue.rest(&keeper_hyperliquid::Order {
+                asset: 0,
+                is_buy: true,
+                price: "39000".parse().unwrap(),
+                size: "0.001".parse().unwrap(),
+                reduce_only: false,
+                order_type: keeper_hyperliquid::OrderType::Limit {
+                    tif: keeper_hyperliquid::Tif::Gtc,
+                },
+                cloid: None,
+            });
+        });
+        let before = machine.venue.0.borrow().sent.len();
+        let resume = grid_resume(&machine, &program);
+        let verdict = tell(&mut program, &remote, resume).await;
+        assert_ne!(verdict, STORED);
+        machine.run(&mut program, 10).await;
+        assert_eq!(machine.venue.0.borrow().sent.len(), before);
+        assert_eq!(machine.venue.0.borrow().open().count(), 1);
+        assert_eq!(
+            program.engine().deployment("test").unwrap().status(),
+            keeper_engine::Status::Paused
+        );
+    });
+}
+
+#[test]
+fn grid_resume_waits_for_an_unreported_exit_or_stop_cancellation() {
+    for leg in ["1-1-close-1", "1-1-stop-1"] {
+        on_a_made_up_clock(async move {
+            let machine = grid_machine();
+            machine.venue.by_hand(|venue| venue.price = number("49000"));
+            let (mut program, remote) = machine.boot_for_phone().await;
+            machine.run(&mut program, 10).await;
+            assert_eq!(tell(&mut program, &remote, pause(1)).await, STORED);
+            machine.run(&mut program, 15).await;
+            let id = program
+                .engine()
+                .ledger("test")
+                .unwrap()
+                .open_orders()
+                .find(|order| order.terms.key.as_str() == leg)
+                .unwrap()
+                .cloid;
+            machine.venue.by_hand(|venue| {
+                venue.silent = true;
+                venue.cancel(id);
+                venue.silent = false;
+            });
+            let before = machine.venue.0.borrow().sent.len();
+            let resume = grid_resume(&machine, &program);
+            let verdict = tell(&mut program, &remote, resume).await;
+            machine.run(&mut program, 10).await;
+            let ledger = program.engine().ledger("test").unwrap();
+            assert!(!ledger.open_orders().any(|o| o.cloid == id));
+            if leg.contains("stop") {
+                assert!(
+                    ledger
+                        .open_orders()
+                        .any(|o| o.terms.key.as_str() == "1-1-stop-replacement")
+                );
+            } else {
+                assert_eq!(machine.venue.0.borrow().sent.len(), before);
+                assert_eq!(
+                    program.engine().deployment("test").unwrap().status(),
+                    keeper_engine::Status::Paused
+                );
+            }
+            assert!(verdict.is_some());
+        });
+    }
+}
+
+fn grid_resume(machine: &Machine, program: &Program) -> Approved {
+    machine.approved(
+        2,
+        program,
+        Loosening::Resume {
+            deployment: "test".into(),
+            envelope: program.engine().envelope("test").unwrap().clone(),
+            pause: program.engine().ledger("test").unwrap().pause().unwrap().id,
+            accept_changed_positions: false,
+        },
+    )
+}
+
+#[test]
+fn only_a_new_phone_approval_resumes_a_paused_grid_at_the_current_mark() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let (mut program, remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 10).await;
+        assert_eq!(tell(&mut program, &remote, pause(1)).await, STORED);
+        machine.run(&mut program, 15).await;
+        assert_eq!(machine.venue.0.borrow().open().count(), 0);
+        drop(program);
+        machine.venue.by_hand(|venue| venue.price = number("49000"));
+        let (mut program, remote) = machine.boot_with_remote().await;
+        machine.run(&mut program, 10).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::Requested]);
+        assert_eq!(machine.venue.0.borrow().open().count(), 0);
+        let resume = grid_resume(&machine, &program);
+        assert_eq!(tell(&mut program, &remote, resume.clone()).await, STORED);
+        assert_eq!(
+            tell(&mut program, &remote, resume).await,
+            Some(Verdict::Repeated(Ok(())))
+        );
+        machine.run(&mut program, 10).await;
+        assert_eq!(pause_reasons(&program), []);
+        let ledger = program.engine().ledger("test").unwrap();
+        assert_eq!(ledger.fills, 1);
+        assert_eq!(ledger.open_orders().count(), 5);
+        assert!(
+            ledger
+                .open_orders()
+                .any(|o| o.terms.key.as_str() == "1-1-close-1")
+        );
+    });
+}
+
+#[test]
+fn a_candle_from_the_disconnection_cannot_trigger_an_inventory_top_up() {
+    on_a_made_up_clock(async {
+        let machine = grid_machine();
+        machine.venue.by_hand(|venue| {
+            venue.price = number("49000");
+            venue.liquidity = Some(number("0.001"));
+        });
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 20).await;
+        assert_eq!(machine.venue.0.borrow().position, number("0.001"));
+        let count = machine.venue.0.borrow().sent.len();
+        machine.venue.by_hand(|venue| {
+            venue.report(keeper_hyperliquid_client::Event::Down {
+                reason: "offline".into(),
+            });
+            venue.price = number("49500");
+        });
+        machine.run(&mut program, 45).await;
+        machine
+            .venue
+            .by_hand(|venue| venue.report(keeper_hyperliquid_client::Event::Live));
+        machine.run(&mut program, 20).await;
+        assert!(!program.engine().recovering("test"));
+        assert_eq!(machine.venue.0.borrow().sent.len(), count);
+        assert_eq!(machine.venue.0.borrow().position, number("0.001"));
+        machine.run(&mut program, 45).await;
+        assert_eq!(machine.venue.0.borrow().position, number("0.00306"));
     });
 }

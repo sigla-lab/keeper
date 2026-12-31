@@ -138,6 +138,9 @@ struct Wish {
     readings: Option<Readings>,
     /// The fills of the deployment when reading began.
     fills: Option<u64>,
+    /// A fresh account read disagreed with the book. Wait for the regular
+    /// reconciliation to catch up before reading for this command again.
+    awaiting_comparison: bool,
 }
 
 /// Something for the engine.
@@ -477,6 +480,7 @@ impl<X: Exchange> Live<X> {
                     is_reading: false,
                     readings: None,
                     fills: None,
+                    awaiting_comparison: false,
                 });
             }
         }
@@ -532,7 +536,7 @@ impl<X: Exchange> Live<X> {
                 ..
             } => (self.is_quiet_about(deployment)?, &envelope.markets),
         };
-        if !is_quiet || !self.comparison.is_done_once {
+        if !is_quiet || !self.comparison.is_done_once || wish.awaiting_comparison {
             // Whatever was read is too old by then.
             wish.readings = None;
             return Ok(None);
@@ -546,6 +550,20 @@ impl<X: Exchange> Live<X> {
         // Positions from before a fill would be taken for a change by the user.
         let readings = wish.readings.take().filter(|_| wish.fills == fills);
         if let Some(readings) = readings {
+            if let Loosening::Resume { deployment, .. } = &wish.command.what
+                && self
+                    .engine
+                    .deployment(deployment)
+                    .is_some_and(|d| d.manifest().recovery)
+                && self.engine.ledger(deployment).is_some_and(|ledger| {
+                    !readings.facts.matches_ledger(ledger)
+                        || self.comparison.suspicions.contains_key(deployment)
+                })
+            {
+                wish.awaiting_comparison = true;
+                self.compare_now();
+                return Ok(None);
+            }
             let circumstances = self.circumstances(&wish.command, &readings)?;
             return self.loosen(now, &wish.command, circumstances);
         }
@@ -563,7 +581,7 @@ impl<X: Exchange> Live<X> {
     }
 
     fn is_quiet_about(&self, id: &str) -> Result<bool, Error> {
-        Ok(!self.engine.recovering(id)
+        Ok(self.engine.settled_for_resume(id)?
             && self.engine.open_writes(id)? == OpenWrites::default()
             && self
                 .engine
@@ -763,6 +781,10 @@ impl<X: Exchange> Live<X> {
             }
             Event::Down { reason } => {
                 self.is_live = false;
+                self.engine.reconnect();
+                self.comparison.recovering.clear();
+                self.comparison.earliest = Instant::now();
+                self.note_stops();
                 self.log(&format!("no connection to Hyperliquid: {reason}"));
             }
             Event::HistoryLost { what } => {
@@ -863,9 +885,12 @@ impl<X: Exchange> Live<X> {
             Event::CandleClosed(candle) => {
                 let key = (candle.market.clone(), candle.interval);
                 self.last_candles.insert(key, candle.open_time);
+                // A backfilled close cannot price an order ahead of a fresh
+                // recovery mark. Fills and order updates still go through.
                 let wanted: Vec<_> = self
                     .engine
                     .deployments()
+                    .filter(|id| !self.engine.recovering(id))
                     .filter(|id| {
                         self.engine.deployment(id).is_some_and(|deployment| {
                             deployment
@@ -1131,6 +1156,9 @@ impl<X: Exchange> Live<X> {
         let Some(now) = self.now() else {
             // Not at the very beginning.
             if self.clock.was_checked() {
+                self.engine.reconnect();
+                self.comparison.recovering.clear();
+                self.note_stops();
                 self.is_live = false;
                 self.is_feed_doubtful = true;
             }
@@ -1434,11 +1462,14 @@ impl<X: Exchange> Live<X> {
             && self.unsorted.is_empty()
             && self.unbound.is_empty()
             && self.engine.deployments().all(|id| {
-                !self.engine.recovering(id)
-                    && self
-                        .engine
-                        .ledger(id)
-                        .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
+                self.engine.ledger(id).is_none_or(|ledger| {
+                    // With a known mismatch, both stay open until the user ends
+                    // the deployment. That must not hold up the others: fills of
+                    // the remainders are read from the time of the order.
+                    is_known_to_differ(ledger)
+                        || !self.engine.recovering(id)
+                            && ledger.awaiting_comparison().next().is_none()
+                })
             });
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
             self.next_progress = Instant::now() + NOTE_PROGRESS_EVERY;
@@ -1734,6 +1765,9 @@ impl<X: Exchange> Live<X> {
         {
             self.comparison.next = Instant::now() + RECONCILE_EVERY;
             self.comparison.earliest = Instant::now() + RECONCILE_AT_MOST_EVERY;
+            if let Some(wish) = self.wishes.front_mut() {
+                wish.awaiting_comparison = false;
+            }
             if !self.comparison.is_done_once {
                 self.comparison.is_done_once = true;
                 self.log("compared positions, orders and leverage with Hyperliquid");
@@ -1941,10 +1975,7 @@ fn is_ending(ledger: &Ledger) -> bool {
 
 /// Whether the deployment is paused because Hyperliquid has something else.
 fn is_known_to_differ(ledger: &Ledger) -> bool {
-    ledger.pause().is_some_and(|pause| {
-        let mut causes = pause.causes.iter();
-        causes.any(|cause| cause.reason == PauseReason::PositionMismatch)
-    })
+    ledger.has_position_mismatch()
 }
 
 fn describe(write: &Write) -> String {

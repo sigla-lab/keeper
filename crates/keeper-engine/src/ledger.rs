@@ -288,6 +288,10 @@ pub struct Order {
     /// Keep the remainder until a comparison begun after the terminal report.
     #[serde(default)]
     pub(crate) awaiting_comparison: bool,
+    /// A cancellation during recovery needs the order's terminal report
+    /// even when a restart separates the answer from that report.
+    #[serde(default)]
+    pub(crate) recovery_cancel: bool,
     /// Nothing more will happen to it, apart from missing fills.
     over: bool,
     /// How often the engine itself has tried to cancel it.
@@ -340,6 +344,7 @@ impl Order {
             change: None,
             missing: Decimal::ZERO,
             awaiting_comparison: false,
+            recovery_cancel: false,
             over: false,
             withdrawals: 0,
             withdrawing: false,
@@ -488,6 +493,17 @@ impl Ledger {
     #[must_use]
     pub fn end_receipt(&self) -> Option<&crate::engine::EndReceipt> {
         self.ending.as_ref().map(|end| &end.receipt)
+    }
+
+    /// Whether it is paused because Hyperliquid has other positions or orders.
+    #[must_use]
+    pub fn has_position_mismatch(&self) -> bool {
+        self.pause().is_some_and(|pause| {
+            pause
+                .causes
+                .iter()
+                .any(|cause| cause.reason == PauseReason::PositionMismatch)
+        })
     }
 
     /// Set while the deployment is paused.
@@ -1104,6 +1120,11 @@ impl Ledger {
                 }
             }
             Write::Cancel { key, .. } => {
+                if rejection.is_some()
+                    && let Some(order) = self.orders.get_mut(key)
+                {
+                    order.recovery_cancel = false;
+                }
                 if own && let Some(order) = self.orders.get_mut(key) {
                     order.withdrawing = false;
                     // If it worked, the end of the order is about to be reported.

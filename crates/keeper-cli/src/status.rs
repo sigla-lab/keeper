@@ -99,6 +99,11 @@ fn describe(out: &mut String, deployment: &DeploymentStatus) -> fmt::Result {
     for reason in deployment.pause_reasons() {
         let reason = match reason {
             PauseReason::Requested => "someone asked for it",
+            PauseReason::PositionMismatch
+                if deployment.resume_after_position_change == Some(false) =>
+            {
+                "Hyperliquid has other positions or orders. This deployment cannot resume. Choose end or close."
+            }
             PauseReason::PositionMismatch => "Hyperliquid has other positions or orders",
             PauseReason::StrategyFailed => "the strategy failed",
             PauseReason::DrawdownLimit => "it lost as much as it may",
@@ -169,9 +174,17 @@ deployment 27a9997721aa170df6f38add8c64ea8c: dca 0.1.0 in BTC, running since 202
         let deployment = &mut snapshot.deployments[0];
         deployment.set_state(DeploymentState::Paused);
         deployment.push_pause_reasons(PauseReason::DrawdownLimit);
+        deployment.resume_after_position_change = Some(false);
+        deployment.push_pause_reasons(PauseReason::PositionMismatch);
         snapshot.kill_switch.as_mut().unwrap().engaged = true;
         let text = text(&snapshot).unwrap();
-        for part in ["ENGAGED since", "PAUSED since", "it lost as much"] {
+        for part in [
+            "ENGAGED since",
+            "PAUSED since",
+            "it lost as much",
+            "cannot resume",
+            "end or close",
+        ] {
             assert!(text.contains(part), "{text}");
         }
     }

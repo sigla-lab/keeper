@@ -351,6 +351,22 @@ impl Cell {
         })
     }
 
+    /// Hyperliquid cancels a resting entry that has no margin left without its
+    /// stop. Nothing would remove that stop from an account without a position.
+    fn release_stop(&self, index: usize, order: &str, detail: &str) -> Option<Intent> {
+        let is_orphan = detail == "marginCanceled"
+            && self.phase == Phase::Opening
+            && self.inventory.is_none()
+            && !self.rebuilding
+            && order == self.key(index, "open");
+        is_orphan.then(|| {
+            Intent::CancelOrder(CancelOrder {
+                key: format!("{index}-{}-release-{}", self.round, self.opening_attempt),
+                order: self.key(index, "stop"),
+            })
+        })
+    }
+
     fn canceled(&mut self, index: usize, order: &str, detail: &str) -> bool {
         if order == self.key(index, "stop") {
             self.stop_canceled = true;
@@ -1072,6 +1088,9 @@ impl State {
                     }
                 }
                 for (index, cell) in state.cells.iter_mut().enumerate() {
+                    effects
+                        .intents
+                        .extend(cell.release_stop(index, &update.order, &update.detail));
                     if cell.repartitioning && update.order == cell.key(index, "open") {
                         cell.repartitioning = false;
                         cell.phase = Phase::Idle;

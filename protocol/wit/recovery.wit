@@ -1,0 +1,20 @@
+package sigla:strategy@0.2.0;
+
+package sigla:recovery@0.1.0 {
+    interface recovery {
+        use sigla:strategy/strategy@0.2.0.{timestamp, market-info, intent-key, output};
+
+        /// Called in place of evaluate after init, once the engine has
+        /// reconciled orders and fills. Armed keys name active protective
+        /// stops on the book, excluding children still waiting for a parent.
+        reconcile: func(
+            state: list<u8>, time: timestamp,
+            markets: list<market-info>, armed: list<intent-key>
+        ) -> result<output, string>;
+    }
+
+    world recovering-strategy-component {
+        include sigla:strategy/strategy-component@0.2.0;
+        export recovery;
+    }
+}

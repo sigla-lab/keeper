@@ -295,8 +295,9 @@ impl Deployment {
         &self.params
     }
 
-    /// No event in the log is behind this position.
-    pub(crate) fn end_of_log(&self) -> u64 {
+    /// The end of the log, including a possible write after a storage error.
+    #[must_use]
+    pub fn end_of_log(&self) -> u64 {
         // If writing an event failed, it may be there all the same.
         self.last.0 + u64::from(self.stale)
     }
@@ -344,11 +345,25 @@ impl Deployment {
         now: Timestamp,
         payload: EventPayload,
     ) -> Result<Vec<Step>, Error> {
+        if matches!(payload, EventPayload::Reconciled { .. }) {
+            return Err(Error::Unexpected(
+                "the engine records its own comparisons".into(),
+            ));
+        }
         if matches!(payload, EventPayload::Liquidation(_)) {
             return Err(Error::Unexpected(
                 "liquidations come from the simulated exchange".into(),
             ));
         }
+        self.take_in(store, now, payload, None)
+    }
+
+    pub(crate) fn reconciled(
+        &mut self,
+        store: &mut Store,
+        now: Timestamp,
+        payload: EventPayload,
+    ) -> Result<Vec<Step>, Error> {
         self.take_in(store, now, payload, None)
     }
 
@@ -709,7 +724,8 @@ fn identity(payload: &EventPayload) -> Option<String> {
         EventPayload::Funding(funding) => {
             Some(format!("funding {} {}", funding.market, funding.time))
         }
-        EventPayload::Start(_)
+        EventPayload::Reconciled { .. }
+        | EventPayload::Start(_)
         | EventPayload::Stop(_)
         | EventPayload::Quote(_)
         | EventPayload::TimerFired(_)

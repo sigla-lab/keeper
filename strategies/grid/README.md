@@ -157,9 +157,30 @@ This example shows a two-cell long grid after one round at 100 → 110.
   `closing` means waiting for the full exit, and `canceling_stop` means the
   exit is complete but its stop has yet to be confirmed canceled.
 
-Position-level protection, stop settlement and resuming a paused grid
-require further work. **A partially filled resting entry does
-not arm its attached stop.** This package is for replay only.
+## Protection
+
+The grid places a position-level stop at the same price as the attached
+stops. It follows the whole position, including a partial fill. A partial
+resting entry leaves its own stop waiting for the parent. Pausing cancels
+entries and their waiting children, keeping the position stop. When the
+position goes flat the venue removes active stops. The next position gets
+a fresh key.
+
+A close outside the range gives one notice until a close back inside.
+An actual stop trigger or fill asks Keeper to end and close the remainder.
+Keeper cancels the other legs, checks the book and position and tries at
+most one reduce-only IOC. A remaining position keeps the deployment paused.
+A canceled stop gets one replacement per cell round or position cycle.
+Canceling that replacement pauses the grid and gives a warning.
+
+After a restart, a partial entry following a flat position can be left
+without protection. If comparison confirms that the whole position is such
+a remainder, the grid asks Keeper to close it and end. If other inventory
+is present, the grid asks for a position stop and pauses instead. A pending
+stop is not evidence of protection. A partial IOC with an active child
+keeps its protection.
+
+Resuming a paused grid requires further work. This package is for replay only.
 
 Hyperliquid references
 [Tick and lot size](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size) ·

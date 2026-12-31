@@ -41,5 +41,6 @@
   "backtest": { "fidelity": "candles", "interval": "1m" },
   "builder_fee": { "tier": "reduced" },
   "resume_after_position_change": false,
-  "wait_for_ioc_fills": true
+  "wait_for_ioc_fills": true,
+  "recovery": true
 }

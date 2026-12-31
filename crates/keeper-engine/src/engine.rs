@@ -291,6 +291,8 @@ struct Account {
     /// A second, independent read is needed to close a changed position.
     /// This evidence expires on restart.
     close_read: Option<(EndCheck, BTreeMap<String, Decimal>)>,
+    /// A fresh comparison is required after every process restart.
+    recovering: bool,
     /// Steps that were not returned yet.
     done: Vec<Step>,
     /// There was an error, so the store may have more than `ledger`.
@@ -311,6 +313,7 @@ pub struct Engine {
     /// Requests that were handed out and not answered yet.
     in_flight: BTreeSet<Cloid>,
     is_clock_trusted: bool,
+    simulated: bool,
     /// Deployments that must never start, as far as that could not be stored.
     barred: BTreeSet<String>,
     installed: Vec<Arc<Strategy>>,
@@ -327,9 +330,14 @@ impl Engine {
             accounts: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             is_clock_trusted: true,
+            simulated: false,
             barred: BTreeSet::new(),
             installed: Vec::new(),
         })
+    }
+
+    pub(crate) const fn simulate(&mut self) {
+        self.simulated = true;
     }
 
     /// Offers a strategy to phones: they can see it, and start it by its hashes. It is
@@ -380,6 +388,8 @@ impl Engine {
     }
 
     /// Continues a deployment after a restart. Call [`Engine::poll`] afterwards.
+    /// For a strategy with recovery enabled, replay reports and look up unknown
+    /// writes before [reconciling](Self::reconcile) the account and the book.
     pub fn load(&mut self, id: &str, strategy: Arc<Strategy>) -> Result<(), Error> {
         if self.accounts.contains_key(id) {
             // What is in memory may be ahead of the store.
@@ -391,6 +401,7 @@ impl Engine {
         self.accounts.insert(
             id.to_owned(),
             Account {
+                recovering: strategy.manifest().recovery && deployment.status() != Status::Ended,
                 deployment,
                 envelope,
                 tag,
@@ -480,6 +491,7 @@ impl Engine {
                 tag,
                 ledger,
                 close_read: None,
+                recovering: false,
                 done: Vec::new(),
                 stale: false,
             },
@@ -547,7 +559,8 @@ impl Engine {
             };
         }
         match &payload {
-            EventPayload::Start(_)
+            EventPayload::Reconciled { .. }
+            | EventPayload::Start(_)
             | EventPayload::Stop(_)
             | EventPayload::IntentResult(_)
             | EventPayload::TimerFired(_)
@@ -562,14 +575,19 @@ impl Engine {
                 }
                 let account = self.account(id)?;
                 if account.deployment.manifest().wait_for_ioc_fills && update.status.is_final() {
-                    if account.ledger.has_deferred_ioc(&update.order) {
+                    if account.ledger.has_deferred_terminal(&update.order) {
                         return self.work(id, now, |_, _| Ok(()));
                     }
-                    if update.status == OrderStatus::Filled
-                        && account.ledger.is_opening_ioc(&update.order)
-                    {
+                    let opening_ioc = update.status == OrderStatus::Filled
+                        && account.ledger.is_opening_ioc(&update.order);
+                    // A replacement entry cannot rely on a cancellation until
+                    // the parent has no missing fills or unconfirmed remainder.
+                    let canceled_entry = account.deployment.manifest().recovery
+                        && update.status == OrderStatus::Canceled
+                        && account.ledger.awaiting_entry_cancellation(update);
+                    if opening_ioc || canceled_entry {
                         let mut ledger = account.ledger.clone();
-                        ledger.defer_ioc(update);
+                        ledger.defer_terminal(update);
                         self.advance(id, now, ledger, &Progress::default())?;
                         return self.work(id, now, |_, _| Ok(()));
                     }
@@ -724,6 +742,12 @@ impl Engine {
                     self.settle(&id, now, record, Some(rejection))?;
                     self.absorb(&id, now)?;
                     continue 'again;
+                }
+                if account.recovering
+                    && ledger.ending.is_none()
+                    && !matches!(write, Write::Cancel { .. })
+                {
+                    continue;
                 }
                 ledger.update_write(&mut write);
                 let is_time_right =
@@ -987,7 +1011,7 @@ impl Engine {
             }
         }
         self.advance(id, now, ledger, &Progress::default())?;
-        if self.account(id)?.ledger.ready_ioc().is_some() {
+        if self.account(id)?.ledger.ready_terminal().is_some() {
             self.absorb(id, now)?;
         }
         Ok(())
@@ -1161,7 +1185,10 @@ impl Engine {
         self.absorb(id, now)?;
         let kill_switch = self.is_stopped();
         let account = self.account(id)?;
-        if account.deployment.status() == Status::Ended || account.ledger.ending.is_some() {
+        if account.recovering
+            || account.deployment.status() == Status::Ended
+            || account.ledger.ending.is_some()
+        {
             return Err(Refusal::WrongState.into());
         }
         Standing::of(&account.ledger, kill_switch).may_resume()?;
@@ -1303,13 +1330,102 @@ impl Engine {
         self.kill_switch
     }
 
+    /// Whether this deployment needs a fresh comparison before sending strategy orders.
+    #[must_use]
+    pub fn recovering(&self, id: &str) -> bool {
+        self.accounts
+            .get(id)
+            .is_some_and(|account| account.recovering && account.ledger.ending.is_none())
+    }
+
+    /// The driver supplies a complete, fresh read after replaying the venue's reports.
+    /// Pending writes are local intentions. They cannot count as protection.
+    pub fn reconcile(
+        &mut self,
+        id: &str,
+        now: Timestamp,
+        positions: &BTreeMap<String, Decimal>,
+        orders: &BTreeMap<Cloid, Decimal>,
+        marks: &BTreeMap<String, Decimal>,
+    ) -> Result<Vec<Step>, Error> {
+        self.refresh(id)?;
+        if !self.recovering(id) {
+            return Ok(Vec::new());
+        }
+        let account = &self.accounts[id];
+        let ledger = &account.ledger;
+        if ledger.cursor != account.deployment.end_of_log()
+            || self.open_writes(id)? != OpenWrites::default()
+            || ledger.orders.values().any(|order| {
+                !order.missing.is_zero()
+                    || order.awaiting_comparison
+                    || order.stage == crate::ledger::Stage::Triggered
+                    || order.is_placed()
+                        && (!order.is_over() && orders.get(&order.cloid) != Some(&order.terms.size))
+            })
+            || ledger.markets.iter().any(|(name, market)| {
+                positions.get(name).copied().unwrap_or_default() != market.holding.size
+            })
+            || ledger.pause().is_some_and(|pause| {
+                pause
+                    .causes
+                    .iter()
+                    .any(|cause| cause.reason == PauseReason::PositionMismatch)
+            })
+        {
+            return Ok(Vec::new());
+        }
+        for cloid in orders.keys() {
+            if !ledger.sent_orders().any(|order| order.cloid == *cloid)
+                && self.owner(*cloid)?.is_some_and(|(owner, _)| owner == id)
+            {
+                return Ok(Vec::new());
+            }
+        }
+        let mut markets = Vec::new();
+        for (name, market) in &ledger.markets {
+            let (Some(&mark), Some(class), Some(size_decimals)) =
+                (marks.get(name), market.class, market.size_decimals)
+            else {
+                return Ok(Vec::new());
+            };
+            if mark <= Decimal::ZERO {
+                return Ok(Vec::new());
+            }
+            bounds::check_number("mark price", mark).map_err(Error::ImplausibleNumber)?;
+            markets.push(MarketInfo {
+                market: name.clone(),
+                class,
+                size_decimals,
+                max_leverage: market.max_leverage,
+                mark_price: Some(mark),
+            });
+        }
+        if markets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let armed = ledger
+            .open_orders()
+            .filter(|order| order.armed())
+            .map(|order| order.terms.key.clone())
+            .collect();
+        let payload = EventPayload::Reconciled { markets, armed };
+        let steps = self.work(id, now, |store, deployment| {
+            deployment.reconciled(store, now, payload).map(drop)
+        })?;
+        self.account(id)?.recovering = false;
+        Ok(steps)
+    }
+
     /// Whether a deployment that is loaded can open anything now.
     #[must_use]
     pub fn may_open(&self, id: &str) -> bool {
         let kill_switch = self.is_stopped();
         self.accounts.get(id).is_some_and(|account| {
             let standing = Standing::of(&account.ledger, kill_switch);
-            account.deployment.status() == Status::Running && standing.may_open().is_ok()
+            !account.recovering
+                && account.deployment.status() == Status::Running
+                && standing.may_open().is_ok()
         })
     }
 
@@ -1454,7 +1570,7 @@ impl Engine {
             }
             // The log acknowledges delivery when read_log applies this event.
             // A restart between recording and applying it uses the same identity.
-            if let Some(update) = account.ledger.ready_ioc() {
+            if let Some(update) = account.ledger.ready_terminal() {
                 let payload = EventPayload::OrderUpdate(update.clone());
                 account.deployment.handle(&mut self.store, now, payload)?;
                 continue;
@@ -1508,7 +1624,27 @@ impl Engine {
             let mut step = Progress::default();
 
             ledger.apply(&entry.event);
-            pause_at_drawdown_limit(&envelope, &mut ledger, now);
+            // A simulated candle can deliver several fills before its close.
+            // Value each at its execution, without changing the mark that the
+            // gate uses. A status report in between has no cash or price effect.
+            let execution = match &entry.event.payload {
+                EventPayload::Fill(fill) if self.simulated => Some(fill),
+                _ => None,
+            };
+            if !self.simulated
+                || matches!(
+                    &entry.event.payload,
+                    EventPayload::Start(_)
+                        | EventPayload::Fill(_)
+                        | EventPayload::Funding(_)
+                        | EventPayload::Liquidation(_)
+                        | EventPayload::Quote(_)
+                        | EventPayload::CandleClosed(_)
+                        | EventPayload::Reconciled { .. }
+                )
+            {
+                pause_at_drawdown_limit(&envelope, &mut ledger, now, execution);
+            }
             match &outcome {
                 Outcome::Failed(failure) => {
                     if let EventPayload::TimerFired(timer) | EventPayload::TimerMissed(timer) =
@@ -1826,7 +1962,7 @@ impl Engine {
     }
 
     fn record_price(&mut self, id: &str, now: Timestamp, mut ledger: Ledger) -> Result<(), Error> {
-        pause_at_drawdown_limit(&self.account(id)?.envelope, &mut ledger, now);
+        pause_at_drawdown_limit(&self.account(id)?.envelope, &mut ledger, now, None);
         self.advance(id, now, ledger, &Progress::default())
     }
 }
@@ -1841,8 +1977,17 @@ fn attached_cloid(tag: Tag, id: &str, write: &Write) -> Option<Cloid> {
         .map(|stop| tag.cloid(id, stop.key.as_str(), 1))
 }
 
-fn pause_at_drawdown_limit(envelope: &Envelope, ledger: &mut Ledger, now: Timestamp) {
-    if ledger.check_drawdown(envelope.allocated_usdc, envelope.max_drawdown_percent) {
+fn pause_at_drawdown_limit(
+    envelope: &Envelope,
+    ledger: &mut Ledger,
+    now: Timestamp,
+    execution: Option<&keeper_events::Fill>,
+) {
+    if ledger.check_drawdown(
+        envelope.allocated_usdc,
+        envelope.max_drawdown_percent,
+        execution,
+    ) {
         let message = format!(
             "the equity fell by {}% from its highest value",
             envelope.max_drawdown_percent.normalize()

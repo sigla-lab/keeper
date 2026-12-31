@@ -2347,3 +2347,54 @@ fn a_reset_leaves_the_kill_switch_as_the_user_had_it() {
         });
     }
 }
+
+#[test]
+fn a_restarted_grid_reads_a_fresh_mark_before_sending_waiting_entries() {
+    on_a_made_up_clock(async {
+        let strategy = compile(
+            include_str!("../../../../strategies/grid/manifest.json"),
+            component(Source::Package("keeper-strategy-grid")).unwrap(),
+        );
+        let machine = Machine::new(&strategy);
+        let params = json!({
+            "market":"BTC", "direction":"long", "lower":"48000", "upper":"52000",
+            "grids":2, "investment":"160", "leverage":2, "stop_loss":"44000",
+            "entry_slippage":"0.5", "market_size_decimals":5, "market_max_leverage":40,
+            "maker_rate":"0.00015", "taker_rate":"0.00045",
+            "tier_2_notional":"0", "tier_2_max_leverage":0, "tier_3_notional":"0", "tier_3_max_leverage":0
+        }).to_string();
+        let mut new = deployment(strategy.clone(), &params);
+        new.envelope.allocated_usdc = Decimal::from(160);
+        new.envelope.max_leverage = 2;
+        new.envelope.max_open_orders = 6;
+        let mut engine = machine.engine();
+        engine
+            .start(
+                Origin::Phone,
+                "test",
+                T0,
+                strategy,
+                new.envelope,
+                &params,
+                vec![keeper_events::MarketInfo {
+                    market: "BTC".into(),
+                    class: keeper_events::MarketClass::Perp,
+                    size_decimals: 5,
+                    max_leverage: Some(40),
+                    mark_price: Some(number("52000")),
+                }],
+                vec![],
+            )
+            .unwrap();
+        drop(engine);
+        machine.venue.by_hand(|venue| venue.price = number("53000"));
+        let mut program = machine.boot().await;
+        machine.run(&mut program, 10).await;
+        assert!(!program.engine().recovering("test"));
+        let events = program.engine().store().log("test", 0).unwrap();
+        assert!(
+            matches!(&events[1].event.payload, keeper_events::EventPayload::Reconciled{markets,armed} if armed.is_empty() && markets[0].mark_price==Some(number("53000")))
+        );
+        assert_eq!(machine.venue.0.borrow().orders.len(), 4);
+    });
+}

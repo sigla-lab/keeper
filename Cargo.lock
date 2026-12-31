@@ -1494,6 +1494,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-recovery-sdk"
+version = "0.0.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "wit-bindgen 0.64.1",
+]
+
+[[package]]
 name = "keeper-strategy-build"
 version = "0.0.0"
 dependencies = [
@@ -1515,7 +1525,7 @@ dependencies = [
 name = "keeper-strategy-grid"
 version = "0.0.0"
 dependencies = [
- "keeper-strategy-sdk",
+ "keeper-recovery-sdk",
  "serde",
  "serde_json",
 ]

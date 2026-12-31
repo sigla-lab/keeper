@@ -200,7 +200,16 @@ impl Engine {
                 .previous_ends
                 .last()
                 .is_some_and(|receipt| receipt.error.as_deref() == Some("position-mismatch"));
-        if end.receipt.close && has_position && !end.closing && (!mismatch || retry) {
+        // A strategy cannot authorize a close on a position known to have
+        // changed, even if it happens to match the old size again.
+        let changed = end.receipt.command.is_none()
+            && ledger.pause().is_some_and(|pause| {
+                pause
+                    .causes
+                    .iter()
+                    .any(|cause| cause.reason == PauseReason::PositionMismatch)
+            });
+        if end.receipt.close && has_position && !end.closing && !changed && (!mismatch || retry) {
             if retry {
                 let current: BTreeMap<_, _> = ledger
                     .markets
@@ -225,7 +234,7 @@ impl Engine {
         } else {
             let receipt = &mut ledger.ending.as_mut().unwrap().receipt;
             if receipt.close && has_position {
-                let error = if mismatch {
+                let error = if mismatch || changed {
                     "position-mismatch"
                 } else {
                     "position-remains"

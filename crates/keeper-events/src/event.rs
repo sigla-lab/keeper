@@ -23,7 +23,7 @@ pub struct Event {
 /// Hyperliquid: the engine drops what it already has in the log. Candles have to
 /// be fed in order.
 ///
-/// Timers come from the engine itself. Nobody else may feed them.
+/// Timers and reconciliation inputs come from the engine itself. Nobody else may feed them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EventPayload {
@@ -39,6 +39,11 @@ pub enum EventPayload {
     Liquidation(Liquidation),
     TimerFired(Timer),
     TimerMissed(Timer),
+    /// Engine-only input to the optional recovery export, recorded after comparison.
+    Reconciled {
+        markets: Vec<MarketInfo>,
+        armed: Vec<IntentKey>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

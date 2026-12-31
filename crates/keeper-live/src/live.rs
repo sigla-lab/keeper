@@ -169,6 +169,7 @@ struct Comparison {
     endings: Vec<EndCheck>,
     /// Only orders already ended when the read began can be confirmed by it.
     remainders: BTreeMap<String, Vec<IntentKey>>,
+    recovering: BTreeMap<String, u64>,
 }
 
 /// A deployment that may differ from what Hyperliquid has.
@@ -332,6 +333,7 @@ impl<X: Exchange> Live<X> {
                 suspicions: BTreeMap::new(),
                 endings: Vec::new(),
                 remainders: BTreeMap::new(),
+                recovering: BTreeMap::new(),
             },
             approved_fee: None,
             is_reading_fee: false,
@@ -561,7 +563,8 @@ impl<X: Exchange> Live<X> {
     }
 
     fn is_quiet_about(&self, id: &str) -> Result<bool, Error> {
-        Ok(self.engine.open_writes(id)? == OpenWrites::default()
+        Ok(!self.engine.recovering(id)
+            && self.engine.open_writes(id)? == OpenWrites::default()
             && self
                 .engine
                 .ledger(id)
@@ -1431,9 +1434,11 @@ impl<X: Exchange> Live<X> {
             && self.unsorted.is_empty()
             && self.unbound.is_empty()
             && self.engine.deployments().all(|id| {
-                self.engine
-                    .ledger(id)
-                    .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
+                !self.engine.recovering(id)
+                    && self
+                        .engine
+                        .ledger(id)
+                        .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
             });
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
             self.next_progress = Instant::now() + NOTE_PROGRESS_EVERY;
@@ -1513,10 +1518,30 @@ impl<X: Exchange> Live<X> {
                     .map(|order| (order.cloid, ledger.order_id(&order.terms.key)))
             })
             .collect();
+        self.comparison.recovering = self
+            .engine
+            .deployments()
+            .filter(|id| self.engine.recovering(id))
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    self.engine.deployment(id).unwrap().end_of_log(),
+                )
+            })
+            .collect();
+        let recovery_markets = self
+            .comparison
+            .recovering
+            .keys()
+            .flat_map(|id| self.engine.envelope(id).unwrap().markets.clone())
+            .collect();
         let exchange = self.exchange.clone();
         self.work.push(
             async move {
-                Done::Compared(Snapshot::compare(&*exchange, markets, known, remainders).await)
+                Done::Compared(
+                    Snapshot::compare(&*exchange, markets, known, remainders, recovery_markets)
+                        .await,
+                )
             }
             .boxed_local(),
         );
@@ -1695,7 +1720,18 @@ impl<X: Exchange> Live<X> {
                 !is_known_to_differ(ledger) && ledger.awaiting_comparison().next().is_some()
             })
         });
-        if self.comparison.suspicions.is_empty() && self.unbound.is_empty() && !needs_comparison {
+        let needs_recovery = self.engine.deployments().any(|id| {
+            self.engine.recovering(id)
+                && self
+                    .engine
+                    .ledger(id)
+                    .is_some_and(|ledger| !is_known_to_differ(ledger))
+        });
+        if self.comparison.suspicions.is_empty()
+            && self.unbound.is_empty()
+            && !needs_comparison
+            && !needs_recovery
+        {
             self.comparison.next = Instant::now() + RECONCILE_EVERY;
             self.comparison.earliest = Instant::now() + RECONCILE_AT_MOST_EVERY;
             if !self.comparison.is_done_once {
@@ -1709,7 +1745,9 @@ impl<X: Exchange> Live<X> {
     }
 
     fn confirm_endings(&mut self, now: Timestamp, snapshot: &Snapshot) {
-        if self.comparison.endings.is_empty() || !self.is_live {
+        if (self.comparison.endings.is_empty() && self.comparison.recovering.is_empty())
+            || !self.is_live
+        {
             return;
         }
         let positions = snapshot
@@ -1733,6 +1771,34 @@ impl<X: Exchange> Live<X> {
                 Some((cloid, order.remaining_size))
             })
             .collect();
+        for (id, sequence) in std::mem::take(&mut self.comparison.recovering) {
+            if !self.unbound.is_empty()
+                || self.comparison.suspicions.contains_key(&id)
+                || self
+                    .engine
+                    .deployment(&id)
+                    .is_none_or(|deployment| deployment.end_of_log() != sequence)
+                || self.engine.ledger(&id).is_none_or(|ledger| {
+                    ledger
+                        .last_fill_at
+                        .is_some_and(|time| time > snapshot.state.time)
+                        || ledger
+                            .markets()
+                            .values()
+                            .any(|market| market.price_at() > snapshot.state.time)
+                        || !differences(ledger, snapshot).is_empty()
+                })
+            {
+                continue;
+            }
+            match self
+                .engine
+                .reconcile(&id, now, &positions, &orders, &snapshot.marks)
+            {
+                Ok(steps) => self.report_steps(&id, &steps),
+                Err(error) => self.trouble(&error.to_string()),
+            }
+        }
         for check in std::mem::take(&mut self.comparison.endings) {
             let id = &check.deployment;
             if self.engine.ledger(id).is_some_and(|ledger| {

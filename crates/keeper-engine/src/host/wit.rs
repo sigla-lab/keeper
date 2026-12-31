@@ -15,6 +15,16 @@ wasmtime::component::bindgen!({
 use exports::sigla::strategy::strategy as wit;
 pub(super) use wit::{Control, Output, Setup};
 
+pub(super) mod recovery {
+    wasmtime::component::bindgen!({
+        path: "../../protocol/wit",
+        world: "sigla:recovery/recovering-strategy-component@0.1.0",
+        with: {
+            "sigla:strategy/strategy@0.2.0": super::exports::sigla::strategy::strategy,
+        },
+    });
+}
+
 // ---- In ----
 
 pub(super) fn event(event: &Event) -> wit::Event {
@@ -101,6 +111,7 @@ pub(super) fn event(event: &Event) -> wit::Event {
             trade_id: fill.trade_id,
             time: fill.time,
         }),
+        From::Reconciled { .. } => unreachable!("recovery has its own export"),
         From::Liquidation(_) => {
             unreachable!("the engine settles liquidations without evaluating the strategy")
         }
@@ -121,7 +132,7 @@ pub(super) fn event(event: &Event) -> wit::Event {
     }
 }
 
-fn market_info(info: &events::MarketInfo) -> wit::MarketInfo {
+pub(super) fn market_info(info: &events::MarketInfo) -> wit::MarketInfo {
     wit::MarketInfo {
         market: info.market.clone(),
         class: match info.class {

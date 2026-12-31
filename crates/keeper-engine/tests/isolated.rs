@@ -466,3 +466,43 @@ fn leverage_changes_reprice_positions_and_resting_orders_atomically() {
         "19750"
     );
 }
+
+#[test]
+fn only_a_full_reduce_only_ioc_can_close_below_the_minimum() {
+    for (size, close, tif, allowed) in [
+        ("0.05", true, TimeInForce::Ioc, true),
+        ("0.04", true, TimeInForce::Ioc, false),
+        ("0.05", true, TimeInForce::Gtc, false),
+        ("0.05", false, TimeInForce::Ioc, false),
+    ] {
+        let mut venue = zero_fee_account("100");
+        send(
+            &mut venue,
+            3,
+            order(Side::Sell, "0.95".parse().unwrap(), Decimal::from(99), true),
+            3,
+        );
+        assert_eq!(venue.position("BTC"), "0.05".parse().unwrap());
+        let mut write = order(Side::Sell, size.parse().unwrap(), Decimal::from(99), close);
+        let Write::Place(PlaceOrder {
+            kind: OrderKind::Limit(limit),
+            ..
+        }) = &mut write
+        else {
+            unreachable!()
+        };
+        limit.time_in_force = tif;
+        let answer = venue.send(
+            &Request {
+                id: HexBytes([4; 16]),
+                attached_cloid: None,
+                write,
+                submitted_at: 4,
+                nonce: 4,
+            },
+            4,
+        );
+        assert_eq!(answer == Answer::Accepted, allowed);
+        assert_eq!(venue.position("BTC").is_zero(), allowed);
+    }
+}

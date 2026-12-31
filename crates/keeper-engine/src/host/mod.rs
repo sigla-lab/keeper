@@ -9,7 +9,7 @@ mod wit;
 
 use std::fmt;
 
-use keeper_events::{Event, Intent};
+use keeper_events::{Event, EventPayload, Intent};
 use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, Trap};
@@ -18,6 +18,7 @@ use crate::manifest::{Declared, Manifest};
 use crate::package::{Hash, Package};
 use limiter::Limiter;
 use wit::StrategyComponentPre;
+use wit::recovery::RecoveringStrategyComponentPre;
 
 /// What one evaluation may use up: creating the instance, `init` and `evaluate`
 /// together.
@@ -172,14 +173,28 @@ impl StrategyHost {
             // The linker stays empty: a component that imports anything at all,
             // such as a clock, is refused here.
             let linker = Linker::new(&self.engine);
-            StrategyComponentPre::new(linker.instantiate_pre(&component)?)
+            let pre = linker.instantiate_pre(&component)?;
+            let export = component.get_export_index(None, "sigla:recovery/recovery@0.1.0");
+            if export.is_some() != package.manifest.recovery {
+                return Err(wasmtime::Error::msg(
+                    "recovery export does not match the manifest",
+                ));
+            }
+            let recovery = package
+                .manifest
+                .recovery
+                .then(|| RecoveringStrategyComponentPre::new(pre.clone()))
+                .transpose()?;
+            Ok((StrategyComponentPre::new(pre)?, recovery))
         };
+        let (component, recovery) = compile().map_err(InvalidComponent)?;
         Ok(Strategy {
             manifest: package.manifest.clone(),
             manifest_text: package.manifest_text.clone(),
             manifest_hash: package.manifest_hash,
             component_hash: package.component_hash,
-            component: compile().map_err(InvalidComponent)?,
+            component,
+            recovery,
             limits: self.limits,
         })
     }
@@ -192,6 +207,7 @@ pub struct Strategy {
     pub(crate) manifest_hash: Hash,
     pub(crate) component_hash: Hash,
     component: StrategyComponentPre<Limiter>,
+    recovery: Option<RecoveringStrategyComponentPre<Limiter>>,
     limits: Limits,
 }
 
@@ -328,6 +344,33 @@ impl<'a> Run<'a> {
         state: &[u8],
         event: &Event,
     ) -> Result<wit::Output, Stopped> {
+        if let EventPayload::Reconciled { markets, armed } = &event.payload {
+            let component = self.strategy.recovery.as_ref().ok_or_else(|| {
+                Stopped::Failed(FailureKind::Error, "missing recovery export".into())
+            })?;
+            let instance = component.instantiate(&mut self.store).map_err(|error| {
+                match error.downcast_ref::<Trap>() {
+                    Some(_) => trapped(&error),
+                    None => Stopped::Broke(error),
+                }
+            })?;
+            let setup = wit::recovery::exports::sigla::strategy::strategy::Setup {
+                params: params.to_owned(),
+                script: None,
+            };
+            instance
+                .sigla_strategy_strategy()
+                .call_init(&mut self.store, &setup)
+                .map_err(|error| trapped(&error))?
+                .map_err(|message| Stopped::Failed(FailureKind::Error, message))?;
+            let markets: Vec<_> = markets.iter().map(wit::market_info).collect();
+            let armed: Vec<_> = armed.iter().map(ToString::to_string).collect();
+            return instance
+                .sigla_recovery_recovery()
+                .call_reconcile(&mut self.store, state, event.time, &markets, &armed)
+                .map_err(|error| trapped(&error))?
+                .map_err(|message| Stopped::Failed(FailureKind::Error, message));
+        }
         self.init(params)?
             .sigla_strategy_strategy()
             .call_evaluate(&mut self.store, state, &wit::event(event))

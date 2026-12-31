@@ -67,6 +67,9 @@ pub struct Manifest {
     /// Deliver a filled opening IOC's terminal report after its fills.
     #[serde(default)]
     pub wait_for_ioc_fills: bool,
+    /// The component exports the independent recovery interface.
+    #[serde(default)]
+    pub recovery: bool,
 }
 
 const fn allow_recovery() -> bool {

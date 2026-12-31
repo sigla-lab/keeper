@@ -751,7 +751,10 @@ impl Engine {
                 if account.recovering
                     && ledger.ending.is_none()
                     && !matches!(write, Write::Cancel { .. })
-                    && (!account.protection_checked || !write.reduces_risk())
+                    // A known mismatch keeps the comparison from ever passing.
+                    // What protects the position cannot wait for that.
+                    && (!(account.protection_checked || ledger.has_position_mismatch())
+                        || !write.reduces_risk())
                 {
                     continue;
                 }
@@ -1208,12 +1211,7 @@ impl Engine {
             return Err(Refusal::WrongState.into());
         }
         Standing::of(&account.ledger, kill_switch).may_resume()?;
-        let known_mismatch = account.ledger.pause().is_some_and(|pause| {
-            pause
-                .causes
-                .iter()
-                .any(|cause| cause.reason == PauseReason::PositionMismatch)
-        });
+        let known_mismatch = account.ledger.has_position_mismatch();
         if known_mismatch && !account.deployment.manifest().resume_after_position_change {
             return Err(Refusal::PositionMismatch.into());
         }
@@ -1429,12 +1427,7 @@ impl Engine {
             || ledger.markets.iter().any(|(name, market)| {
                 positions.get(name).copied().unwrap_or_default() != market.holding.size
             })
-            || ledger.pause().is_some_and(|pause| {
-                pause
-                    .causes
-                    .iter()
-                    .any(|cause| cause.reason == PauseReason::PositionMismatch)
-            })
+            || ledger.has_position_mismatch()
         {
             return Ok(Vec::new());
         }

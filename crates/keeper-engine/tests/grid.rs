@@ -1818,6 +1818,119 @@ fn a_position_stop_that_the_exchange_removed_is_back_after_a_resume() {
     assert_eq!(stops, 1);
 }
 
+fn status(run: &Simulation) -> keeper_engine::Status {
+    run.engine.deployment("grid").unwrap().status()
+}
+
+fn entries(run: &Simulation) -> usize {
+    run.venue.open_orders().filter(|o| !o.reduce_only).count()
+}
+
+/// The stops of single cells that protect something now.
+fn armed_cell_stops(run: &Simulation) -> usize {
+    let ledger = run.engine.ledger("grid").unwrap();
+    ledger
+        .open_orders()
+        .filter(|o| matches!(&o.terms.kind, OrderKind::Trigger(t) if !t.position_level))
+        .filter(|o| !o.waiting_for_parent())
+        .count()
+}
+
+#[test]
+fn a_mismatch_found_while_reconnecting_does_not_hold_back_protection() {
+    let mut run = start("140");
+    run.engine.reconnect();
+    run.venue.limit_next_fill_to(number("0.4"));
+    run.venue.candle(&flat(run.now(), "129"));
+    let _ = run
+        .engine
+        .pause(
+            "grid",
+            run.now(),
+            keeper_engine::PauseReason::PositionMismatch,
+            "position changed",
+        )
+        .unwrap();
+    run.exchange().unwrap();
+    assert_eq!(run.venue.position("ETH"), number("0.4"));
+    assert_eq!(entries(&run), 0);
+    let stops = run.venue.open_orders().filter(|o| o.reduce_only).count();
+    assert_eq!(stops, 1);
+}
+
+#[test]
+fn a_pause_while_an_entry_is_rebuilt_does_not_strand_the_cell() {
+    let mut run = start("140");
+    let now = run.now() + 1;
+    let stop = order_id(&run, "3-1-stop-1");
+    run.venue.cancel_external(stop, now);
+    let report = run.venue.next_report().unwrap();
+    run.engine.handle("grid", now, report.payload).unwrap();
+    pause_grid(&mut run);
+    assert_eq!(entries(&run), 0);
+    run.run_until(now).unwrap();
+    resume_grid(&mut run, "140");
+    assert_eq!(status(&run), keeper_engine::Status::Running);
+    assert_eq!(entries(&run), 4);
+}
+
+#[test]
+fn the_stop_of_a_topped_up_entry_is_replaced_under_a_new_key() {
+    let mut run = start("140");
+    run.venue.limit_next_fill_to(number("0.4"));
+    candle(&mut run, "129");
+    pause_grid(&mut run);
+    resume_grid(&mut run, "129");
+    assert_eq!(run.venue.position("ETH"), Decimal::ONE);
+    assert_eq!(armed_cell_stops(&run), 1);
+    let steps = cancel_external(&mut run, "3-1-stop-replacement");
+    assert_eq!(notices(&steps).len(), 1);
+    assert_eq!(armed_cell_stops(&run), 1);
+    candle(&mut run, "141");
+    assert_eq!(view(&run)["completed_rounds"], 1);
+    assert_eq!(entries(&run), 4);
+}
+
+#[test]
+fn a_refused_stop_cancellation_is_made_up_for_on_resume() {
+    let mut run = start("140");
+    candle(&mut run, "119");
+    assert_eq!(run.venue.position("ETH"), Decimal::TWO);
+    let rise = flat(run.now(), "131");
+    let now = rise.close_time;
+    run.venue.candle(&rise);
+    while let Some(report) = run.venue.next_report() {
+        run.engine.handle("grid", now, report.payload).unwrap();
+    }
+    let request = run.engine.next_request(now).unwrap().unwrap();
+    assert!(matches!(request.write, keeper_engine::Write::Cancel { .. }));
+    let refusal = keeper_engine::Answer::Rejected {
+        code: "rate-limited".into(),
+        message: "too many requests".into(),
+    };
+    run.engine.answered(now, request.id, refusal).unwrap();
+    run.run_until(now).unwrap();
+    assert_eq!(status(&run), keeper_engine::Status::Paused);
+    assert_eq!(armed_cell_stops(&run), 2);
+    resume_grid(&mut run, "131");
+    assert_eq!(status(&run), keeper_engine::Status::Running);
+    assert_eq!(armed_cell_stops(&run), 1);
+    assert_eq!(entries(&run), 3);
+}
+
+#[test]
+fn a_pause_after_a_rebuilt_entry_filled_in_part_can_be_resumed() {
+    let mut run = start("140");
+    cancel_external(&mut run, "3-1-stop-1");
+    run.venue.limit_next_fill_to(number("0.4"));
+    candle(&mut run, "129");
+    pause_grid(&mut run);
+    resume_grid(&mut run, "129");
+    assert_eq!(status(&run), keeper_engine::Status::Running);
+    assert_eq!(run.venue.position("ETH"), Decimal::ONE);
+    assert_eq!(armed_cell_stops(&run), 1);
+}
+
 fn order_id(run: &Simulation, key: &str) -> keeper_hyperliquid::Cloid {
     let ledger = run.engine.ledger("grid").unwrap();
     ledger

@@ -495,6 +495,17 @@ impl Ledger {
         self.ending.as_ref().map(|end| &end.receipt)
     }
 
+    /// Whether it is paused because Hyperliquid has other positions or orders.
+    #[must_use]
+    pub fn has_position_mismatch(&self) -> bool {
+        self.pause().is_some_and(|pause| {
+            pause
+                .causes
+                .iter()
+                .any(|cause| cause.reason == PauseReason::PositionMismatch)
+        })
+    }
+
     /// Set while the deployment is paused.
     #[must_use]
     pub const fn pause(&self) -> Option<&Pause> {

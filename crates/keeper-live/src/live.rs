@@ -1462,11 +1462,12 @@ impl<X: Exchange> Live<X> {
             && self.unsorted.is_empty()
             && self.unbound.is_empty()
             && self.engine.deployments().all(|id| {
-                !self.engine.recovering(id)
-                    && self
-                        .engine
-                        .ledger(id)
-                        .is_none_or(|ledger| ledger.awaiting_comparison().next().is_none())
+                self.engine.ledger(id).is_none_or(|ledger| {
+                    // With a known mismatch, recovery stays open until the user
+                    // ends the deployment. That must not hold up the others.
+                    (!self.engine.recovering(id) || ledger.has_position_mismatch())
+                        && ledger.awaiting_comparison().next().is_none()
+                })
             });
         if self.is_live && is_all_told && Instant::now() >= self.next_progress {
             self.next_progress = Instant::now() + NOTE_PROGRESS_EVERY;

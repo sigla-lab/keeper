@@ -164,6 +164,9 @@ struct Cell {
     /// How often the replacement was sent again because it never arrived.
     #[serde(default)]
     replacement_retries: u8,
+    /// How many replacements this round has had. Each needs its own key.
+    #[serde(default)]
+    replacements: u64,
     rebuilding: bool,
     repartitioning: bool,
     withdraw_attempt: u8,
@@ -406,9 +409,10 @@ impl Cell {
         intents: &mut Vec<Intent>,
     ) {
         let mut key = format!("{index}-{}-stop-replacement", self.round);
-        if self.replacement_retries > 0 {
-            key = format!("{key}-{}", self.replacement_retries);
+        if self.replacements > 0 {
+            key = format!("{key}-{}", self.replacements);
         }
+        self.replacements += 1;
         self.replacement_key = Some(key.clone());
         self.stop_canceled = false;
         intents.push(params.stop(key, size));
@@ -486,7 +490,10 @@ impl State {
             }
             if cell.stop_canceled
                 && cell.stop_replaced
-                && (cell.phase == Phase::Closing || !cell.filled.is_zero())
+                // The stop of a resting entry goes with its parent. The rest of
+                // that entry brings a new one.
+                && (cell.phase == Phase::Closing
+                    || cell.inventory.is_some() && !cell.filled.is_zero())
             {
                 return Some(format!(
                     "Grid cell {index} lost its replacement stop. End the grid or close the position."
@@ -710,7 +717,13 @@ impl Strategy for Grid {
                 if matches!(start.cause, StartCause::Resumed) {
                     // The exchange may have removed the position stop.
                     state.protect(params, effects);
-                    for cell in &mut state.cells {
+                    for (index, cell) in state.cells.iter_mut().enumerate() {
+                        // Nothing is on its way any more, so the last request to
+                        // cancel this stop has failed.
+                        if cell.phase == Phase::CancelingStop && !cell.stop_canceled {
+                            cell.attempt = cell.attempt.saturating_add(1);
+                            effects.intents.push(cell.cancel(index));
+                        }
                         if cell.phase == Phase::Idle
                             || cell.phase == Phase::Opening
                                 && cell.inventory.as_ref().is_some_and(|i| i.ended)
@@ -736,6 +749,7 @@ impl Strategy for Grid {
                                 stop_replaced: false,
                                 replacement_key: None,
                                 replacement_retries: 0,
+                                replacements: 0,
                                 rebuilding: false,
                                 repartitioning: false,
                                 withdraw_attempt: 0,
@@ -1040,6 +1054,8 @@ impl Strategy for Grid {
                             cell.opening_attempt += 1;
                             cell.stop_canceled = false;
                             effects.intents.push(cell.open(index, params, state.size));
+                        } else {
+                            cell.phase = Phase::Idle;
                         }
                         continue;
                     }
@@ -1065,6 +1081,7 @@ impl Strategy for Grid {
                 cell.stop_replaced = false;
                 cell.replacement_key = None;
                 cell.replacement_retries = 0;
+                cell.replacements = 0;
                 cell.rebuilding = false;
                 cell.opening_attempt = 1;
                 cell.withdraw_attempt = 0;

@@ -193,7 +193,8 @@ the user can end and take over the remaining protection or ask the phone
 to close the position. The grid cannot resume after such a change. Nor can
 it resume while an exit or a stop that it already replaced is missing. An
 exit that never reached the venue is sent again during the pause. A position
-stop that the venue removed is placed again on resume.
+stop that the venue removed is placed again on resume. So is a request to
+cancel the stop of a finished round, if the venue refused it.
 
 After a restart or a lost connection, Keeper catches up on reports and
 compares the account and the book before opening anything. It looks up

@@ -207,9 +207,13 @@ its remaining order. If the parent was canceled, the grid buys or sells
 only the shortfall, keeping its position stop and placing a cell stop
 when complete. An existing active child stays in place.
 
-The same range rules apply at recovery and resume as at deployment. A
-loss-side mark ends the grid with a notice and hands over the position
-and active stops. A grid that was paused stays paused until the phone
+The same range rules apply at resume as at deployment. A loss-side mark
+ends the grid with a notice and hands over the position and active stops.
+A restart or a lost connection is no such decision by the user, so there a
+loss-side mark ends nothing. The grid says once that the price is outside,
+keeps what rests and what protects the position, and withdraws a top-up
+that was still on its way. A cell without an entry gets one after a candle
+closes off the loss side. A grid that was paused stays paused until the phone
 resumes it. A refusal such as insufficient margin pauses the deployment
 and reports the failed leg. A late candle from before the fresh mark
 cannot trigger a top-up.

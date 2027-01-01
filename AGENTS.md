@@ -68,6 +68,11 @@ through the risk gate and the ledger to a simulated exchange, which fills them f
 the candles and answers. The file must then have no answers, order updates or fills
 of its own.
 
+`--events -` reads the events from the standard input, `--venue` sets the fee rates
+and margin tiers of that exchange, and `--summary` prints one line with what a
+backtest reports instead of every event. The Sigla cloud runs its backtests this
+way, so the format of that line is an interface: add to it, do not rename.
+
 ## Trade on testnet
 
 `keeperd` only knows testnet so far. Use a throwaway account: its key goes into a
@@ -218,6 +223,12 @@ The tag cannot be moved or deleted afterwards. A mistake gets a new tag.
 `scripts/build-release` builds `keeperd` so that the build directory does not
 leak into the bytes. Use it instead of a plain `cargo build --release` for
 anything whose hash matters.
+
+A `v*` tag on `main` makes `.github/workflows/release.yml` publish what
+`scripts/package-release` builds: `keeperd` for Linux, the package of the grid, and
+`SHA256SUMS`. Whoever runs these files pins the tag and the hashes. Components differ
+between build systems, so take the hashes from the release and not from a local
+build. Pull requests that touch the packaging run the same build without publishing.
 
 `scripts/sign-macos <binary>` signs on macOS with the hardened runtime and the
 identifier `pro.sigla.keeperd`. Set `KEEPER_SIGN_IDENTITY` to a Developer ID

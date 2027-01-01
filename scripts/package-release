@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Builds what a release consists of: keeperd for Linux, the strategy packages
+# that run on it in a backtest, and the SHA-256 of each file.
+#
+#   scripts/package-release <directory>
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+
+[ $# -eq 1 ] || die "usage: scripts/package-release <directory>"
+case "$1" in /*) directory=$1 ;; *) directory=$ROOT/$1 ;; esac
+target=x86_64-unknown-linux-gnu
+
+use_pinned_toolchain
+rustup target list --installed | grep -x "$target" >/dev/null || rustup target add "$target"
+mkdir -p "$directory"
+
+scripts/build-release --target "$target"
+cp "${CARGO_TARGET_DIR:-target}/$target/release/keeperd" "$directory/keeperd-$target"
+
+package=$(mktemp -d)
+trap 'rm -rf "$package"' EXIT
+cargo run --quiet --locked --package keeper-strategy-build -- grid "$package"
+cp "$package/component.wasm" "$directory/grid-component.wasm"
+cp "$package/manifest.json" "$directory/grid-manifest.json"
+
+cd "$directory"
+sha256sum "keeperd-$target" grid-component.wasm grid-manifest.json | tee SHA256SUMS

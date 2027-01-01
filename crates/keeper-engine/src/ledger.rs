@@ -433,6 +433,9 @@ pub struct Ledger {
     /// Positive if more was received than paid.
     #[serde(with = "decimal")]
     pub funding: Decimal,
+    /// The time of the latest payment in `funding`.
+    #[serde(default)]
+    last_funding_at: Option<Timestamp>,
     /// Simulated backstop settlements, separate from strategy fills.
     #[serde(default)]
     pub liquidations: u64,
@@ -477,6 +480,7 @@ impl Ledger {
             realized_pnl: Decimal::ZERO,
             fees: Decimal::ZERO,
             funding: Decimal::ZERO,
+            last_funding_at: None,
             liquidations: 0,
             forfeited_margin: Decimal::ZERO,
             traded: Decimal::ZERO,
@@ -522,6 +526,28 @@ impl Ledger {
     #[must_use]
     pub const fn deployed_at(&self) -> Timestamp {
         self.deployed_at
+    }
+
+    /// When it ended.
+    #[must_use]
+    pub const fn ended_at(&self) -> Option<Timestamp> {
+        self.ended_at
+    }
+
+    /// From when on a funding payment can be missing. Includes the latest one it
+    /// has: another market may have been paid at the same time.
+    #[must_use]
+    pub fn funding_known_until(&self) -> Timestamp {
+        self.last_funding_at.unwrap_or(self.deployed_at)
+    }
+
+    /// Whether a funding payment on `market` at `time` was for the position of this
+    /// deployment. What the user does with a position it left behind is not.
+    #[must_use]
+    pub fn owns_funding(&self, market: &str, time: Timestamp) -> bool {
+        self.markets.contains_key(market)
+            && time >= self.deployed_at
+            && self.ended_at.is_none_or(|ended| time <= ended)
     }
 
     /// When it was last started, resumed or paused, or got another reason to be
@@ -751,7 +777,10 @@ impl Ledger {
                 self.order_update(update);
             }
             EventPayload::Fill(fill) => self.fill(fill),
-            EventPayload::Funding(funding) => self.funding += funding.amount,
+            EventPayload::Funding(funding) => {
+                self.funding += funding.amount;
+                self.last_funding_at = self.last_funding_at.max(Some(funding.time));
+            }
             EventPayload::Liquidation(exit) => {
                 if let Some(market) = self.markets.get_mut(&exit.market) {
                     market.holding = Holding::default();

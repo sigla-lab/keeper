@@ -3,11 +3,11 @@ use crate::{
         AccountState, FundsMode, Leverage, Market, NamedAgent, OpenOrder, OrderState, RequestLimit,
         Role, SpotState,
     },
-    event::{Fill, OrderUpdate, TwapFill, WireCandle, decimal},
+    event::{Fill, OrderUpdate, TwapFill, WireCandle, WireFunding, decimal},
     limiter::{Limiter, Priority, Reservation},
     transport::{PostError, Transport},
 };
-use keeper_events::{Candle, CandleInterval, Timestamp};
+use keeper_events::{Candle, CandleInterval, Funding, Timestamp};
 use keeper_hyperliquid::{
     Action, Address, ExchangeError, Network, OidOrCloid, SignedRequest, Status,
 };
@@ -344,6 +344,10 @@ enum InfoRequest<'a> {
         user: Address,
         start_time: Timestamp,
     },
+    UserFunding {
+        user: Address,
+        start_time: Timestamp,
+    },
     HistoricalOrders {
         user: Address,
     },
@@ -397,6 +401,8 @@ const HEAVY: u32 = 20;
 
 /// The most that one answer to a question about fills or orders holds.
 pub(crate) const PAGE: usize = 2000;
+/// The most that one answer to any other question with a time range holds.
+const RANGE_PAGE: usize = 500;
 /// How often to ask a question that is answered with HTTP 429.
 const ATTEMPTS: u32 = 4;
 /// The most candles that Hyperliquid keeps.
@@ -427,6 +433,19 @@ impl Inner {
         let request = InfoRequest::UserTwapSliceFillsByTime { user, start_time };
         let fills: Vec<TwapFill> = self.list(Priority::Reconcile, &request, PAGE, 20).await?;
         Ok(fills.into_iter().map(|fill| fill.0).collect())
+    }
+
+    /// One page, oldest first.
+    pub async fn funding(
+        &self,
+        user: Address,
+        start_time: Timestamp,
+    ) -> Result<Vec<Funding>, ReadError> {
+        let request = InfoRequest::UserFunding { user, start_time };
+        let payments: Vec<WireFunding> = self
+            .list(Priority::Reconcile, &request, RANGE_PAGE, 20)
+            .await?;
+        Ok(payments.into_iter().map(|payment| payment.0).collect())
     }
 
     pub async fn markets(&self) -> Result<Vec<Market>, ReadError> {

@@ -1,5 +1,5 @@
 //! What Hyperliquid reports, read into types without floats.
-use keeper_events::{Candle, CandleInterval, Liquidity, OrderStatus, Side, Timestamp};
+use keeper_events::{Candle, CandleInterval, Funding, Liquidity, OrderStatus, Side, Timestamp};
 use keeper_hyperliquid::{Address, Cloid};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
@@ -145,6 +145,39 @@ pub(crate) struct UserFills {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UserTwapFills {
     pub twap_slice_fills: Vec<TwapFill>,
+}
+
+/// One funding payment, as `userFunding` lists it.
+#[derive(Debug)]
+pub(crate) struct WireFunding(pub Funding);
+
+impl<'de> Deserialize<'de> for WireFunding {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            time: Timestamp,
+            delta: Delta,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delta {
+            coin: String,
+            #[serde(deserialize_with = "decimal")]
+            usdc: Decimal,
+            #[serde(deserialize_with = "decimal")]
+            szi: Decimal,
+            #[serde(deserialize_with = "decimal")]
+            funding_rate: Decimal,
+        }
+        let Raw { time, delta } = Raw::deserialize(deserializer)?;
+        Ok(Self(Funding {
+            market: delta.coin,
+            amount: delta.usdc,
+            position_size: delta.szi,
+            rate: delta.funding_rate,
+            time,
+        }))
+    }
 }
 
 /// One message of the channel with the prices of a market.

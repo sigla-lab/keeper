@@ -6,7 +6,7 @@ use crate::{
     limiter::Limiter,
     stand_in::{Answer, Connection, First, StandIn, recording},
 };
-use keeper_events::{Candle, CandleInterval, Liquidity, OrderStatus, Side};
+use keeper_events::{Candle, CandleInterval, Funding, Liquidity, OrderStatus, Side};
 use keeper_hyperliquid::{
     Action, Address, Cancel, Cloid, ExchangeError, Grouping, HexBytes, L1Request, Network,
     OidOrCloid, Order, OrderType, Signer, Status, Tif,
@@ -643,4 +643,46 @@ async fn terminal_details_survive_the_status_lookup() {
         assert_eq!(state.update.status, Some(status));
         assert_eq!(state.update.detail, detail);
     }
+}
+
+/// 1300 payments, of which the server returns at most 500 at a time.
+#[tokio::test]
+async fn funding_is_read_page_by_page() {
+    let payment = |index: u64| {
+        json!({
+            "time": 1_798_693_200_010 + index / 3,
+            "hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "delta": {
+                "type": "funding",
+                "coin": index.to_string(),
+                "usdc": "-0.021325",
+                "szi": "2.07",
+                "fundingRate": "0.0001678163",
+                "nSamples": null,
+            },
+        })
+    };
+    let stand_in = StandIn::new(move |request| {
+        assert_eq!(request["type"], "userFunding");
+        let start = request["startTime"].as_u64().unwrap();
+        let from_start = (0..1300).map(payment);
+        let page: Vec<_> = from_start
+            .filter(|payment| payment["time"].as_u64().unwrap() >= start)
+            .take(500)
+            .collect();
+        Some((200, serde_json::to_string(&page).unwrap()))
+    })
+    .await;
+    let client = stand_in.client(unlimited());
+    let payments = client.funding_since(USER, 1_798_693_200_000).await.unwrap();
+    let expected = Funding {
+        market: "0".into(),
+        amount: "-0.021325".parse().unwrap(),
+        position_size: "2.07".parse().unwrap(),
+        rate: "0.0001678163".parse().unwrap(),
+        time: 1_798_693_200_010,
+    };
+    assert_eq!(payments[0], expected);
+    let markets: BTreeSet<_> = payments.into_iter().map(|payment| payment.market).collect();
+    assert_eq!(markets.len(), 1300);
 }

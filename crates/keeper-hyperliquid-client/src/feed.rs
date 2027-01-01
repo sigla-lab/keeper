@@ -8,7 +8,7 @@ use crate::{
     transport::{Lost, Socket},
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use keeper_events::{Candle, CandleInterval, Timestamp};
+use keeper_events::{Candle, CandleInterval, Funding, Timestamp};
 use keeper_hyperliquid::Address;
 use serde_json::json;
 use std::{convert::Infallible, future::Future, pin::pin, sync::Arc, time::Duration};
@@ -65,13 +65,31 @@ impl Client {
         user: Address,
         since: Timestamp,
     ) -> Result<Vec<Fill>, ReadError> {
-        let (fills, cut) = all_pages(since, |start| self.0.fills(user, start)).await?;
+        let (fills, cut) =
+            all_pages(since, |start| self.0.fills(user, start), |fill| fill.time).await?;
         if cut || Fills::new(since).is_cut_off(&fills) {
             return Err(ReadError::Connection(
                 "the fill history is incomplete".into(),
             ));
         }
         Ok(Fills::new(since).add(fills))
+    }
+
+    /// Every funding payment since `since`, oldest first. Neighboring pages overlap,
+    /// so a payment can be there twice.
+    pub async fn funding_since(
+        &self,
+        user: Address,
+        since: Timestamp,
+    ) -> Result<Vec<Funding>, ReadError> {
+        let read = |start| self.0.funding(user, start);
+        let (payments, cut) = all_pages(since, read, |payment| payment.time).await?;
+        if cut {
+            return Err(ReadError::Connection(
+                "the funding history is incomplete".into(),
+            ));
+        }
+        Ok(payments)
     }
 
     /// Starts a feed. If all of [`Config::websockets`](crate::Config::websockets)
@@ -291,8 +309,12 @@ impl Worker {
         let (since, twap_since) = (self.fills.since(), self.twap_fills.since());
         let mut history = pin!(async {
             try_join!(
-                all_pages(since, |start| client.fills(user, start)),
-                all_pages(twap_since, |start| client.twap_fills(user, start)),
+                all_pages(since, |start| client.fills(user, start), |fill| fill.time),
+                all_pages(
+                    twap_since,
+                    |start| client.twap_fills(user, start),
+                    |fill| fill.time
+                ),
                 client.orders(user),
             )
         });
@@ -470,22 +492,23 @@ async fn receive(socket: &mut Socket) -> Result<Message, Lost> {
         .unwrap_or_else(|error| Message::Unreadable(format!("{error}: {text}"))))
 }
 
-/// Reads page after page. Neighboring pages share the fills of one millisecond.
+/// Reads page after page. Neighboring pages share what is from one millisecond.
 ///
 /// The documentation gives two numbers for the length of a page: 2000 for fills,
 /// and 500 for everything that takes a time range. A page is the last one if it is
 /// shorter than either.
 ///
-/// Also returns whether a page held a single millisecond, whose other fills cannot
+/// Also returns whether a page held a single millisecond, whose other entries cannot
 /// be asked for.
-async fn all_pages<F: Future<Output = Result<Vec<Fill>, ReadError>>>(
+async fn all_pages<T, F: Future<Output = Result<Vec<T>, ReadError>>>(
     mut start: Timestamp,
     read: impl Fn(Timestamp) -> F,
-) -> Result<(Vec<Fill>, bool), ReadError> {
+    time: impl Fn(&T) -> Timestamp,
+) -> Result<(Vec<T>, bool), ReadError> {
     let (mut all, mut is_cut) = (Vec::new(), false);
     loop {
         let page = read(start).await?;
-        let last = page.last().map(|fill| fill.time);
+        let last = page.last().map(&time);
         let is_full = page.len() >= 500;
         all.extend(page);
         match last {

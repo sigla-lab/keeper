@@ -13,7 +13,7 @@ use keeper_engine::{
     Loosening, Origin, Package, PauseReason, Phone, Refusal, Store, Strategy, StrategyHost,
     StrategyVersion, Tightening, Verdict,
 };
-use keeper_events::{Decimal, OrderStatus, Side, Timestamp};
+use keeper_events::{Decimal, Funding, OrderStatus, Side, Timestamp};
 use keeper_hyperliquid::{Action, HexBytes, Network};
 use keeper_hyperliquid_client::{FundsMode, Leverage, Role};
 use keeper_strategy_build::{Source, component};
@@ -2692,5 +2692,92 @@ fn a_candle_from_the_disconnection_cannot_trigger_an_inventory_top_up() {
         assert_eq!(machine.venue.0.borrow().position, number("0.001"));
         machine.run(&mut program, 45).await;
         assert_eq!(machine.venue.0.borrow().position, number("0.00306"));
+    });
+}
+
+/// Hyperliquid pays and says nothing. What it paid while the program did not run
+/// counts as well, and so does a payment from just before the end.
+#[test]
+fn funding_reaches_the_ledger_once_and_only_from_the_deployment_s_own_time() {
+    fn pay(machine: &Machine, market: &str, amount: &str) {
+        machine.venue.by_hand(|venue| {
+            venue.funding.push(Funding {
+                market: market.into(),
+                amount: number(amount),
+                position_size: venue.position,
+                rate: number("0.0000125"),
+                time: 0,
+            });
+        });
+        let now = machine.venue.now();
+        machine
+            .venue
+            .by_hand(|venue| venue.funding.last_mut().unwrap().time = now);
+    }
+    fn funding(program: &Program) -> Decimal {
+        program.engine().ledger("test").unwrap().funding
+    }
+
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let (mut program, remote) = machine.boot_for_phone().await;
+        pay(&machine, "BTC", "-100");
+        machine.run(&mut program, 10).await;
+        let start = machine.start(1, &program);
+        assert_eq!(tell(&mut program, &remote, start).await, STORED);
+        machine.run(&mut program, 100).await;
+        pay(&machine, "ETH", "-10");
+        pay(&machine, "BTC", "-0.25");
+        machine.run(&mut program, 700).await;
+        assert_eq!(
+            funding(&program),
+            number("-0.25"),
+            "told twice, counted once"
+        );
+
+        drop((program, remote));
+        pay(&machine, "BTC", "0.05");
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        let (mut program, remote) = machine.boot_for_phone().await;
+        machine.run(&mut program, 60).await;
+        assert_eq!(funding(&program), number("-0.20"));
+
+        // It stays paused, but the position goes on paying.
+        assert_eq!(tell(&mut program, &remote, pause(2)).await, STORED);
+        pay(&machine, "BTC", "-0.01");
+        let end = Command {
+            id: [3; 16],
+            what: Tightening::End("test".into()),
+        };
+        tell(&mut program, &remote, end).await;
+        machine.run(&mut program, 90).await;
+        let status = program.engine().deployment("test").unwrap().status();
+        assert_eq!(status, keeper_engine::Status::Ended);
+        // The position is the user's now.
+        pay(&machine, "BTC", "-50");
+        machine.run(&mut program, 700).await;
+        assert_eq!(funding(&program), number("-0.21"));
+    });
+}
+
+#[test]
+fn a_funding_payment_can_reach_the_drawdown_limit() {
+    on_a_made_up_clock(async {
+        let machine = Machine::new(&DCA);
+        let mut program = machine.boot().await;
+        program.start(Origin::CommandLine, dca()).await.unwrap();
+        machine.run(&mut program, 100).await;
+        let time = machine.venue.now();
+        machine.venue.by_hand(|venue| {
+            venue.funding.push(Funding {
+                market: "BTC".into(),
+                amount: number("-31"),
+                position_size: venue.position,
+                rate: number("0.01"),
+                time,
+            });
+        });
+        machine.run(&mut program, 400).await;
+        assert_eq!(pause_reasons(&program), [PauseReason::DrawdownLimit]);
     });
 }

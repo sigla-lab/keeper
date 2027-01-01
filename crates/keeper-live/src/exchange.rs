@@ -2,7 +2,7 @@
 //! its place.
 
 use keeper_agent_key::AgentSigner;
-use keeper_events::{Decimal, Timestamp};
+use keeper_events::{Decimal, Funding, Timestamp};
 use keeper_hyperliquid::{Action, Address, Cloid, L1Request, Network, OidOrCloid, Status};
 use keeper_hyperliquid_client::{
     AccountState, Client, Event, Feed, FeedConfig, Fill, FundsMode, Leverage, Market, NamedAgent,
@@ -40,6 +40,8 @@ pub trait Exchange: 'static {
     async fn order(&self, order: Cloid) -> Read<Option<OrderState>>;
     async fn open_orders(&self) -> Read<Vec<OpenOrder>>;
     async fn fills_since(&self, since: Timestamp) -> Read<Vec<Fill>>;
+    /// Funding payments of the account, oldest first. Some can be there twice.
+    async fn funding_since(&self, since: Timestamp) -> Read<Vec<Funding>>;
     async fn state(&self) -> Read<AccountState>;
     async fn spot_usdc(&self) -> Read<Decimal>;
     async fn request_limit(&self) -> Read<RequestLimit>;
@@ -143,6 +145,10 @@ impl Exchange for Hyperliquid {
 
     async fn fills_since(&self, since: Timestamp) -> Read<Vec<Fill>> {
         self.client.fills_since(self.account, since).await
+    }
+
+    async fn funding_since(&self, since: Timestamp) -> Read<Vec<Funding>> {
+        self.client.funding_since(self.account, since).await
     }
 
     async fn state(&self) -> Read<AccountState> {

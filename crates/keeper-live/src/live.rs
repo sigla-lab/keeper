@@ -18,8 +18,8 @@ use keeper_engine::{
     Step, StopId, Tightening, Verdict, Write, clock as machine,
 };
 use keeper_events::{
-    CandleInterval, Decimal, EventPayload, Fill, Intent, IntentKey, IntentOutcome, OrderUpdate,
-    Timestamp,
+    CandleInterval, Decimal, EventPayload, Fill, Funding, Intent, IntentKey, IntentOutcome,
+    OrderUpdate, Timestamp,
 };
 use keeper_hyperliquid::{Builder, Cloid, Status};
 use keeper_hyperliquid_client::{CandleConfig, Event, FeedConfig, ReadError, SendError};
@@ -39,6 +39,10 @@ use crate::start::{Approval, NewDeployment, NotReady, Readings};
 const CHECK_CLOCK_EVERY: Duration = Duration::from_secs(60);
 const RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
 const READ_FEE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Hyperliquid pays once an hour.
+const READ_FUNDING_EVERY: Duration = Duration::from_secs(5 * 60);
+/// A deployment that ended longer ago than this has all its funding, or never gets it.
+const FUNDING_AFTER_END_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const NOTE_PROGRESS_EVERY: Duration = Duration::from_secs(60);
 /// How long a command may wait for Hyperliquid. Whoever gave it has moved on by then,
 /// and must not be surprised by a trade.
@@ -123,6 +127,8 @@ enum Done {
     NoClock(ReadError),
     Compared(Result<Snapshot, ReadError>),
     ApprovedFee(Result<u32, ReadError>),
+    /// What was paid up to this time.
+    Funding(Timestamp, Result<Vec<Funding>, ReadError>),
     Approval(Result<Approval, ReadError>),
     /// For the wish with this number.
     Readings(u64, Box<Result<Readings, ReadError>>),
@@ -237,6 +243,10 @@ pub struct Live<X: Exchange> {
     approved_fee: Option<u32>,
     is_reading_fee: bool,
     next_fee: Instant,
+    is_reading_funding: bool,
+    next_funding: Instant,
+    /// Deployments that ended and have all their funding.
+    paid_out: BTreeSet<String>,
     reported_pauses: BTreeMap<String, StopId>,
     /// The latest error, so that the same one is not reported over and over.
     trouble: Option<String>,
@@ -341,6 +351,9 @@ impl<X: Exchange> Live<X> {
             approved_fee: None,
             is_reading_fee: false,
             next_fee: now,
+            is_reading_funding: false,
+            next_funding: now,
+            paid_out: BTreeSet::new(),
             reported_pauses: BTreeMap::new(),
             trouble: None,
         };
@@ -1130,6 +1143,19 @@ impl<X: Exchange> Live<X> {
                     }
                 }
             }
+            Done::Funding(asked, result) => {
+                self.is_reading_funding = false;
+                match result {
+                    Ok(payments) => {
+                        self.next_funding = Instant::now() + READ_FUNDING_EVERY;
+                        self.hear_funding(asked, payments);
+                    }
+                    Err(error) => {
+                        self.next_funding = Instant::now() + RETRY;
+                        self.trouble(&format!("cannot read the funding payments: {error}"));
+                    }
+                }
+            }
             Done::Approval(Ok(approval)) => match self.check_approval(&approval) {
                 Ok(Ok(())) => {}
                 // It may be approved yet, so go on.
@@ -1193,6 +1219,7 @@ impl<X: Exchange> Live<X> {
         self.tell_events(now);
         self.tell_prices(now);
         self.read_fee();
+        self.read_funding(now);
         self.decide(Some(now));
         let is_compared = self.comparison.is_done_once;
         if is_compared {
@@ -1466,6 +1493,65 @@ impl<X: Exchange> Live<X> {
         let exchange = self.exchange.clone();
         self.work.push(
             async move { Done::ApprovedFee(exchange.max_builder_fee(builder).await) }.boxed_local(),
+        );
+    }
+
+    /// The feed says nothing about funding, so this asks. It goes on after the latest
+    /// payment in the ledger, which also makes up for the time the program did not run.
+    fn read_funding(&mut self, now: Timestamp) {
+        if self.is_reading_funding || !self.is_live || Instant::now() < self.next_funding {
+            return;
+        }
+        let since = self
+            .engine
+            .deployments()
+            .filter(|id| !self.paid_out.contains(*id))
+            .filter_map(|id| self.engine.ledger(id))
+            .filter(|ledger| {
+                ledger
+                    .ended_at()
+                    .is_none_or(|ended| now.saturating_sub(ended) < FUNDING_AFTER_END_MS)
+            })
+            .map(Ledger::funding_known_until)
+            .min();
+        let Some(since) = since else { return };
+        self.is_reading_funding = true;
+        let exchange = self.exchange.clone();
+        self.work.push(
+            async move { Done::Funding(now, exchange.funding_since(since).await) }.boxed_local(),
+        );
+    }
+
+    /// The engine ignores what it has already.
+    fn hear_funding(&mut self, asked: Timestamp, payments: Vec<Funding>) {
+        for payment in payments {
+            let owner = self.engine.deployments().find(|id| {
+                self.engine
+                    .ledger(id)
+                    .is_some_and(|ledger| ledger.owns_funding(&payment.market, payment.time))
+            });
+            let Some(id) = owner.map(str::to_owned) else {
+                continue;
+            };
+            let line = format!(
+                "funding of {} USDC on {} {}",
+                payment.amount, payment.position_size, payment.market
+            );
+            self.events.push_back(News {
+                deployment: id,
+                payload: EventPayload::Funding(payment),
+                line: Some(line),
+            });
+        }
+        let engine = &self.engine;
+        self.paid_out.extend(
+            engine
+                .deployments()
+                .filter(|id| {
+                    let ended = engine.ledger(id).and_then(Ledger::ended_at);
+                    ended.is_some_and(|ended| ended.saturating_add(LATE_REPORTS_MS) < asked)
+                })
+                .map(str::to_owned),
         );
     }
 

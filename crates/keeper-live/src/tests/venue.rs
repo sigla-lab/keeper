@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use keeper_events::{Candle, CandleInterval, Decimal, Liquidity, OrderStatus, Side, Timestamp};
+use keeper_events::{
+    Candle, CandleInterval, Decimal, Funding, Liquidity, OrderStatus, Side, Timestamp,
+};
 use keeper_hyperliquid::{
     Action, Address, Cloid, ExchangeError, HexBytes, Network, OrderType, Status, Tif,
 };
@@ -77,6 +79,8 @@ pub struct Venue {
     /// Fills and order updates, to be told again to whoever connects.
     history: Vec<(Timestamp, Event)>,
     listener: Option<UnboundedSender<Event>>,
+    /// Payments of the account. Nothing reports them by itself.
+    pub funding: Vec<Funding>,
     /// Nothing can be read.
     pub is_offline: bool,
     pub silent: bool,
@@ -129,6 +133,7 @@ impl Fake {
             nonces: BTreeSet::new(),
             history: Vec::new(),
             listener: None,
+            funding: Vec::new(),
             is_offline: false,
             silent: false,
             oid_only: false,
@@ -567,6 +572,13 @@ impl Exchange for Fake {
                     _ => None,
                 })
                 .collect()
+        })
+    }
+
+    async fn funding_since(&self, since: Timestamp) -> Result<Vec<Funding>, ReadError> {
+        self.read(|venue| {
+            let payments = venue.funding.iter();
+            payments.filter(|it| it.time >= since).cloned().collect()
         })
     }
 
